@@ -13,6 +13,7 @@ the section for `X.Y.Z`.
 ## Unreleased
 
 ### Fixes
+- **`kkt doctor` no longer says a server at a loopback address runs on another machine.** On a machine whose setup record says it is a client, `kkt doctor --url http://127.0.0.1:…/mcp` with no server there suggested "the server runs on another machine". A loopback address (`localhost`, `127.x.x.x` or `[::1]`) is this machine whatever the record says, so on a client machine its fix now says the address is on this machine: start the server that should answer there, or check the address. Setup's check of a client's server uses the same rule.
 - **A Docker setup with an admin key says where the web key is once.** `kkt setup --mode docker --admin-key` said "The web key is saved in …" twice, before and after restarting kkt for `/mcp-admin`. After the restart it now says only where the admin key is, so the web key's line appears once, as in a service setup.
 
 ## 1.1.0

@@ -1363,6 +1363,23 @@ async fn on_a_client_machine_doctor_has_no_line_about_a_server_here() {
     assert!(!said.contains("this machine's kkt"), "{said}");
 }
 
+/// A loopback address is this machine whatever the record says: on a
+/// client machine, `kkt doctor --url` at a loopback address where nothing
+/// listens is not told the server runs on another machine (N3).
+#[tokio::test]
+async fn on_a_client_machine_doctor_at_a_loopback_address_says_it_is_this_machine() {
+    let home = temp_home("doctor-client-loopback");
+    write_record(&home, CLIENT);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/mcp", free.local_addr().expect("address"));
+    drop(free);
+    let (ok, said) = kkt(&home, &["doctor", "--url", &url]).await;
+    assert!(!ok, "{said}");
+    assert!(said.contains("problem: server:"), "{said}");
+    assert!(!said.contains("another machine"), "{said}");
+    assert!(said.contains("this address is on this machine"), "{said}");
+}
+
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -1592,7 +1609,8 @@ async fn doctor_does_not_tell_a_docker_or_client_machine_to_start_the_service() 
         said.contains("this machine runs kkt in Docker: run `kkt status`, or start it with `cd "),
         "{said}"
     );
-    // A client machine's server is on another machine.
+    // A client machine's server at a loopback address is on this machine
+    // (N3), but not the kkt service's to start.
     let home = temp_home("doctor-hint-client");
     write_record(
         &home,
@@ -1618,10 +1636,8 @@ async fn doctor_does_not_tell_a_docker_or_client_machine_to_start_the_service() 
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!said.contains("kkt service start"), "{said}");
-    assert!(
-        said.contains("the server runs on another machine"),
-        "{said}"
-    );
+    assert!(!said.contains("another machine"), "{said}");
+    assert!(said.contains("this address is on this machine"), "{said}");
 }
 
 /// `kkt setup --lanes` checks each lane as `kkt lanes import` would, with

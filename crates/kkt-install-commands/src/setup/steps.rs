@@ -261,7 +261,7 @@ impl<C: ConnectionSource, D: crate::ServiceDefaults> setup::Steps for OsSteps<'_
                     diagnostics::setup_wait(diagnostics::Settings::DEFAULT, kind),
                     &mut || self.parts.output.output(format_args!("{note}\n")),
                 ))?;
-            if let Some(fix) = diagnostics::server_fix(&setup_of(&mode)) {
+            if let Some(fix) = diagnostics::server_fix_at(&setup_of(&mode), &server.url) {
                 point_server_fix_at(&mut checks, &fix);
             }
             match diagnostics::report(checks) {

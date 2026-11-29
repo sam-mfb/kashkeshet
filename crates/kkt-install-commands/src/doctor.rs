@@ -79,9 +79,12 @@ pub async fn run<D: crate::ServiceDefaults>(
         (None, Ok(Some(unfinished))) => Some(unfinished_mode(env, platform, unfinished)?),
         (None, _) => None,
     };
-    let server_fix = mode
-        .as_ref()
-        .and_then(|mode| diagnostics::server_fix(&setup_of(&clients_server_mode(switched, mode))));
+    let server_fix = mode.as_ref().and_then(|mode| {
+        diagnostics::server_fix_at(
+            &setup_of(&clients_server_mode(switched, mode)),
+            &connection.url,
+        )
+    });
     let checked_setup = mode.as_ref().map(setup_of);
     let web_key = local_web_key(
         parts,
