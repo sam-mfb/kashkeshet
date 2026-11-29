@@ -12,11 +12,20 @@ the section for `X.Y.Z`.
 
 ## Unreleased
 
+### Setup
+- **`kkt switch` takes the server's host and port.** `kkt switch kkt.tail1234.ts.net` or `kkt switch 127.0.0.1:7420` completes the address as `kkt setup` does, by the same rule and code: it adds `/mcp` unless a path is given and tries `https`. It tries `http` only for a server on this machine with no `https` there at all. It says which address it is using and records that full address. A host and port holding a password or a token is refused without repeating it. With no setup record, the `kkt setup` command it suggests passes the host and port on as given. A full address is used exactly as before.
+
 ### Fixes
 - **Client setup says "nothing listens there" for both addresses it tries on this machine.** Given a host and port on this machine where no server runs, setup said "nothing listens there" for the `https` address but gave the raw request error for the `http` one. It now checks the `http` address as it checks the `https` one, so both lines say "nothing listens there".
 - **Client setup suggests the `http://` address whenever a remote host gives no https answer.** Given a host and port on another machine, setup said to give the full `http://` address only when something answered but did not speak TLS. It now says so too when nothing answers over https at all: the connection times out or fails before any TLS is spoken. A server that takes a TLS connection and then does not answer is not given the suggestion. A certificate that is not trusted, or an https server that fails setup's check, still stops setup with that problem and no suggestion. On this machine, a host that gives no answer stops setup with its problem, and setup still tries http only where nothing listens or the server does not speak TLS.
 - **`kkt doctor` no longer says a server at a loopback address runs on another machine.** On a machine whose setup record says it is a client, `kkt doctor --url http://127.0.0.1:…/mcp` with no server there suggested "the server runs on another machine". A loopback address (`localhost`, `127.x.x.x` or `[::1]`) is this machine whatever the record says, so on a client machine its fix now says the address is on this machine: start the server that should answer there, or check the address. Setup's check of a client's server uses the same rule.
 - **A Docker setup with an admin key says where the web key is once.** `kkt setup --mode docker --admin-key` said "The web key is saved in …" twice, before and after restarting kkt for `/mcp-admin`. After the restart it now says only where the admin key is, so the web key's line appears once, as in a service setup.
+
+### For crates that depend on kkt's crates by git
+Some items that 1.1.0-rc.1 added change before 1.1.0. Each other change adds to a crate.
+- **`kkt-setup`:** `check_https_address` moves from `Steps` to `SwitchSteps`, so `kkt switch` can use it; an implementation of `Steps` implements it in its `SwitchSteps` instead. It now also checks the http address setup falls back to. `HttpsRefused` gains `Unanswered`. `switch` takes the server's MCP path after the version, as `run` does, to complete a host and port.
+- **`kkt-diagnostics`:** `Tls` gains `NoAnswer(String)` and `HttpsChecks` gains `Unanswered`: a request that timed out, or whose connection failed before any TLS was spoken. `Prober::tls` and `inspect_https_address` also take an http address. New: `server_fix_at`, the fix for a server at an address that does not answer, which gives a loopback address no fix that says the server is on another machine.
+- **`kkt-probe`:** `Tls` gains `NoAnswer(String)`, and `HttpProber::tls` also takes an http address.
 
 ## 1.1.0
 

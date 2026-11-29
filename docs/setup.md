@@ -291,6 +291,12 @@ in its own settings screen.
 kkt switch https://new.example/mcp --key-file /private/path/new-key
 ```
 
+The new server can be given as its host and port, such as
+`new.example` or `127.0.0.1:7420`, as in the
+[client-only setup](#client-only-machine): `kkt switch` adds `/mcp` and
+picks `https` or `http` by the same rule, says which address it is using,
+and records that full address. A full address is used exactly as given.
+
 `kkt switch` checks the new server first; if the check fails, nothing
 changes. It then points each client that has kkt set up at the new server,
 backing up its config, and records the server. After that, `kkt watch`,

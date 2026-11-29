@@ -3,7 +3,7 @@
 // programs' assembly flows from assembly.json, both written by hand.
 // Do not edit: run the script again.
 window.KKT_GRAPH = {
- "commit": "cebe181b",
+ "commit": "8dd2ac25",
  "crates": [
   {
    "bins": [
@@ -7876,6 +7876,7 @@ window.KKT_GRAPH = {
      "path": "HttpsChecks",
      "variants": [
       "Absent",
+      "Unanswered",
       "Checked"
      ]
     },
@@ -8069,6 +8070,7 @@ window.KKT_GRAPH = {
       "Answered",
       "NoListener",
       "NotTls",
+      "NoAnswer",
       "Failed"
      ]
     },
@@ -8170,6 +8172,11 @@ window.KKT_GRAPH = {
      "doc": "The fix for a server that does not answer, run as `setup`; `None` where starting the kkt service is how kkt runs.",
      "kind": "fn",
      "path": "server_fix"
+    },
+    {
+     "doc": "The fix for a server at `url` that does not answer, run as `setup`, as `server_fix` gives it; but a loopback address (`localhost` or a loopback IP) is this machine whatever `setup` says, so a client's gets a fix that says so, not that th...",
+     "kind": "fn",
+     "path": "server_fix_at"
     },
     {
      "doc": "The doctor's line about the kkt service on this machine, or why it could not be asked.",
@@ -15552,6 +15559,7 @@ window.KKT_GRAPH = {
       "Answered",
       "NoListener",
       "NotTls",
+      "NoAnswer",
       "Failed"
      ]
     },
@@ -17631,6 +17639,7 @@ window.KKT_GRAPH = {
      "path": "HttpsRefused",
      "variants": [
       "Absent",
+      "Unanswered",
       "Failed"
      ]
     },
@@ -17849,7 +17858,6 @@ window.KKT_GRAPH = {
      "methods": [
       "add_admin_key",
       "allow_kkt",
-      "check_https_address",
       "check_lanes",
       "check_typed_key",
       "detect_clients",
@@ -17907,6 +17915,7 @@ window.KKT_GRAPH = {
      "kind": "trait",
      "methods": [
       "check_address",
+      "check_https_address",
       "check_key",
       "client_url",
       "connect",
@@ -26182,7 +26191,7 @@ window.KKT_GRAPH = {
     "inspect_with_key",
     "point_server_fix_at",
     "report",
-    "server_fix",
+    "server_fix_at",
     "service_check",
     "setup_wait",
     "shell_word",
@@ -26221,7 +26230,7 @@ window.KKT_GRAPH = {
       "inspect_with_key",
       "point_server_fix_at",
       "report",
-      "server_fix",
+      "server_fix_at",
       "service_check",
       "setup_wait",
       "shell_word",
@@ -26247,6 +26256,7 @@ window.KKT_GRAPH = {
     "Probing",
     "Status",
     "Tls",
+    "server_fix",
     "testing::Memory"
    ],
    "to": "kkt-diagnostics"

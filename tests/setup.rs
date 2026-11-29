@@ -608,6 +608,58 @@ fn arg(path: &Path) -> &str {
 /// A client machine set up for one server moves to another with `kkt
 /// switch`: its connected client is rewritten (the old config kept as a
 /// backup), and doctor and register use the new server without flags.
+/// `kkt switch` takes a host and port as `kkt setup` does: a local server
+/// that speaks plain http is found over http, and its full address
+/// recorded; one holding a secret is refused without repeating it (N5).
+#[tokio::test]
+async fn kkt_switch_takes_a_host_and_port() {
+    let (_old_home, mut old, old_url, old_key) = keyed_server("switch-hp-old").await;
+    let (_new_home, mut new, new_url, new_key) = keyed_server("switch-hp-new").await;
+    let home = temp_home("switch-hp-client");
+    let (ok, said) = setup_client(&home, &old_url, &old_key, &["--clients", "none"]).await;
+    assert!(ok, "{said}");
+    let host_port = new_url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .expect("an http address ending in /mcp");
+
+    let secret = format!("kkt:hunter2@{host_port}");
+    let (ok, said) = kkt(
+        &home,
+        &[
+            "switch",
+            &secret,
+            "--key-file",
+            arg(&new_key),
+            "--clients",
+            "none",
+        ],
+    )
+    .await;
+    assert!(!ok, "{said}");
+    assert!(!said.contains("hunter2"), "{said}");
+    assert!(record_text(&home).contains(&format!("url = \"{old_url}\"")));
+
+    let (ok, said) = kkt(
+        &home,
+        &[
+            "switch",
+            host_port,
+            "--key-file",
+            arg(&new_key),
+            "--clients",
+            "none",
+        ],
+    )
+    .await;
+    assert!(ok, "{said}");
+    assert!(said.contains(&format!("Using {new_url}")), "{said}");
+    let record = record_text(&home);
+    assert!(record.contains(&format!("url = \"{new_url}\"")), "{record}");
+    old.kill().await.expect("stop kkt");
+    new.kill().await.expect("stop kkt");
+}
+
 #[tokio::test]
 async fn kkt_switch_moves_a_client_machine_to_another_server() {
     let (_old_home, mut old, old_url, old_key) = keyed_server("switch-old").await;

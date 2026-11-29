@@ -210,8 +210,9 @@ enum Command {
     /// without --url and --key-file. A server that runs on this machine
     /// keeps running, and `kkt status` and `kkt upgrade` still manage it.
     Switch {
-        /// The new server's MCP address, such as
-        /// https://kkt.tail1234.ts.net/mcp.
+        /// The new server's host and port, such as kkt.tail1234.ts.net or
+        /// 127.0.0.1:7420, completed as `kkt setup --url` completes them, or
+        /// its full MCP address, such as https://kkt.tail1234.ts.net/mcp.
         #[arg(required_unless_present = "local", conflicts_with = "local")]
         url: Option<String>,
         /// Point the clients back at the server that runs on this machine.

@@ -393,10 +393,6 @@ impl<C: ConnectionSource, D: crate::ServiceDefaults> setup::Steps for OsSteps<'_
     fn check_typed_key(&self, key: &str) -> Result<(), setup::StepError> {
         check_typed_key(key).map_err(step_error)
     }
-
-    fn check_https_address(&self, url: &str) -> Result<(), setup::HttpsRefused> {
-        check_https_address(self.parts.prober, url)
-    }
 }
 
 /// Checks that `key`, typed in for a client, is a valid access key, by
@@ -473,6 +469,10 @@ impl<C: ConnectionSource, D> setup::SwitchSteps for OsSteps<'_, '_, C, D> {
     fn check_key(&self, url: &str, key: &setup::ClientKey) -> Result<(), setup::StepError> {
         check_key(self.parts.prober, url, key).map_err(step_error)
     }
+
+    fn check_https_address(&self, url: &str) -> Result<(), setup::HttpsRefused> {
+        check_https_address(self.parts.prober, url)
+    }
 }
 
 /// What `kkt switch` does to this machine. It installs nothing, so it holds
@@ -523,6 +523,10 @@ impl<C: ConnectionSource, D> setup::SwitchSteps for OsSwitchSteps<'_, '_, C, D> 
 
     fn check_key(&self, url: &str, key: &setup::ClientKey) -> Result<(), setup::StepError> {
         check_key(self.parts.prober, url, key).map_err(step_error)
+    }
+
+    fn check_https_address(&self, url: &str) -> Result<(), setup::HttpsRefused> {
+        check_https_address(self.parts.prober, url)
     }
 }
 

@@ -4,7 +4,8 @@
 use super::ask::{Ask, Question};
 use super::flow::{ClientKey, switch_note};
 use super::record::{Record, Server};
-use crate::{AskError, StepError};
+use crate::address;
+use crate::{AskError, HttpsRefused, StepError};
 use kkt_llm_agent_config::Client;
 use std::path::PathBuf;
 
@@ -78,6 +79,16 @@ pub trait SwitchSteps {
     /// Checks, changing nothing, that the server at `url` accepts `key`.
     /// Returns the problems found as an error.
     fn check_key(&self, url: &str, key: &ClientKey) -> Result<(), StepError>;
+    /// Checks `url`, an https address, as [`SwitchSteps::check_address`]
+    /// does, changing nothing and sending no key. When it fails, says from
+    /// its first request alone whether there is no https there at all
+    /// ([`HttpsRefused::Absent`]: nothing listens, or what answers does not
+    /// speak TLS), whether nothing answered ([`HttpsRefused::Unanswered`]),
+    /// or why else ([`HttpsRefused::Failed`]: an untrusted certificate, or a
+    /// server that answered and failed a later check). `kkt setup` and `kkt switch` check
+    /// the http address they fall back to the same way, where `Absent` means
+    /// nothing listens.
+    fn check_https_address(&self, url: &str) -> Result<(), HttpsRefused>;
 }
 
 /// What to switch to, as given with `kkt switch`.
@@ -96,7 +107,8 @@ pub struct Switch {
 /// The server to switch to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// The server at this MCP address.
+    /// The server at this MCP address: a full address, used as given, or a
+    /// host and port, completed as `kkt setup` completes one.
     Url(String),
     /// The server that runs on this machine (`--local`).
     Local,
@@ -113,9 +125,14 @@ const KEY_FILE: Question = Question {
 /// changing nothing if it fails; points each client at it; and records it.
 /// On a machine that runs a server, that server stays recorded and is never
 /// touched. Returns the record written.
+///
+/// A host and port is completed by `kkt setup`'s rule, with `mcp_path`,
+/// and checked as it is completed: a value the address rule refuses is
+/// refused without repeating it. A full address is used as given.
 pub fn switch(
     how: &Switch,
     version: &str,
+    mcp_path: &str,
     ask: &dyn Ask,
     steps: &dyn SwitchSteps,
 ) -> Result<Record, SwitchError> {
@@ -123,11 +140,30 @@ pub fn switch(
         let Target::Url(url) = &how.to else {
             return Err(SwitchError::NotSetUp);
         };
-        let command = client_setup_command(url, how, steps)?;
+        let command = client_setup_command(url, mcp_path, how, steps)?;
         return Err(SwitchError::ClientSetup { command });
     };
     let before = record.for_clients();
-    let server = match &how.to {
+    // A host and port is completed, and its address checked, first: what it
+    // stands for is only known then. A full address is checked below, with
+    // the key, as it always was.
+    let (to, address_checked) = match &how.to {
+        Target::Url(given) if !address::is_full(given.trim()) => {
+            let given = given.trim();
+            let url =
+                address::answered(given, mcp_path, steps).map_err(|failure| match failure {
+                    address::Failure::Refused(problem) => SwitchError::InvalidArgument(problem),
+                    address::Failure::Failed(problem) => SwitchError::CheckFailed {
+                        url: given.to_string(),
+                        problem,
+                    },
+                })?;
+            ask.tell(&format!("Using {url}"));
+            (Target::Url(url), true)
+        }
+        to => (to.clone(), false),
+    };
+    let server = match &to {
         Target::Local if !record.runs_server() => {
             return Err(SwitchError::LocalOnClient {
                 url: record.url.clone(),
@@ -148,13 +184,16 @@ pub fn switch(
         Some(path) => ClientKey::File(path.clone()),
         None => ClientKey::None,
     };
-    steps
-        .check_address(&server.url)
-        .and_then(|()| steps.check_key(&server.url, &key))
-        .map_err(|problem| SwitchError::CheckFailed {
-            url: server.url.clone(),
-            problem,
-        })?;
+    match address_checked {
+        true => steps.check_key(&server.url, &key),
+        false => steps
+            .check_address(&server.url)
+            .and_then(|()| steps.check_key(&server.url, &key)),
+    }
+    .map_err(|problem| SwitchError::CheckFailed {
+        url: server.url.clone(),
+        problem,
+    })?;
 
     let mut chosen = match &how.clients {
         Some(chosen) => chosen.clone(),
@@ -256,15 +295,21 @@ fn with_previous(done: &str, previous: &str) -> String {
     }
 }
 
-/// The client setup command for a URL on a machine without a record.
+/// The client setup command for a URL on a machine without a record. A
+/// host and port is checked by the address rule as setup will complete it
+/// (with `mcp_path`), and passed on as given.
 fn client_setup_command(
     url: &str,
+    mcp_path: &str,
     how: &Switch,
     steps: &dyn SwitchSteps,
 ) -> Result<String, SwitchError> {
-    steps
-        .validate_address(url)
-        .map_err(SwitchError::InvalidArgument)?;
+    // A full address is checked as it was given, as it always was.
+    let given = match address::is_full(url) {
+        true => url,
+        false => url.trim(),
+    };
+    address::validated(given, mcp_path, steps).map_err(SwitchError::InvalidArgument)?;
     let quote = |word: &str| format!("'{}'", word.replace('\'', "'\\''"));
     let mut command = format!("kkt setup --mode client --url {}", quote(url.trim()));
     if let Some(path) = &how.key_file {

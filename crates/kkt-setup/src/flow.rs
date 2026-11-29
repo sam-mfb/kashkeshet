@@ -6,8 +6,9 @@ use super::adopt::{AdoptSteps, Unrecorded, adoptable};
 use super::ask::{Ask, Question};
 use super::record::{DockerSetup, Mode, Record, Server, TailscaleLogin, Unfinished};
 use super::switch::SwitchSteps;
+use crate::StepError;
+use crate::address;
 use crate::flow_error::{ResumeFrom, SetupError, Stopped, UnfinishedAdvice};
-use crate::{HttpsRefused, StepError};
 use kkt_llm_agent_config::Client;
 use kkt_names::{AdminName, MAX_ADMIN_NAME_CHARS};
 use std::path::{Path, PathBuf};
@@ -193,16 +194,6 @@ pub trait Steps: SwitchSteps + AdoptSteps {
     /// Checks, changing nothing, that `key`, typed in for a client and
     /// trimmed, is a valid access key. Returns why not as an error.
     fn check_typed_key(&self, key: &str) -> Result<(), StepError>;
-    /// Checks `url`, an https address, as [`SwitchSteps::check_address`]
-    /// does, changing nothing and sending no key. When it fails, says from
-    /// its first request alone whether there is no https there at all
-    /// ([`HttpsRefused::Absent`]: nothing listens, or what answers does not
-    /// speak TLS), whether nothing answered ([`HttpsRefused::Unanswered`]),
-    /// or why else ([`HttpsRefused::Failed`]: an untrusted certificate, or a
-    /// server that answered and failed a later check). Setup checks the
-    /// http address it falls back to the same way, where `Absent` means
-    /// nothing listens.
-    fn check_https_address(&self, url: &str) -> Result<(), HttpsRefused>;
 }
 
 const MODE: Question = Question {
@@ -1059,7 +1050,7 @@ fn checked_address(
                 .trim()
                 .to_string(),
         };
-        match answered_address(&given, mcp_path, steps) {
+        match address::answered(&given, mcp_path, steps).map_err(address::Failure::problem) {
             Ok(url) => {
                 if url != given {
                     ask.tell(&format!("Using {url}"));
@@ -1071,129 +1062,6 @@ fn checked_address(
         }
     }
 }
-
-/// The full address a server address given to setup stands for, once a
-/// server answers there.
-///
-/// An address with a scheme (`://`) is full, and stands for itself,
-/// unchanged. Anything else is a host and port, such as
-/// `kkt.tail1234.ts.net` or `127.0.0.1:7420`, with a path if one is given,
-/// else `mcp_path`. It is tried over https. Only when that first https
-/// request finds no https there at all ([`HttpsRefused::Absent`]: nothing
-/// listens, or the server does not speak TLS) and the host is on this machine
-/// ([`on_this_machine`]) is it then tried over http. Any other https
-/// failure, such as an untrusted certificate or a server that fails the
-/// check, is the answer. Setup never chooses plain http for a server across
-/// a network, where the key it checks next would cross in clear: a person
-/// who means that gives the `http://` address, which setup suggests for a
-/// host on another machine whose first https request got no TLS answer at
-/// all ([`HttpsRefused::Absent`] or [`HttpsRefused::Unanswered`]).
-///
-/// Both addresses are checked by the address rule before any is tried or
-/// said, so a refused one, such as one holding a password, is refused in
-/// the rule's own words, which never repeat it.
-fn answered_address(given: &str, mcp_path: &str, steps: &dyn Steps) -> Result<String, StepError> {
-    if given.contains("://") {
-        return steps.check_address(given).map(|()| given.to_string());
-    }
-    let path = match given.contains('/') {
-        true => "",
-        false => mcp_path,
-    };
-    let https = format!("https://{given}{path}");
-    let http = format!("http://{given}{path}");
-    steps.validate_address(&https)?;
-    steps.validate_address(&http)?;
-    let local = on_this_machine(given);
-    let refused = match steps.check_https_address(&https) {
-        Ok(()) => return Ok(https),
-        Err(HttpsRefused::Failed(problem)) => return Err(problem),
-        // On this machine, only a server that is not there or does not
-        // speak TLS is tried over http.
-        Err(HttpsRefused::Unanswered(problem)) if local => return Err(problem),
-        Err(HttpsRefused::Unanswered(problem) | HttpsRefused::Absent(problem)) => problem,
-    };
-    if !local {
-        return Err(StepError(Box::new(NoHttps {
-            https,
-            problem: refused,
-            http,
-        })));
-    }
-    // Checked as the https address was, so a refusal reads the same.
-    match steps.check_https_address(&http) {
-        Ok(()) => Ok(http),
-        Err(
-            HttpsRefused::Absent(problem)
-            | HttpsRefused::Unanswered(problem)
-            | HttpsRefused::Failed(problem),
-        ) => Err(StepError(Box::new(NoneAnswered(vec![
-            (https, refused),
-            (http, problem),
-        ])))),
-    }
-}
-
-/// Whether the host of `given`, a host and port with any path, is this
-/// machine: `localhost`, or a loopback address such as `127.0.0.1` or
-/// `[::1]`. Only an address the rule has accepted is asked about.
-fn on_this_machine(given: &str) -> bool {
-    let authority = given.split('/').next().unwrap_or(given);
-    let host = match authority.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or(rest),
-        None => authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, _port)| host),
-    };
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
-/// There is no https at a host on another machine, which setup does not try
-/// over plain http: the address tried, the problem found there, and the
-/// http address a person may give instead.
-#[derive(Debug)]
-struct NoHttps {
-    https: String,
-    problem: StepError,
-    http: String,
-}
-
-impl std::fmt::Display for NoHttps {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}: {}\nFor a server on another machine, setup tries only https. If the \
-             server uses plain http, give its full address, such as {}",
-            self.https, self.problem, self.http
-        )
-    }
-}
-
-impl std::error::Error for NoHttps {}
-
-/// No server answered at either address a host on this machine stands
-/// for: each address, with the problem found there.
-#[derive(Debug)]
-struct NoneAnswered(Vec<(String, StepError)>);
-
-impl std::fmt::Display for NoneAnswered {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut first = true;
-        for (url, problem) in &self.0 {
-            if !first {
-                writeln!(f)?;
-            }
-            first = false;
-            write!(f, "{url}: {problem}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for NoneAnswered {}
 
 /// The key, once the server at `url` accepts it. When a key fails, the
 /// address is checked again, so a problem with the address is never taken

@@ -6,7 +6,7 @@ Usage: kkt switch [OPTIONS] [URL]
 
 Arguments:
   [URL]
-          The new server's MCP address, such as https://kkt.tail1234.ts.net/mcp
+          The new server's host and port, such as kkt.tail1234.ts.net or 127.0.0.1:7420, completed as `kkt setup --url` completes them, or its full MCP address, such as https://kkt.tail1234.ts.net/mcp
 
 Options:
       --local
