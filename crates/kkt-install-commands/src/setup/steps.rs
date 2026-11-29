@@ -417,18 +417,18 @@ fn check_https_address(
     let found = tokio::runtime::Handle::current()
         .block_on(diagnostics::inspect_https_address(prober, url))
         .map_err(|e| failed(e.into()))?;
-    let (mut checks, absent) = match found {
-        kkt_diagnostics::HttpsChecks::Absent(checks) => (checks, true),
-        kkt_diagnostics::HttpsChecks::Checked(checks) => (checks, false),
+    let (mut checks, refused): (_, fn(setup::StepError) -> setup::HttpsRefused) = match found {
+        kkt_diagnostics::HttpsChecks::Absent(checks) => (checks, setup::HttpsRefused::Absent),
+        kkt_diagnostics::HttpsChecks::Unanswered(checks) => {
+            (checks, setup::HttpsRefused::Unanswered)
+        }
+        kkt_diagnostics::HttpsChecks::Checked(checks) => (checks, setup::HttpsRefused::Failed),
     };
     point_server_fix_at(
         &mut checks,
         "check the address, and that the server is running on its machine",
     );
-    only_problems(checks).map_err(|problems| match absent {
-        true => setup::HttpsRefused::Absent(step_error(problems)),
-        false => setup::HttpsRefused::Failed(step_error(problems)),
-    })
+    only_problems(checks).map_err(|problems| refused(step_error(problems)))
 }
 
 impl<C: ConnectionSource, D> setup::SwitchSteps for OsSteps<'_, '_, C, D> {
@@ -1514,30 +1514,38 @@ mod tests {
         let gone = kkt_diagnostics::Tls::NoListener;
         let refused = kkt_diagnostics::Initialized::Failed("Connection refused".into());
         let certificate = "invalid peer certificate: UnknownIssuer";
-        for (first, initialized, absent, said) in [
+        let timeout =
+            "error sending request for url (https://127.0.0.1:7420/mcp): operation timed out";
+        for (first, initialized, kind, said) in [
             (
                 kkt_diagnostics::Tls::Failed(certificate.into()),
                 refused.clone(),
-                false,
+                "failed",
                 certificate,
             ),
             (
                 kkt_diagnostics::Tls::Answered(ok.clone()),
                 refused.clone(),
-                false,
+                "failed",
                 "problem: MCP: Connection refused",
             ),
             (
                 kkt_diagnostics::Tls::NoListener,
                 refused.clone(),
-                true,
+                "absent",
                 "nothing listens there",
             ),
             (
                 kkt_diagnostics::Tls::NotTls,
                 refused.clone(),
-                true,
+                "absent",
                 "the server there does not speak https",
+            ),
+            (
+                kkt_diagnostics::Tls::NoAnswer(timeout.into()),
+                refused.clone(),
+                "unanswered",
+                timeout,
             ),
         ] {
             let prober = Turns {
@@ -1545,11 +1553,12 @@ mod tests {
                 initialized,
             };
             let refusal = check_https_address(&prober, url).expect_err("it fails");
-            let (was_absent, problems) = match refusal {
-                setup::HttpsRefused::Absent(problems) => (true, problems.to_string()),
-                setup::HttpsRefused::Failed(problems) => (false, problems.to_string()),
+            let (was, problems) = match refusal {
+                setup::HttpsRefused::Absent(problems) => ("absent", problems.to_string()),
+                setup::HttpsRefused::Unanswered(problems) => ("unanswered", problems.to_string()),
+                setup::HttpsRefused::Failed(problems) => ("failed", problems.to_string()),
             };
-            assert_eq!(was_absent, absent, "{first:?}: {problems}");
+            assert_eq!(was, kind, "{first:?}: {problems}");
             assert!(problems.contains(said), "{first:?}: {problems}");
         }
     }

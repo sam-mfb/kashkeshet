@@ -86,9 +86,13 @@ pub enum Tls {
     NoListener,
     /// Something answered, but not in TLS, as a plain-http server does.
     NotTls,
+    /// Nothing answered at all, in TLS or otherwise: connecting timed out,
+    /// or failed before any TLS was spoken, as when the host cannot be
+    /// reached or its name not found. A connection made, whatever happens
+    /// after it, is an answer. The error.
+    NoAnswer(String),
     /// The request failed some other way, such as a certificate that is not
-    /// trusted, a connection closed during the handshake, or a timeout: the
-    /// error.
+    /// trusted or a connection closed during the handshake: the error.
     Failed(String),
 }
 

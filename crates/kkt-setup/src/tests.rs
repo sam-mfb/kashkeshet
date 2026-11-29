@@ -441,6 +441,9 @@ mod flow {
         earlier: Option<Result<Record, String>>,
         /// https addresses where nothing listens or nothing speaks TLS.
         no_https: Vec<&'static str>,
+        /// https addresses where nothing answers at all, as when the
+        /// request times out.
+        unanswered: Vec<&'static str>,
         /// The clients with a kkt entry now.
         connected: Vec<Client>,
         /// Lane folders whose files are wrong.
@@ -719,6 +722,13 @@ mod flow {
                 self.checked.borrow_mut().push(format!("address {url}"));
                 return Err(HttpsRefused::Absent(StepError(
                     "problem: server: nothing listens there".into(),
+                )));
+            }
+            if self.unanswered.contains(&url) {
+                self.validate_address(url).map_err(HttpsRefused::Failed)?;
+                self.checked.borrow_mut().push(format!("address {url}"));
+                return Err(HttpsRefused::Unanswered(StepError(
+                    "problem: server: operation timed out".into(),
                 )));
             }
             self.check_address(url).map_err(HttpsRefused::Failed)
@@ -1864,6 +1874,54 @@ mod flow {
             );
             assert!(!error.contains("http://"), "{error}");
         }
+    }
+
+    /// A host on another machine where nothing answers over https at all,
+    /// as when the request times out, gets the hint to give the http
+    /// address too; on this machine it stops with its problem and is not
+    /// tried over http (N1).
+    #[test]
+    fn a_host_where_nothing_answers_over_https_gets_the_hint_only_off_this_machine() {
+        let https = "https://10.29.31.2:17599/mcp";
+        let steps = Fake {
+            unanswered: vec![https],
+            ..Fake::default()
+        };
+        let answers = Answers {
+            url: Some("10.29.31.2:17599".into()),
+            ..client_flags()
+        };
+        let error = run(&answers, "0.4.0", "/mcp", &Script::default(), &steps)
+            .expect_err("nothing answers")
+            .to_string();
+        assert!(
+            error.ends_with(
+                "https://10.29.31.2:17599/mcp: problem: server: operation timed out\n\
+                 For a server on another machine, setup tries only https. If the server \
+                 uses plain http, give its full address, such as http://10.29.31.2:17599/mcp"
+            ),
+            "{error}"
+        );
+        assert_eq!(steps.checked(), [format!("address {https}")]);
+
+        let https = "https://127.0.0.1:17599/mcp";
+        let steps = Fake {
+            unanswered: vec![https],
+            ..Fake::default()
+        };
+        let answers = Answers {
+            url: Some("127.0.0.1:17599".into()),
+            ..client_flags()
+        };
+        let error = run(&answers, "0.4.0", "/mcp", &Script::default(), &steps)
+            .expect_err("nothing answers")
+            .to_string();
+        assert!(
+            error.ends_with("\nproblem: server: operation timed out"),
+            "{error}"
+        );
+        assert!(!error.contains("http://"), "{error}");
+        assert_eq!(steps.checked(), [format!("address {https}")]);
     }
 
     /// When neither address answers for a host on this machine with no

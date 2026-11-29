@@ -1082,7 +1082,9 @@ fn checked_address(
 /// failure, such as an untrusted certificate or a server that fails the
 /// check, is the answer. Setup never chooses plain http for a server across
 /// a network, where the key it checks next would cross in clear: a person
-/// who means that gives the `http://` address.
+/// who means that gives the `http://` address, which setup suggests for a
+/// host on another machine whose first https request got no TLS answer at
+/// all ([`HttpsRefused::Absent`] or [`HttpsRefused::Unanswered`]).
 ///
 /// Both addresses are checked by the address rule before any is tried or
 /// said, so a refused one, such as one holding a password, is refused in
@@ -1099,12 +1101,16 @@ fn answered_address(given: &str, mcp_path: &str, steps: &dyn Steps) -> Result<St
     let http = format!("http://{given}{path}");
     steps.validate_address(&https)?;
     steps.validate_address(&http)?;
+    let local = on_this_machine(given);
     let refused = match steps.check_https_address(&https) {
         Ok(()) => return Ok(https),
         Err(HttpsRefused::Failed(problem)) => return Err(problem),
-        Err(HttpsRefused::Absent(problem)) => problem,
+        // On this machine, only a server that is not there or does not
+        // speak TLS is tried over http.
+        Err(HttpsRefused::Unanswered(problem)) if local => return Err(problem),
+        Err(HttpsRefused::Unanswered(problem) | HttpsRefused::Absent(problem)) => problem,
     };
-    if !on_this_machine(given) {
+    if !local {
         return Err(StepError(Box::new(NoHttps {
             https,
             problem: refused,
