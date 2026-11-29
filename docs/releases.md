@@ -21,11 +21,11 @@ To build from source instead, use the pinned Rust toolchain and run
 `cargo install --path . --locked`.
 
 Release candidates use a tag-specific installer; GitHub's `latest` URL is
-for stable releases. To install v1.0.0 specifically:
+for stable releases. To install v1.1.0 specifically:
 
 ```sh
-curl -fsSL https://github.com/sam-mfb/kashkeshet/releases/download/v1.0.0/kashkeshet-installer.sh | sh
-kkt --version # kashkeshet 1.0.0
+curl -fsSL https://github.com/sam-mfb/kashkeshet/releases/download/v1.1.0/kashkeshet-installer.sh | sh
+kkt --version # kashkeshet 1.1.0
 ```
 
 Next: run `kkt setup` to set up this machine, or `kkt upgrade` to upgrade a
@@ -48,7 +48,7 @@ For example, download and verify the Linux x86_64 archive before unpacking
 it (replace the example version with a published release):
 
 ```sh
-VERSION=v1.0.0
+VERSION=v1.1.0
 ARCHIVE=kashkeshet-x86_64-unknown-linux-gnu.tar.xz
 gh release download "$VERSION" -R sam-mfb/kashkeshet --pattern "$ARCHIVE" --pattern "$ARCHIVE.sha256"
 grep . "$ARCHIVE.sha256" | sha256sum -c - # on macOS: grep . "$ARCHIVE.sha256" | shasum -a 256 -c -
@@ -135,12 +135,17 @@ To validate locally without publishing or creating a tag, install that
 version of dist and run:
 
 ```sh
+# The tag to check: `v` and the Cargo version.
+TAG=v1.1.0
 dist plan --output-format=json
-python3 .github/scripts/check-release-tag.py v1.0.0
-dist plan --tag=v1.0.0 --output-format=json
-# The release page: the notes, then dist's generated body (here, from the plan).
-dist plan --tag=v1.0.0 --output-format=json | jq -r .announcement_github_body > generated.txt
-python3 .github/scripts/release-notes.py v1.0.0 generated.txt
+python3 .github/scripts/check-release-tag.py "$TAG"
+dist plan --tag="$TAG" --output-format=json
+# The release page: the notes, then dist's generated body (here, from the
+# plan), kept under the ignored target/ so the checkout stays clean for the
+# build below.
+mkdir -p target/tmp
+dist plan --tag="$TAG" --output-format=json | jq -r .announcement_github_body > target/tmp/release-body.txt
+python3 .github/scripts/release-notes.py "$TAG" target/tmp/release-body.txt
 python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 # Example native target; use the target shown by `rustc -vV` on your machine.
 export KKT_RELEASE_CARGO="$(command -v cargo)"
