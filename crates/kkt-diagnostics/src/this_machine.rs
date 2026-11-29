@@ -51,6 +51,32 @@ pub fn server_fix(setup: &Setup) -> Option<String> {
     }
 }
 
+/// The fix for a server at `url` that does not answer, run as `setup`, as
+/// [`server_fix`] gives it; but a loopback address (`localhost` or a
+/// loopback IP) is this machine whatever `setup` says, so a client's gets a
+/// fix that says so, not that the server is on another machine.
+pub fn server_fix_at(setup: &Setup, url: &str) -> Option<String> {
+    match setup {
+        Setup::Client if is_loopback(url) => Some(LOOPBACK_CLIENT_FIX.to_string()),
+        _ => server_fix(setup),
+    }
+}
+
+/// The fix for a client's server at a loopback address that does not
+/// answer. This machine runs no server of its own that kkt manages, so it
+/// names no command that starts one.
+const LOOPBACK_CLIENT_FIX: &str = "this address is on this machine: start the server that should answer there, or check the address";
+
+/// Whether `url`'s host is this machine: `localhost`, or a loopback IP.
+fn is_loopback(url: &str) -> bool {
+    match url::Url::parse(url).ok().as_ref().and_then(url::Url::host) {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// The fix for an operator web key that does not work, on a machine run as
 /// `setup` (`None` when not known).
 pub fn web_key_fix(setup: Option<&Setup>) -> String {
@@ -414,5 +440,45 @@ mod pins {
     #[test]
     fn a_service_has_no_server_fix_of_its_own() {
         assert_eq!(server_fix(&Setup::Service), None);
+    }
+
+    /// A loopback address is this machine whatever the record says: a
+    /// client's record does not make its fix say "another machine" (N3).
+    #[test]
+    fn a_loopback_address_never_gets_the_other_machine_fix() {
+        for url in [
+            "http://127.0.0.1:7420/mcp",
+            "https://127.1.2.3:7420/mcp",
+            "http://localhost:7420/mcp",
+            "http://LOCALHOST/mcp",
+            "http://[::1]:7420/mcp",
+        ] {
+            let fix = server_fix_at(&Setup::Client, url).expect("a fix");
+            assert!(!fix.contains("another machine"), "{url}: {fix}");
+            assert!(fix.contains("on this machine"), "{url}: {fix}");
+        }
+        for url in [
+            "https://kkt.tail1234.ts.net/mcp",
+            "http://192.168.1.5:7420/mcp",
+            "http://127.0.0.1.example/mcp",
+            "not a url",
+        ] {
+            assert_eq!(
+                server_fix_at(&Setup::Client, url),
+                server_fix(&Setup::Client),
+                "{url}"
+            );
+        }
+        let docker = Setup::Docker {
+            folder: PathBuf::from("/k"),
+        };
+        assert_eq!(
+            server_fix_at(&docker, "http://127.0.0.1:7420/mcp"),
+            server_fix(&docker)
+        );
+        assert_eq!(
+            server_fix_at(&Setup::Service, "http://127.0.0.1:7420/mcp"),
+            None
+        );
     }
 }

@@ -25,6 +25,9 @@ pub enum HttpsChecks {
     /// No https there: nothing listens, or what answers does not speak
     /// TLS. The server check's problem, saying which.
     Absent(Vec<Check>),
+    /// Nothing answered at all: the request timed out, or the connection
+    /// failed before any TLS was spoken. The server check's problem.
+    Unanswered(Vec<Check>),
     /// Something spoke TLS there, or the request failed some other way,
     /// such as an untrusted certificate: the checks, as
     /// [`crate::Inspector::address`] makes them.
@@ -47,6 +50,11 @@ pub(crate) async fn https_checks(prober: &dyn Prober, url: &str) -> Result<Https
     let answered: Answered = match prober.tls(url).await? {
         Tls::NoListener => return Ok(absent("nothing listens there")),
         Tls::NotTls => return Ok(absent("the server there does not speak https")),
+        Tls::NoAnswer(e) => {
+            return Ok(HttpsChecks::Unanswered(
+                checks_after(prober, url, None, Err(e)).await?,
+            ));
+        }
         Tls::Answered(status) => Ok(status),
         Tls::Failed(e) => Err(e),
     };

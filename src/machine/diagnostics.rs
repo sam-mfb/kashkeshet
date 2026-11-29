@@ -62,6 +62,7 @@ impl Prober for Probe {
                 kkt_probe::Tls::Answered(answered) => Tls::Answered(status(answered)),
                 kkt_probe::Tls::NoListener => Tls::NoListener,
                 kkt_probe::Tls::NotTls => Tls::NotTls,
+                kkt_probe::Tls::NoAnswer(e) => Tls::NoAnswer(e),
                 kkt_probe::Tls::Failed(e) => Tls::Failed(e),
             })
         })

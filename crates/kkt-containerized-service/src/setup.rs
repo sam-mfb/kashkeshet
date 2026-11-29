@@ -163,11 +163,16 @@ pub(crate) fn say_saved(tell: &dyn Tell, saved: &SavedKeys) {
         saved.web.display()
     ));
     if let Some(admin) = &saved.admin {
-        tell.say(&format!(
-            "The admin key for /mcp-admin is saved in {}. Read it with `kkt key show --admin`.",
-            admin.display()
-        ));
+        say_admin_saved(tell, admin);
     }
+}
+
+/// Says where the admin key's copy is, and how to read it.
+pub(crate) fn say_admin_saved(tell: &dyn Tell, admin: &Path) {
+    tell.say(&format!(
+        "The admin key for /mcp-admin is saved in {}. Read it with `kkt key show --admin`.",
+        admin.display()
+    ));
 }
 
 /// Waits for the running server to have its access and web keys, then

@@ -27,7 +27,7 @@ use std::path::Path;
 use std::time::Duration;
 pub use this_machine::{
     DockerKkt, ServiceSeen, Setup, TailscaleLogin, Unknown, UnrecordedServer, WebKeyCopy,
-    admin_key_fix, docker_check, docker_web_key_check, server_fix, service_check,
+    admin_key_fix, docker_check, docker_web_key_check, server_fix, server_fix_at, service_check,
     tailscale_login_check, unrecorded_check, web_key_fix,
 };
 pub use wait::{SetupServer, Wait, setup_wait, until_reachable};
@@ -233,6 +233,8 @@ pub async fn inspect_address(prober: &dyn Prober, url: &str) -> Result<Vec<Check
 /// them, from a first request that also says whether there is https there
 /// at all: nothing listens, or what answers does not speak TLS
 /// ([`HttpsChecks::Absent`]). That is decided by the first request alone.
+/// An http address is checked the same way, where `Absent` means nothing
+/// listens.
 pub async fn inspect_https_address(
     prober: &dyn Prober,
     url: &str,

@@ -8,6 +8,7 @@
 //! and carries out what is decided here, so every rule here is tested
 //! directly.
 
+mod address;
 mod adopt;
 pub mod ask;
 mod flow;

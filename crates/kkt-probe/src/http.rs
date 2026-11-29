@@ -26,14 +26,29 @@ impl HttpProber {
         })
     }
 
-    /// A plain GET of `url`, an https address: whether anything there
-    /// speaks TLS ([`Tls`]). No key is sent.
+    /// A plain GET of `url`: for an https address, whether anything there
+    /// speaks TLS ([`Tls`]). For an http address it says only whether
+    /// anything answers: [`Tls::NotTls`] never comes. No key is sent.
+    ///
+    /// Connecting, the TLS handshake included, may take the settings'
+    /// timeout, and the whole request twice that, so a connection that
+    /// timed out is told from a request that timed out once connected: only
+    /// the first got no answer.
     pub async fn tls(&self, url: &str) -> Result<Tls, Unprobed> {
         let url = parse(url)?;
-        let client = client(self.settings)?;
+        let client = client_with(self.settings, self.settings.timeout.saturating_mul(2))?;
         Ok(match client.get(url).send().await {
             Ok(response) => Tls::Answered(status(response.status())),
-            Err(e) => tls_failure(&e).unwrap_or_else(|| Tls::Failed(e.to_string())),
+            Err(e) => tls_failure(&e).unwrap_or_else(|| {
+                // A connection that failed, or timed out, before any TLS was
+                // spoken got no answer. Any TLS error is an answer, and so
+                // is a connection made, whatever happens after it.
+                if e.is_connect() && !tls_spoken(&e) {
+                    Tls::NoAnswer(e.to_string())
+                } else {
+                    Tls::Failed(e.to_string())
+                }
+            }),
         })
     }
 
@@ -99,8 +114,14 @@ fn parse(url: &str) -> Result<Url, Unprobed> {
 }
 
 fn client(settings: Settings) -> Result<Client, Unprobed> {
+    client_with(settings, settings.timeout)
+}
+
+/// A client that may take the settings' timeout to connect and `total` for
+/// a whole request.
+fn client_with(settings: Settings, total: std::time::Duration) -> Result<Client, Unprobed> {
     Client::builder()
-        .timeout(settings.timeout)
+        .timeout(total)
         .connect_timeout(settings.timeout)
         .redirect(Policy::none())
         .no_proxy()
@@ -134,6 +155,23 @@ fn tls_failure(error: &(dyn std::error::Error + 'static)) -> Option<Tls> {
         return Some(Tls::NotTls);
     }
     error.source().and_then(tls_failure)
+}
+
+/// Whether `error` shows that TLS was spoken at all: an error of rustls',
+/// such as a certificate it does not trust, or the connection closed in
+/// the middle of the handshake. Followed as [`tls_failure`] follows it.
+fn tls_spoken(error: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        if io.kind() == std::io::ErrorKind::UnexpectedEof {
+            return true;
+        }
+        if let Some(inner) = io.get_ref()
+            && tls_spoken(inner)
+        {
+            return true;
+        }
+    }
+    error.downcast_ref::<rustls::Error>().is_some() || error.source().is_some_and(tls_spoken)
 }
 
 fn status(code: StatusCode) -> Status {
@@ -251,14 +289,18 @@ mod tests {
         address
     }
 
-    fn prober() -> HttpProber {
-        HttpProber::new(Settings {
+    fn settings() -> Settings {
+        Settings {
             timeout: std::time::Duration::from_secs(5),
             max_response_bytes: 1024,
             protocol_version: "2025-06-18",
             client_name: "probe-test",
             client_version: "0",
-        })
+        }
+    }
+
+    fn prober() -> HttpProber {
+        HttpProber::new(settings())
     }
 
     #[tokio::test]
@@ -275,6 +317,51 @@ mod tests {
         drop(free);
         let found = prober().tls(&format!("https://{address}/mcp")).await;
         assert_eq!(found, Ok(Tls::NoListener));
+    }
+
+    /// A server that takes the connection and never answers gives no
+    /// answer at all (N1).
+    #[tokio::test]
+    async fn tls_says_when_nothing_answers_in_time() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        // Keep each connection open, saying nothing, until the test ends.
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        let prober = HttpProber::new(Settings {
+            timeout: std::time::Duration::from_millis(300),
+            ..settings()
+        });
+        let found = prober.tls(&format!("https://{address}/mcp")).await;
+        assert!(matches!(found, Ok(Tls::NoAnswer(_))), "{found:?}");
+    }
+
+    /// A server that takes the connection and then never answers the
+    /// request has answered: the connection was made, so it is a failure,
+    /// not "no answer". Over https that is a TLS connection made; here,
+    /// over http, the same rule on a plain one (review of N1).
+    #[tokio::test]
+    async fn tls_calls_a_timeout_after_connecting_a_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        // Keep each connection open, reading the request and saying
+        // nothing, until the test ends.
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        let prober = HttpProber::new(Settings {
+            timeout: std::time::Duration::from_millis(300),
+            ..settings()
+        });
+        let found = prober.tls(&format!("http://{address}/mcp")).await;
+        assert!(matches!(found, Ok(Tls::Failed(_))), "{found:?}");
     }
 
     /// A connection closed during the handshake could be a TLS server that

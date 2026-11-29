@@ -4,13 +4,14 @@
 use crate::ContainerError;
 use crate::KeyCopies;
 use crate::in_server::SERVER;
-use crate::setup::{Parts, ServerKey, read_admin_key, save_keys, say_saved, wait_for_key};
+use crate::setup::{Parts, ServerKey, read_admin_key, save_keys, say_admin_saved, wait_for_key};
 use kkt_container::{Output, Project, User};
 use std::path::PathBuf;
 
 /// Gives the running server an admin key named `name`, unless it has one,
 /// then restarts it so it serves `/mcp-admin`; then saves the keys' copies
-/// where `keys` says, as setup does, and returns the admin key's. No key is
+/// where `keys` says, as setup does, says where the admin key's copy is,
+/// and returns it. No key is
 /// shown or put in a command's arguments or an error; the name, which is
 /// not secret, is.
 ///
@@ -47,12 +48,15 @@ pub(crate) async fn add_admin_key(
     projects
         .restart(project, SERVER, Output::Terminal)
         .map_err(|e| ContainerError::from_tool(projects, e))?;
+    // Only the admin key is new: the web key's line was said when kkt was
+    // set up, and saying it again would repeat it.
     let saved = save_keys(parts, project, keys).await?;
-    say_saved(tell, &saved);
-    saved.admin.ok_or_else(|| {
+    let admin = saved.admin.ok_or_else(|| {
         ContainerError::unexpected(
             "`kkt key show --admin`",
             "kkt has no admin key after making one",
         )
-    })
+    })?;
+    say_admin_saved(tell, &admin);
+    Ok(admin)
 }
