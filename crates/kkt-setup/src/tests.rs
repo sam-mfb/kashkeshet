@@ -4005,6 +4005,30 @@ mod flow {
             }
         }
 
+        /// A full address the address rule refuses is never repeated,
+        /// with or without a record, and nothing is asked or changed.
+        #[test]
+        fn a_refused_full_address_is_never_repeated() {
+            for given in [
+                "https://kkt:hunter2@kkt.example/mcp",
+                "https://kkt.example/mcp?token=hunter2",
+                "https://kkt.example/mcp#hunter2",
+            ] {
+                for steps in [on(client_record()), on(docker_record()), Fake::default()] {
+                    let ask = Script::default();
+                    let error = switch(&to(given), "0.8.0", "/mcp", &ask, &steps)
+                        .expect_err("refused")
+                        .to_string();
+                    assert!(!error.contains("hunter2"), "{error}");
+                    assert!(error.contains("put credentials in the key file"), "{error}");
+                    assert!(!told(&ask).contains("hunter2"), "{}", told(&ask));
+                    assert!(ask.asked.borrow().is_empty(), "{given}");
+                    assert!(steps.checked().is_empty(), "{given}");
+                    assert!(steps.done().is_empty(), "{given}");
+                }
+            }
+        }
+
         /// With no record, a host and port is passed on to setup as given.
         #[test]
         fn with_no_record_a_host_and_port_is_passed_on_to_setup() {

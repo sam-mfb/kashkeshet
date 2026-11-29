@@ -660,6 +660,25 @@ async fn kkt_switch_takes_a_host_and_port() {
     new.kill().await.expect("stop kkt");
 }
 
+/// `kkt switch` never repeats a full address the address rule refuses, on a
+/// machine with a record as on one without: it may hold a password or a
+/// token.
+#[tokio::test]
+async fn kkt_switch_never_repeats_a_refused_address() {
+    let home = temp_home("switch-secret");
+    write_record(&home, EARLIER);
+    for given in [
+        "https://kkt:hunter2@new.example/mcp",
+        "https://new.example/mcp?token=hunter2",
+    ] {
+        let (ok, said) = kkt(&home, &["switch", given, "--clients", "none"]).await;
+        assert!(!ok, "{said}");
+        assert!(said.contains("put credentials in the key file"), "{said}");
+        assert!(!said.contains("hunter2"), "{said}");
+        assert_eq!(record_text(&home), EARLIER);
+    }
+}
+
 #[tokio::test]
 async fn kkt_switch_moves_a_client_machine_to_another_server() {
     let (_old_home, mut old, old_url, old_key) = keyed_server("switch-old").await;

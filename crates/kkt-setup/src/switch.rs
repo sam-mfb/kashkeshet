@@ -161,6 +161,15 @@ pub fn switch(
             ask.tell(&format!("Using {url}"));
             (Target::Url(url), true)
         }
+        // A full address the address rule refuses is refused before
+        // anything else, in the rule's words, which never repeat it: it may
+        // hold a password or a token.
+        Target::Url(given) => {
+            steps
+                .validate_address(given.trim())
+                .map_err(SwitchError::InvalidArgument)?;
+            (how.to.clone(), false)
+        }
         to => (to.clone(), false),
     };
     let server = match &to {
