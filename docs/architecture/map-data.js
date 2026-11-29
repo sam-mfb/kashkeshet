@@ -3,7 +3,7 @@
 // programs' assembly flows from assembly.json, both written by hand.
 // Do not edit: run the script again.
 window.KKT_GRAPH = {
- "commit": "8dd2ac25",
+ "commit": "f7e601b8",
  "crates": [
   {
    "bins": [
