@@ -125,8 +125,9 @@ pub trait Prober: Sync {
     /// closing any session it opens.
     fn initialize<'a>(&'a self, url: &'a str, key: Option<&'a str>) -> Probing<'a, Initialized>;
 
-    /// A plain GET of `url`, an https address, with no key: whether
-    /// anything there speaks TLS.
+    /// A plain GET of `url`, with no key: for an https address, whether
+    /// anything there speaks TLS. For an http address it says only whether
+    /// anything answers ([`Tls::NotTls`] never comes).
     fn tls<'a>(&'a self, url: &'a str) -> Probing<'a, Tls>;
 }
 

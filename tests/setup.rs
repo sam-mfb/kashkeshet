@@ -463,6 +463,32 @@ async fn a_client_machine_is_set_up_from_a_host_and_port() {
     server.kill().await.expect("stop kkt");
 }
 
+/// A host and port on this machine where nothing listens: both the https
+/// and the http address say so in the same words (N2).
+#[tokio::test]
+async fn a_host_and_port_where_nothing_listens_says_so_for_both_schemes() {
+    let home = temp_home("host-port-nothing");
+    let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let host_port = free.local_addr().expect("address").to_string();
+    drop(free);
+    let (ok, said) = setup_client(
+        &home,
+        &host_port,
+        &home.join("no-key"),
+        &["--clients", "none"],
+    )
+    .await;
+    assert!(!ok, "{said}");
+    for scheme in ["https", "http"] {
+        assert!(
+            said.contains(&format!(
+                "{scheme}://{host_port}/mcp: problem: server: nothing listens there"
+            )),
+            "{scheme}: {said}"
+        );
+    }
+}
+
 /// A host and port holding a password or a token is refused before any
 /// server is asked, and the refusal never repeats the secret (#700).
 #[tokio::test]

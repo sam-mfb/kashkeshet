@@ -197,8 +197,11 @@ pub trait Steps: SwitchSteps + AdoptSteps {
     /// does, changing nothing and sending no key. When it fails, says from
     /// its first request alone whether there is no https there at all
     /// ([`HttpsRefused::Absent`]: nothing listens, or what answers does not
-    /// speak TLS), or why else ([`HttpsRefused::Failed`]: an untrusted
-    /// certificate, or a server that answered and failed a later check).
+    /// speak TLS), whether nothing answered ([`HttpsRefused::Unanswered`]),
+    /// or why else ([`HttpsRefused::Failed`]: an untrusted certificate, or a
+    /// server that answered and failed a later check). Setup checks the
+    /// http address it falls back to the same way, where `Absent` means
+    /// nothing listens.
     fn check_https_address(&self, url: &str) -> Result<(), HttpsRefused>;
 }
 
@@ -1117,9 +1120,14 @@ fn answered_address(given: &str, mcp_path: &str, steps: &dyn Steps) -> Result<St
             http,
         })));
     }
-    match steps.check_address(&http) {
+    // Checked as the https address was, so a refusal reads the same.
+    match steps.check_https_address(&http) {
         Ok(()) => Ok(http),
-        Err(problem) => Err(StepError(Box::new(NoneAnswered(vec![
+        Err(
+            HttpsRefused::Absent(problem)
+            | HttpsRefused::Unanswered(problem)
+            | HttpsRefused::Failed(problem),
+        ) => Err(StepError(Box::new(NoneAnswered(vec![
             (https, refused),
             (http, problem),
         ])))),

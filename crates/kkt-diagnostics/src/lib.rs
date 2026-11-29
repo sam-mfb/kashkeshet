@@ -233,6 +233,8 @@ pub async fn inspect_address(prober: &dyn Prober, url: &str) -> Result<Vec<Check
 /// them, from a first request that also says whether there is https there
 /// at all: nothing listens, or what answers does not speak TLS
 /// ([`HttpsChecks::Absent`]). That is decided by the first request alone.
+/// An http address is checked the same way, where `Absent` means nothing
+/// listens.
 pub async fn inspect_https_address(
     prober: &dyn Prober,
     url: &str,

@@ -1933,9 +1933,10 @@ mod flow {
             Reply::Text("127.0.0.1:7421"),
             Reply::Text("https://kkt.tail1234.ts.net/mcp"),
         ]);
+        // Nothing listens there: the http address is refused as the https
+        // one was, and its line says so the same way (N2).
         let steps = Fake {
-            bad_addresses: vec!["https://127.0.0.1:7421/mcp", "http://127.0.0.1:7421/mcp"],
-            no_https: vec!["https://127.0.0.1:7421/mcp"],
+            no_https: vec!["https://127.0.0.1:7421/mcp", "http://127.0.0.1:7421/mcp"],
             ..Fake::default()
         };
         let answers = Answers {
@@ -1948,7 +1949,7 @@ mod flow {
             ask.told.borrow()[0],
             "That address did not work:\n\
              https://127.0.0.1:7421/mcp: problem: server: nothing listens there\n\
-             http://127.0.0.1:7421/mcp: problem: server: connection refused"
+             http://127.0.0.1:7421/mcp: problem: server: nothing listens there"
         );
     }
 

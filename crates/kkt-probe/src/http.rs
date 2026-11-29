@@ -26,8 +26,9 @@ impl HttpProber {
         })
     }
 
-    /// A plain GET of `url`, an https address: whether anything there
-    /// speaks TLS ([`Tls`]). No key is sent.
+    /// A plain GET of `url`: for an https address, whether anything there
+    /// speaks TLS ([`Tls`]). For an http address it says only whether
+    /// anything answers: [`Tls::NotTls`] never comes. No key is sent.
     ///
     /// Connecting, the TLS handshake included, may take the settings'
     /// timeout, and the whole request twice that, so a connection that
