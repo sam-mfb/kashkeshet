@@ -463,6 +463,32 @@ async fn a_client_machine_is_set_up_from_a_host_and_port() {
     server.kill().await.expect("stop kkt");
 }
 
+/// A host and port on this machine where nothing listens: both the https
+/// and the http address say so in the same words (N2).
+#[tokio::test]
+async fn a_host_and_port_where_nothing_listens_says_so_for_both_schemes() {
+    let home = temp_home("host-port-nothing");
+    let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let host_port = free.local_addr().expect("address").to_string();
+    drop(free);
+    let (ok, said) = setup_client(
+        &home,
+        &host_port,
+        &home.join("no-key"),
+        &["--clients", "none"],
+    )
+    .await;
+    assert!(!ok, "{said}");
+    for scheme in ["https", "http"] {
+        assert!(
+            said.contains(&format!(
+                "{scheme}://{host_port}/mcp: problem: server: nothing listens there"
+            )),
+            "{scheme}: {said}"
+        );
+    }
+}
+
 /// A host and port holding a password or a token is refused before any
 /// server is asked, and the refusal never repeats the secret (#700).
 #[tokio::test]
@@ -582,6 +608,77 @@ fn arg(path: &Path) -> &str {
 /// A client machine set up for one server moves to another with `kkt
 /// switch`: its connected client is rewritten (the old config kept as a
 /// backup), and doctor and register use the new server without flags.
+/// `kkt switch` takes a host and port as `kkt setup` does: a local server
+/// that speaks plain http is found over http, and its full address
+/// recorded; one holding a secret is refused without repeating it (N5).
+#[tokio::test]
+async fn kkt_switch_takes_a_host_and_port() {
+    let (_old_home, mut old, old_url, old_key) = keyed_server("switch-hp-old").await;
+    let (_new_home, mut new, new_url, new_key) = keyed_server("switch-hp-new").await;
+    let home = temp_home("switch-hp-client");
+    let (ok, said) = setup_client(&home, &old_url, &old_key, &["--clients", "none"]).await;
+    assert!(ok, "{said}");
+    let host_port = new_url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .expect("an http address ending in /mcp");
+
+    let secret = format!("kkt:hunter2@{host_port}");
+    let (ok, said) = kkt(
+        &home,
+        &[
+            "switch",
+            &secret,
+            "--key-file",
+            arg(&new_key),
+            "--clients",
+            "none",
+        ],
+    )
+    .await;
+    assert!(!ok, "{said}");
+    assert!(!said.contains("hunter2"), "{said}");
+    assert!(record_text(&home).contains(&format!("url = \"{old_url}\"")));
+
+    let (ok, said) = kkt(
+        &home,
+        &[
+            "switch",
+            host_port,
+            "--key-file",
+            arg(&new_key),
+            "--clients",
+            "none",
+        ],
+    )
+    .await;
+    assert!(ok, "{said}");
+    assert!(said.contains(&format!("Using {new_url}")), "{said}");
+    let record = record_text(&home);
+    assert!(record.contains(&format!("url = \"{new_url}\"")), "{record}");
+    old.kill().await.expect("stop kkt");
+    new.kill().await.expect("stop kkt");
+}
+
+/// `kkt switch` never repeats a full address the address rule refuses, on a
+/// machine with a record as on one without: it may hold a password or a
+/// token.
+#[tokio::test]
+async fn kkt_switch_never_repeats_a_refused_address() {
+    let home = temp_home("switch-secret");
+    write_record(&home, EARLIER);
+    for given in [
+        "https://kkt:hunter2@new.example/mcp",
+        "https://new.example/mcp?token=hunter2",
+    ] {
+        let (ok, said) = kkt(&home, &["switch", given, "--clients", "none"]).await;
+        assert!(!ok, "{said}");
+        assert!(said.contains("put credentials in the key file"), "{said}");
+        assert!(!said.contains("hunter2"), "{said}");
+        assert_eq!(record_text(&home), EARLIER);
+    }
+}
+
 #[tokio::test]
 async fn kkt_switch_moves_a_client_machine_to_another_server() {
     let (_old_home, mut old, old_url, old_key) = keyed_server("switch-old").await;
@@ -1363,6 +1460,23 @@ async fn on_a_client_machine_doctor_has_no_line_about_a_server_here() {
     assert!(!said.contains("this machine's kkt"), "{said}");
 }
 
+/// A loopback address is this machine whatever the record says: on a
+/// client machine, `kkt doctor --url` at a loopback address where nothing
+/// listens is not told the server runs on another machine (N3).
+#[tokio::test]
+async fn on_a_client_machine_doctor_at_a_loopback_address_says_it_is_this_machine() {
+    let home = temp_home("doctor-client-loopback");
+    write_record(&home, CLIENT);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/mcp", free.local_addr().expect("address"));
+    drop(free);
+    let (ok, said) = kkt(&home, &["doctor", "--url", &url]).await;
+    assert!(!ok, "{said}");
+    assert!(said.contains("problem: server:"), "{said}");
+    assert!(!said.contains("another machine"), "{said}");
+    assert!(said.contains("this address is on this machine"), "{said}");
+}
+
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -1592,7 +1706,8 @@ async fn doctor_does_not_tell_a_docker_or_client_machine_to_start_the_service() 
         said.contains("this machine runs kkt in Docker: run `kkt status`, or start it with `cd "),
         "{said}"
     );
-    // A client machine's server is on another machine.
+    // A client machine's server at a loopback address is on this machine
+    // (N3), but not the kkt service's to start.
     let home = temp_home("doctor-hint-client");
     write_record(
         &home,
@@ -1618,10 +1733,8 @@ async fn doctor_does_not_tell_a_docker_or_client_machine_to_start_the_service() 
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!said.contains("kkt service start"), "{said}");
-    assert!(
-        said.contains("the server runs on another machine"),
-        "{said}"
-    );
+    assert!(!said.contains("another machine"), "{said}");
+    assert!(said.contains("this address is on this machine"), "{said}");
 }
 
 /// `kkt setup --lanes` checks each lane as `kkt lanes import` would, with

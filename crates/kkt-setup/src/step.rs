@@ -14,6 +14,10 @@ pub enum HttpsRefused {
     /// does not speak TLS. The problems found.
     #[error(transparent)]
     Absent(StepError),
+    /// Nothing answered at all: the request timed out, or the connection
+    /// failed before any TLS was spoken. The problems found.
+    #[error(transparent)]
+    Unanswered(StepError),
     /// Anything else, such as an untrusted certificate, or an https server
     /// that fails the check. The problems found.
     #[error(transparent)]

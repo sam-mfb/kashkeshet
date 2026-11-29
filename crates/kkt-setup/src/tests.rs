@@ -441,6 +441,9 @@ mod flow {
         earlier: Option<Result<Record, String>>,
         /// https addresses where nothing listens or nothing speaks TLS.
         no_https: Vec<&'static str>,
+        /// https addresses where nothing answers at all, as when the
+        /// request times out.
+        unanswered: Vec<&'static str>,
         /// The clients with a kkt entry now.
         connected: Vec<Client>,
         /// Lane folders whose files are wrong.
@@ -711,18 +714,6 @@ mod flow {
             }
             .map_err(|said| StepError(said.into()))
         }
-        /// Checks the address as [`SwitchSteps::check_address`] does; one
-        /// in `no_https` is refused as having no https there.
-        fn check_https_address(&self, url: &str) -> Result<(), HttpsRefused> {
-            if self.no_https.contains(&url) {
-                self.validate_address(url).map_err(HttpsRefused::Failed)?;
-                self.checked.borrow_mut().push(format!("address {url}"));
-                return Err(HttpsRefused::Absent(StepError(
-                    "problem: server: nothing listens there".into(),
-                )));
-            }
-            self.check_address(url).map_err(HttpsRefused::Failed)
-        }
     }
 
     impl SwitchSteps for Fake {
@@ -815,6 +806,25 @@ mod flow {
                 ));
             }
             Ok(())
+        }
+        /// Checks the address as [`SwitchSteps::check_address`] does; one
+        /// in `no_https` is refused as having no https there.
+        fn check_https_address(&self, url: &str) -> Result<(), HttpsRefused> {
+            if self.no_https.contains(&url) {
+                self.validate_address(url).map_err(HttpsRefused::Failed)?;
+                self.checked.borrow_mut().push(format!("address {url}"));
+                return Err(HttpsRefused::Absent(StepError(
+                    "problem: server: nothing listens there".into(),
+                )));
+            }
+            if self.unanswered.contains(&url) {
+                self.validate_address(url).map_err(HttpsRefused::Failed)?;
+                self.checked.borrow_mut().push(format!("address {url}"));
+                return Err(HttpsRefused::Unanswered(StepError(
+                    "problem: server: operation timed out".into(),
+                )));
+            }
+            self.check_address(url).map_err(HttpsRefused::Failed)
         }
     }
 
@@ -1866,6 +1876,54 @@ mod flow {
         }
     }
 
+    /// A host on another machine where nothing answers over https at all,
+    /// as when the request times out, gets the hint to give the http
+    /// address too; on this machine it stops with its problem and is not
+    /// tried over http (N1).
+    #[test]
+    fn a_host_where_nothing_answers_over_https_gets_the_hint_only_off_this_machine() {
+        let https = "https://10.29.31.2:17599/mcp";
+        let steps = Fake {
+            unanswered: vec![https],
+            ..Fake::default()
+        };
+        let answers = Answers {
+            url: Some("10.29.31.2:17599".into()),
+            ..client_flags()
+        };
+        let error = run(&answers, "0.4.0", "/mcp", &Script::default(), &steps)
+            .expect_err("nothing answers")
+            .to_string();
+        assert!(
+            error.ends_with(
+                "https://10.29.31.2:17599/mcp: problem: server: operation timed out\n\
+                 For a server on another machine, setup tries only https. If the server \
+                 uses plain http, give its full address, such as http://10.29.31.2:17599/mcp"
+            ),
+            "{error}"
+        );
+        assert_eq!(steps.checked(), [format!("address {https}")]);
+
+        let https = "https://127.0.0.1:17599/mcp";
+        let steps = Fake {
+            unanswered: vec![https],
+            ..Fake::default()
+        };
+        let answers = Answers {
+            url: Some("127.0.0.1:17599".into()),
+            ..client_flags()
+        };
+        let error = run(&answers, "0.4.0", "/mcp", &Script::default(), &steps)
+            .expect_err("nothing answers")
+            .to_string();
+        assert!(
+            error.ends_with("\nproblem: server: operation timed out"),
+            "{error}"
+        );
+        assert!(!error.contains("http://"), "{error}");
+        assert_eq!(steps.checked(), [format!("address {https}")]);
+    }
+
     /// When neither address answers for a host on this machine with no
     /// https, each is said with its problem, and the question is asked
     /// again.
@@ -1875,9 +1933,10 @@ mod flow {
             Reply::Text("127.0.0.1:7421"),
             Reply::Text("https://kkt.tail1234.ts.net/mcp"),
         ]);
+        // Nothing listens there: the http address is refused as the https
+        // one was, and its line says so the same way (N2).
         let steps = Fake {
-            bad_addresses: vec!["https://127.0.0.1:7421/mcp", "http://127.0.0.1:7421/mcp"],
-            no_https: vec!["https://127.0.0.1:7421/mcp"],
+            no_https: vec!["https://127.0.0.1:7421/mcp", "http://127.0.0.1:7421/mcp"],
             ..Fake::default()
         };
         let answers = Answers {
@@ -1890,7 +1949,7 @@ mod flow {
             ask.told.borrow()[0],
             "That address did not work:\n\
              https://127.0.0.1:7421/mcp: problem: server: nothing listens there\n\
-             http://127.0.0.1:7421/mcp: problem: server: connection refused"
+             http://127.0.0.1:7421/mcp: problem: server: nothing listens there"
         );
     }
 
@@ -3688,7 +3747,7 @@ mod flow {
         #[test]
         fn every_switch_refusal_says_what_it_always_said() {
             let said = |how: &Switch, steps: &Fake| {
-                switch(how, "0.8.0", &Script::default(), steps)
+                switch(how, "0.8.0", "/mcp", &Script::default(), steps)
                     .expect_err("refused")
                     .to_string()
             };
@@ -3753,7 +3812,7 @@ mod flow {
                 ..on(client_record())
             };
             let ask = Script::default();
-            let record = switch(&to(OTHER), "0.8.0", &ask, &steps).expect("switch");
+            let record = switch(&to(OTHER), "0.8.0", "/mcp", &ask, &steps).expect("switch");
             assert_eq!(
                 record,
                 Record {
@@ -3802,6 +3861,7 @@ mod flow {
                     clients: None,
                 },
                 "1.0.0",
+                "/mcp",
                 &ask,
                 &steps,
             )
@@ -3839,18 +3899,169 @@ mod flow {
                     ..on(client_record())
                 },
             ] {
-                let error = switch(&to(OTHER), "0.8.0", &Script::default(), &steps)
+                let error = switch(&to(OTHER), "0.8.0", "/mcp", &Script::default(), &steps)
                     .expect_err("check")
                     .to_string();
                 assert!(error.contains("nothing was changed"), "{error}");
                 assert!(steps.done().is_empty(), "{:?}", steps.done());
             }
             let steps = on(client_record());
-            let error = switch(&to("kkt.example/mcp"), "0.8.0", &Script::default(), &steps)
-                .expect_err("url")
-                .to_string();
+            let error = switch(
+                &to("ftp://kkt.example/mcp"),
+                "0.8.0",
+                "/mcp",
+                &Script::default(),
+                &steps,
+            )
+            .expect_err("url")
+            .to_string();
             assert!(error.contains("must be an absolute http://"), "{error}");
             assert!(steps.done().is_empty());
+        }
+
+        /// A host and port is completed by setup's rule, says which address
+        /// it used, and records that full address, checking the address
+        /// only once (N5).
+        #[test]
+        fn a_host_and_port_is_completed_as_setup_completes_it() {
+            let steps = Fake {
+                connected: vec![Client::Codex],
+                ..on(client_record())
+            };
+            let ask = Script::default();
+            let record =
+                switch(&to(" other.example "), "0.8.0", "/mcp", &ask, &steps).expect("switch");
+            assert_eq!(record.url, OTHER);
+            assert!(
+                told(&ask).starts_with(&format!("Using {OTHER}")),
+                "{}",
+                told(&ask)
+            );
+            assert_eq!(
+                steps.checked(),
+                [
+                    format!("address {OTHER}"),
+                    format!("key file /keys/old for {OTHER}"),
+                ]
+            );
+
+            // On this machine, with no https there, http, as setup does.
+            let https = "https://127.0.0.1:7420/kkt";
+            let steps = Fake {
+                no_https: vec![https],
+                ..on(client_record())
+            };
+            let record = switch(
+                &to("127.0.0.1:7420"),
+                "0.8.0",
+                "/kkt",
+                &Script::default(),
+                &steps,
+            )
+            .expect("switch");
+            assert_eq!(record.url, "http://127.0.0.1:7420/kkt");
+
+            // On another machine with no https: only https, and the hint.
+            let steps = Fake {
+                no_https: vec!["https://192.168.1.5:7420/mcp"],
+                ..on(client_record())
+            };
+            let error = switch(
+                &to("192.168.1.5:7420"),
+                "0.8.0",
+                "/mcp",
+                &Script::default(),
+                &steps,
+            )
+            .expect_err("no https")
+            .to_string();
+            assert!(
+                error.starts_with(
+                    "the server at 192.168.1.5:7420 did not pass its check, so nothing was changed:\n"
+                ),
+                "{error}"
+            );
+            assert!(
+                error.ends_with("give its full address, such as http://192.168.1.5:7420/mcp"),
+                "{error}"
+            );
+            assert!(steps.done().is_empty());
+        }
+
+        /// A host and port holding a secret is refused by the address rule,
+        /// with or without a record, and never repeated (N5).
+        #[test]
+        fn a_host_and_port_with_a_secret_is_refused_without_repeating_it() {
+            for given in ["kkt:hunter2@kkt.example", "kkt.example/mcp?token=hunter2"] {
+                for steps in [on(client_record()), Fake::default()] {
+                    let error = switch(&to(given), "0.8.0", "/mcp", &Script::default(), &steps)
+                        .expect_err("refused")
+                        .to_string();
+                    assert!(!error.contains("hunter2"), "{error}");
+                    assert!(error.contains("put credentials in the key file"), "{error}");
+                    assert!(steps.checked().is_empty(), "{given}");
+                    assert!(steps.done().is_empty(), "{given}");
+                }
+            }
+        }
+
+        /// A full address the address rule refuses is never repeated,
+        /// with or without a record, and nothing is asked or changed.
+        #[test]
+        fn a_refused_full_address_is_never_repeated() {
+            for given in [
+                "https://kkt:hunter2@kkt.example/mcp",
+                "https://kkt.example/mcp?token=hunter2",
+                "https://kkt.example/mcp#hunter2",
+            ] {
+                for steps in [on(client_record()), on(docker_record()), Fake::default()] {
+                    let ask = Script::default();
+                    let error = switch(&to(given), "0.8.0", "/mcp", &ask, &steps)
+                        .expect_err("refused")
+                        .to_string();
+                    assert!(!error.contains("hunter2"), "{error}");
+                    assert!(error.contains("put credentials in the key file"), "{error}");
+                    assert!(!told(&ask).contains("hunter2"), "{}", told(&ask));
+                    assert!(ask.asked.borrow().is_empty(), "{given}");
+                    assert!(steps.checked().is_empty(), "{given}");
+                    assert!(steps.done().is_empty(), "{given}");
+                }
+            }
+        }
+
+        /// With no record, a host and port is passed on to setup as given.
+        #[test]
+        fn with_no_record_a_host_and_port_is_passed_on_to_setup() {
+            let error = switch(
+                &to("kkt.example:8443"),
+                "0.8.0",
+                "/mcp",
+                &Script::default(),
+                &Fake::default(),
+            )
+            .expect_err("no record")
+            .to_string();
+            assert_eq!(
+                error,
+                "this machine has no setup record; run `kkt setup --mode client --url 'kkt.example:8443' --clients none --no-allow-kkt`"
+            );
+        }
+
+        /// A host and port that stands for this machine's own server sends
+        /// the clients back to it, as its full address does.
+        #[test]
+        fn a_host_and_port_of_the_server_here_goes_back_to_it() {
+            let https = "https://kkt.tail1234.ts.net/mcp";
+            let steps = on(docker_record());
+            let ask = Script::default();
+            let record =
+                switch(&to("kkt.tail1234.ts.net"), "0.8.0", "/mcp", &ask, &steps).expect("switch");
+            assert_eq!(record.for_clients().url, https);
+            assert!(
+                told(&ask).contains("That is the server on this machine"),
+                "{}",
+                told(&ask)
+            );
         }
 
         #[test]
@@ -3864,7 +4075,7 @@ mod flow {
                 key_file: Some("/keys/other".into()),
                 ..to(OTHER)
             };
-            let record = switch(&how, "0.8.0", &ask, &steps).expect("switch");
+            let record = switch(&how, "0.8.0", "/mcp", &ask, &steps).expect("switch");
             assert_eq!(
                 record,
                 Record {
@@ -3895,7 +4106,7 @@ mod flow {
                 key_file: None,
                 clients: None,
             };
-            let back = switch(&how, "0.8.0", &Script::default(), &steps).expect("local");
+            let back = switch(&how, "0.8.0", "/mcp", &Script::default(), &steps).expect("local");
             assert_eq!(back, docker_record());
             assert_eq!(
                 steps.done(),
@@ -3914,7 +4125,7 @@ mod flow {
                 key_file: None,
                 clients: None,
             };
-            let error = switch(&how, "0.8.0", &Script::default(), &steps)
+            let error = switch(&how, "0.8.0", "/mcp", &Script::default(), &steps)
                 .expect_err("client")
                 .to_string();
             assert!(
@@ -3930,7 +4141,7 @@ mod flow {
                 connected: vec![Client::OpenCode, Client::Agy],
                 ..Fake::default()
             };
-            let error = switch(&to(OTHER), "0.8.0", &Script::default(), &steps)
+            let error = switch(&to(OTHER), "0.8.0", "/mcp", &Script::default(), &steps)
                 .expect_err("none")
                 .to_string();
             assert_eq!(
@@ -3947,14 +4158,14 @@ mod flow {
             // Enter keeps the current key file.
             let steps = on(client_record());
             let ask = Script::with(vec![Reply::Enter]);
-            let record = switch(&to(OTHER), "0.8.0", &ask, &steps).expect("switch");
+            let record = switch(&to(OTHER), "0.8.0", "/mcp", &ask, &steps).expect("switch");
             assert_eq!(record.key_file, Some("/keys/old".into()));
             assert_eq!(*ask.asked.borrow(), ["--key-file"]);
             // `none` means the server has no key; a relative path is asked
             // for again.
             let steps = on(client_record());
             let ask = Script::with(vec![Reply::Text("keys/new"), Reply::Text("none")]);
-            let record = switch(&to(OTHER), "0.8.0", &ask, &steps).expect("switch");
+            let record = switch(&to(OTHER), "0.8.0", "/mcp", &ask, &steps).expect("switch");
             assert_eq!(record.key_file, None);
             assert!(told(&ask).contains("keys/new is not an absolute path"));
             assert_eq!(steps.checked()[1], format!("key none for {OTHER}"));
@@ -3965,7 +4176,7 @@ mod flow {
                 key_file: Some("/keys/given".into()),
                 ..to(OTHER)
             };
-            let record = switch(&how, "0.8.0", &ask, &steps).expect("switch");
+            let record = switch(&how, "0.8.0", "/mcp", &ask, &steps).expect("switch");
             assert_eq!(record.key_file, Some("/keys/given".into()));
             assert!(ask.asked.borrow().is_empty());
         }
@@ -3980,12 +4191,12 @@ mod flow {
                 clients: Some(vec![Client::OpenCode]),
                 ..to(OTHER)
             };
-            switch(&how, "0.8.0", &Script::default(), &steps).expect("switch");
+            switch(&how, "0.8.0", "/mcp", &Script::default(), &steps).expect("switch");
             assert_eq!(steps.done()[0], "connect opencode key=/keys/old");
 
             let steps = on(client_record());
             let ask = Script::default();
-            switch(&to(OTHER), "0.8.0", &ask, &steps).expect("switch");
+            switch(&to(OTHER), "0.8.0", "/mcp", &ask, &steps).expect("switch");
             assert!(
                 told(&ask).contains("No client here has kkt set up"),
                 "{}",
@@ -4001,7 +4212,7 @@ mod flow {
                 fail_connect: Some(Client::Codex),
                 ..on(client_record())
             };
-            let error = switch(&to(OTHER), "0.8.0", &Script::default(), &steps)
+            let error = switch(&to(OTHER), "0.8.0", "/mcp", &Script::default(), &steps)
                 .expect_err("fail")
                 .to_string();
             assert!(error.contains("could not connect Codex"), "{error}");
@@ -4024,7 +4235,7 @@ mod flow {
                 clients: Some(vec![Client::Codex, Client::OpenCode]),
                 ..to(OTHER)
             };
-            switch(&how, "0.8.0", &ask, &steps).expect("switch");
+            switch(&how, "0.8.0", "/mcp", &ask, &steps).expect("switch");
             let told = ask.told.borrow().join("\n");
             assert!(
                 told.contains(&format!(
@@ -4045,7 +4256,7 @@ mod flow {
                 clients: Some(vec![Client::Codex]),
                 ..to(OTHER)
             };
-            switch(&how, "0.8.0", &ask, &steps).expect("switch");
+            switch(&how, "0.8.0", "/mcp", &ask, &steps).expect("switch");
             let told = ask.told.borrow().join("\n");
             assert!(told.contains(&format!("Codex now uses {OTHER}.")), "{told}");
             assert!(!told.contains("This machine's clients now use"), "{told}");
@@ -4060,7 +4271,7 @@ mod flow {
                 clients: Some(vec![Client::Codex, Client::OpenCode]),
                 ..to(OTHER)
             };
-            switch(&how, "0.8.0", &ask, &steps).expect("switch");
+            switch(&how, "0.8.0", "/mcp", &ask, &steps).expect("switch");
             let told = ask.told.borrow().join("\n");
             assert!(
                 told.contains(&format!("This machine's clients now use {OTHER}.")),
@@ -4077,7 +4288,7 @@ mod flow {
                 clients: Some(vec![]),
                 ..to(OTHER)
             };
-            switch(&how, "0.8.0", &ask, &steps).expect("switch");
+            switch(&how, "0.8.0", "/mcp", &ask, &steps).expect("switch");
             let told = ask.told.borrow().join("\n");
             assert!(
                 told.contains(&format!(
@@ -4093,7 +4304,7 @@ mod flow {
                 ..on(client_record())
             };
             let ask = Script::default();
-            switch(&to(OTHER), "0.8.0", &ask, &steps).expect("switch");
+            switch(&to(OTHER), "0.8.0", "/mcp", &ask, &steps).expect("switch");
             let told = ask.told.borrow().join("\n");
             assert!(told.contains("No client here has kkt set up"), "{told}");
             assert!(
@@ -4114,7 +4325,7 @@ mod flow {
                 clients: Some(vec![Client::Codex, Client::Codex]),
                 ..to(OTHER)
             };
-            switch(&how, "0.8.0", &ask, &steps).expect("switch");
+            switch(&how, "0.8.0", "/mcp", &ask, &steps).expect("switch");
             let told = ask.told.borrow().join("\n");
             assert!(told.contains(&format!("Codex now uses {OTHER}.")), "{told}");
             assert!(!told.contains("Codex and Codex"), "{told}");

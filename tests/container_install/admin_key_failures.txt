@@ -53,7 +53,6 @@ write    private /home/me/.config/kkt/docker-access-key
   | access0123456789abcdef0123456789abcdef0123456789
 write    private /home/me/.config/kkt/docker-web-key
   | web00123456789abcdef0123456789abcdef0123456789ab
-say      The web key is saved in /home/me/.config/kkt/docker-web-key. Read it with `kkt key show --web`.
 error    unexpected output from `kkt key show --admin`: kkt has no admin key after making one
 
 == unreadable: the output, which may hold the key, is left out
@@ -110,5 +109,4 @@ write    private /home/me/.config/kkt/docker-access-key
   | access0123456789abcdef0123456789abcdef0123456789
 write    private /home/me/.config/kkt/docker-web-key
   | web00123456789abcdef0123456789abcdef0123456789ab
-say      The web key is saved in /home/me/.config/kkt/docker-web-key. Read it with `kkt key show --web`.
 error    unexpected output from `kkt key show --admin`: kkt has no admin key after making one

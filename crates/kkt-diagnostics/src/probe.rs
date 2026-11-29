@@ -86,9 +86,13 @@ pub enum Tls {
     NoListener,
     /// Something answered, but not in TLS, as a plain-http server does.
     NotTls,
+    /// Nothing answered at all, in TLS or otherwise: connecting timed out,
+    /// or failed before any TLS was spoken, as when the host cannot be
+    /// reached or its name not found. A connection made, whatever happens
+    /// after it, is an answer. The error.
+    NoAnswer(String),
     /// The request failed some other way, such as a certificate that is not
-    /// trusted, a connection closed during the handshake, or a timeout: the
-    /// error.
+    /// trusted or a connection closed during the handshake: the error.
     Failed(String),
 }
 
@@ -121,8 +125,9 @@ pub trait Prober: Sync {
     /// closing any session it opens.
     fn initialize<'a>(&'a self, url: &'a str, key: Option<&'a str>) -> Probing<'a, Initialized>;
 
-    /// A plain GET of `url`, an https address, with no key: whether
-    /// anything there speaks TLS.
+    /// A plain GET of `url`, with no key: for an https address, whether
+    /// anything there speaks TLS. For an http address it says only whether
+    /// anything answers ([`Tls::NotTls`] never comes).
     fn tls<'a>(&'a self, url: &'a str) -> Probing<'a, Tls>;
 }
 

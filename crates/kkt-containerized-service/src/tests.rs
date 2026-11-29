@@ -1346,6 +1346,21 @@ fn the_admin_key_is_made_kkt_restarted_and_every_copy_replaced() {
         "{log:?}"
     );
     assert!(said.0.borrow().iter().all(|line| keyless(line)));
+    // Only the admin key's line: setup said the web key's when it set kkt
+    // up, so a fresh setup with an admin key says it once.
+    let said = said.0.borrow();
+    assert!(
+        said.contains(
+            &"The admin key for /mcp-admin is saved in /home/me/.config/kkt-admin/docker-admin-key. \
+              Read it with `kkt key show --admin`."
+                .to_string()
+        ),
+        "{said:?}"
+    );
+    assert!(
+        !said.iter().any(|line| line.contains("web key")),
+        "{said:?}"
+    );
 }
 
 #[test]
