@@ -23,6 +23,5 @@ write    private /home/me/.config/kkt/docker-web-key
   | web00123456789abcdef0123456789abcdef0123456789ab
 write    private /home/me/.config/kkt-admin/docker-admin-key
   | admin123456789abcdef0123456789abcdef0123456789a
-say      The web key is saved in /home/me/.config/kkt/docker-web-key. Read it with `kkt key show --web`.
 say      The admin key for /mcp-admin is saved in /home/me/.config/kkt-admin/docker-admin-key. Read it with `kkt key show --admin`.
 result   "/home/me/.config/kkt-admin/docker-admin-key"

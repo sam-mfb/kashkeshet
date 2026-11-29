@@ -10,6 +10,11 @@ a name. A named section's page starts with a line `# vX.Y.Z: name`; an
 unnamed one's starts with its notes. A release candidate `vX.Y.Z-rc.N` uses
 the section for `X.Y.Z`.
 
+## Unreleased
+
+### Fixes
+- **A Docker setup with an admin key says where the web key is once.** `kkt setup --mode docker --admin-key` said "The web key is saved in …" twice, before and after restarting kkt for `/mcp-admin`. After the restart it now says only where the admin key is, so the web key's line appears once, as in a service setup.
+
 ## 1.1.0
 
 This release makes client setup easier and fixes four problems in 1.0.0. Client setup now takes the server's host and port, and offers the server this machine already uses. A Docker upgrade says where the server backs up its database. A command no longer dies silently when a server closes a connection. Agents see no change. Read "What affects existing setups" before upgrading.
