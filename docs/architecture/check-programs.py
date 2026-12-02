@@ -2,9 +2,9 @@
 """CI's check that the programs do no machine work (the audit's F1), and
 that every kind fits and no rule is broken.
 
-It builds the map from the code (generate.py --out, into target/tmp) and
+It builds the crate graph from the code (generate.py --out, into target/tmp) and
 fails on any crate concerns.json marks as composition, the programs
-included, whose own code does machine work (kinds.py's reading of the map:
+included, whose own code does machine work (kinds.py's reading of the graph:
 a third-party crate that reaches the machine, or a std path for files, the
 environment, processes, sockets, the terminal or the clock, a print
 macro, or a `Path` method that asks the file system about a path).
@@ -18,10 +18,9 @@ each file or library, such as:
 Anything else fails, and so does a listed file or library that no longer
 does machine work, so a row goes when its work does.
 
-It also fails on the map's kind checks (`kind_mismatches`: a crate whose
-hand-written kind does not fit what the map shows) and rule checks
-(`rule_breaks`), which generate.py computes with kinds.py and the page
-shows.
+It also fails on the graph's kind checks (`kind_mismatches`: a crate whose
+hand-written kind does not fit what the graph shows) and rule checks
+(`rule_breaks`), which generate.py computes with kinds.py.
 
   python3 docs/architecture/check-programs.py              build the map and check
   python3 docs/architecture/check-programs.py --map FILE   check a map already built
@@ -38,7 +37,7 @@ ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 import kinds  # noqa: E402
 
-BUILT = ROOT / "target" / "tmp" / "check-programs" / "map-data.js"
+BUILT = ROOT / "target" / "tmp" / "check-programs" / "graph.js"
 PLAN = HERE / "refactor-plan.md"
 ROW = re.compile(r"^\| `([^`]+)` does machine work (.*?) \|")
 

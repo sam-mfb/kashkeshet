@@ -1,4 +1,4 @@
-"""Tests of kinds.py's rule checks, which generate.py puts on the page."""
+"""Tests of kinds.py's rule checks, which generate.py records in the crate graph."""
 
 import importlib.util
 import sys

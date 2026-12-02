@@ -83,6 +83,14 @@ such as `# v0.7.0: bully badger`; without a name, it starts with the notes. A
 candidate `vX.Y.Z-rc.N` uses the section for `X.Y.Z`. The tag check refuses a
 version with no section, before anything is built or published.
 
+The release-prep work on `next` also refreshes the crate map,
+`docs/architecture/kkt-map.toml`. Regenerate it with sst as
+[its README](architecture/README.md#regenerating-it) says, on a clean
+checkout of `next`. Record the sharsheret commit used in the README's table,
+look over any change in a crate's layer against `concerns.json`, and commit
+both with the release-prep pull request. CI does not check that the map is
+current.
+
 The tag must equal `v` followed by the complete Cargo package version
 (`[workspace.package]` `version` in Cargo.toml), including any `-rc.N`
 suffix. The workflow checks this before planning a release. Cargo.toml and
