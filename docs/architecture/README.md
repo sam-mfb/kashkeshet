@@ -7,9 +7,11 @@ the four programs, `kkt` (package `kashkeshet`), `kkt-keymode`,
 exposes, who uses it, and the routes values take between crates. Claude Code
 then judges what each crate is for and what each connection means, citing
 the code for every answer. Open the map in a browser and follow an arrow down
-to the evidence behind it: each piece names a file, relative to the
-repository root, and a range of byte offsets in that file
-(`file · bytes start–end`).
+to the evidence behind it. Each piece of evidence says what it shows. When it
+has a place in the source, the page also gives the file, relative to the
+repository root, and a range of byte offsets in it
+(`file · bytes start–end`). Some evidence has no place, such as a crate's
+declared dependency, and shows without one.
 
 The map describes the code at the commit in its `[source]` table. It is
 refreshed when a release is prepared (`docs/releases.md`), not on every pull
