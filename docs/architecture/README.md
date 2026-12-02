@@ -7,7 +7,9 @@ the four programs, `kkt` (package `kashkeshet`), `kkt-keymode`,
 exposes, who uses it, and the routes values take between crates. Claude Code
 then judges what each crate is for and what each connection means, citing
 the code for every answer. Open the map in a browser and follow an arrow down
-to the source lines behind it.
+to the evidence behind it: each piece names a file, relative to the
+repository root, and a range of byte offsets in that file
+(`file · bytes start–end`).
 
 The map describes the code at the commit in its `[source]` table. It is
 refreshed when a release is prepared (`docs/releases.md`), not on every pull
@@ -28,10 +30,12 @@ Then, from kkt's checkout, with sst on your `PATH`:
 
 ```
 sst show docs/architecture/kkt-map.toml --serve 127.0.0.1:8080   # then visit http://127.0.0.1:8080/
+mkdir -p target/tmp
 sst show docs/architecture/kkt-map.toml --page target/tmp/kkt-map.html
 ```
 
-`--page` writes the map as one HTML file that loads nothing from the network.
+`--page` does not create the folder it writes into, hence the `mkdir`. It
+writes the map as one HTML file that loads nothing from the network.
 The page is not checked in: it is about 11 MB, and `sst show` rebuilds it from
 the map.
 
