@@ -70,6 +70,7 @@ records kkt's commit, but not sst's.
 | kkt-map.toml made at | sharsheret commit |
 |---|---|
 | 0ed5653d (`next`, after 1.1.0) | d40c610 |
+| 8bc805dc (`next`) | ce20f5d |
 
 ## Layers and kinds
 
