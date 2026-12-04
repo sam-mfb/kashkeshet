@@ -4,8 +4,8 @@ project = "kashkeshet"
 layers = ["programs", "assembly", "surfaces", "access", "core", "data", "operations", "clients", "platform", "dev"]
 
 [source]
-graph = "kashkeshet@0ed5653da9e8d9847ad6c2f78f5600ebfd96a594 kashkeshet,kkt-keymode,kkt-fake-product,kkt-webapp-preview [default features] excluding std,core,alloc,thiserror,futures,serde,serde_json,tokio,tokio-util"
-revision = "0ed5653da9e8d9847ad6c2f78f5600ebfd96a594"
+graph = "kashkeshet@8bc805dc9c1daf64083c85022caad5c126b6ddd8 kashkeshet,kkt-keymode,kkt-fake-product,kkt-webapp-preview [default features] excluding std,core,alloc,thiserror,futures,serde,serde_json,tokio,tokio-util"
+revision = "8bc805dc9c1daf64083c85022caad5c126b6ddd8"
 target = "kashkeshet,kkt-keymode,kkt-fake-product,kkt-webapp-preview"
 configuration = "default features"
 
