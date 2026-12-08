@@ -463,12 +463,18 @@ pub fn guard_holder(db: &Path) -> Held {
     Held::start(child("hold-guard", db, &[]), "ready")
 }
 
+/// Kills this process with SIGKILL. The signal may arrive after `kill`
+/// returns (macOS), so this thread then waits for it and runs nothing
+/// more: no unwinding, no destructors, no cleanup.
 fn kill_self() -> ! {
-    // SAFETY: sends this process SIGKILL; nothing runs after it.
+    // SAFETY: sends this process SIGKILL, then waits for signals; neither
+    // call touches memory of ours.
     unsafe {
         libc::kill(libc::getpid(), libc::SIGKILL);
+        loop {
+            libc::pause();
+        }
     }
-    unreachable!("killed")
 }
 
 fn wait_for_parent() {
