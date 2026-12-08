@@ -1096,6 +1096,7 @@ dependencies = [
  "kkt-toml",
  "kkt-watch",
  "kkt-web",
+ "libc",
  "reqwest",
  "rmcp",
  "rusqlite",

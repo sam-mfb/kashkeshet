@@ -282,6 +282,9 @@ kkt-containerized-service = { path = "crates/kkt-containerized-service", feature
 # over its scripted host.
 kkt-container-docker = { path = "crates/kkt-container-docker", features = ["testing"] }
 kkt-hash = { path = "crates/kkt-hash" }
+# Spike 1 (tests/staged_upgrade/): SQLite's own POSIX locks, and killing a
+# child process with no cleanup.
+libc.workspace = true
 kkt-api-admin = { path = "crates/kkt-api-admin" }
 kkt-scratch = { path = "crates/kkt-scratch" }
 kkt-db-sqlite = { path = "crates/kkt-db-sqlite", features = ["testing"] }
