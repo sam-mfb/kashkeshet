@@ -182,8 +182,10 @@ fn an_open_during_the_upgrade_is_refused() {
             matches!(stage::guarded(&db), Err(OpenRefused::Upgrading)),
             "{point:?}"
         );
-        // A plain SQLite client, which ignores the guard, is refused by
-        // SQLite's own locks, which the upgrade holds.
+        // A plain SQLite client of another process, which ignores the
+        // guard but takes SQLite's default locks, is refused by those
+        // locks, which the upgrade holds. A client that takes no lock
+        // (`immutable=1`) is not refused; see the limit tests.
         let plain = rusqlite::Connection::open(&db).and_then(|c| {
             c.busy_timeout(std::time::Duration::ZERO)?;
             c.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
@@ -378,8 +380,8 @@ fn old_sidecars_without_their_marker_never_go_back() {
 
 /// A limit, not a pass: in rollback (DELETE) journal mode, an idle SQLite
 /// connection holds no lock and no `-shm`, so the upgrade cannot see it and
-/// goes ahead. kkt always runs its files in WAL mode; a DELETE-mode file
-/// needs outside programs stopped by hand.
+/// goes ahead. It is one of the clients that take no lock; such programs
+/// must be stopped by hand.
 #[test]
 fn limit_an_idle_client_of_a_delete_mode_file_is_not_seen() {
     let dir = scratch::Dir::new("staged-limit-delete");
@@ -438,5 +440,43 @@ fn a_failure_after_publication_says_upgraded_and_the_next_start_opens_it() {
     assert_eq!(recovered, Recovered::RolledForward);
     let backend = fixtures::open_as_kkt(&db);
     drop(backend);
+    assert_upgraded(&db, &expected);
+}
+
+/// A limit, not a pass: a connection opened `immutable=1` takes no lock,
+/// even on a WAL-mode file. It does not stop the upgrade, and the fence on
+/// the new file does not stop it reading between the rename and the end.
+#[test]
+fn limit_a_client_that_takes_no_lock_is_neither_seen_nor_fenced() {
+    let dir = scratch::Dir::new("staged-limit-immutable");
+    let db = source(&dir);
+    let expected = expected(&db, &dir);
+    let immutable = |path: &Path| {
+        rusqlite::Connection::open_with_flags(
+            format!("file:{}?immutable=1", path.display()),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .expect("open immutable")
+    };
+
+    // Seen? It reads the source while the upgrade runs in another process.
+    let reader = immutable(&db);
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+        .expect("read");
+    let upgrading = fixtures::upgrade_paused_at(&db, Point::BeforeFolderSync);
+
+    // Fenced? Another immutable connection reads the new file.
+    let read = immutable(&db)
+        .query_row("SELECT count(*) FROM messages_v2", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .expect("an immutable reader is not fenced");
+    assert_eq!(read as usize, all_messages());
+
+    let (said, status) = upgrading.resume();
+    assert!(status.success() && said.contains("upgraded"), "{said}");
+    drop(reader);
+    let _guard = stage::guarded(&db).expect("open after");
     assert_upgraded(&db, &expected);
 }

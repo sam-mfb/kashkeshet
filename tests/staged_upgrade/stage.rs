@@ -2,7 +2,7 @@
 //! spike's tests need, not the implementation step 1 will build.
 //!
 //! An upgrade takes the guard (`<database>.guard`) exclusive, refuses if
-//! any process that ignores the guard has the database open in SQLite,
+//! another process has the database open through SQLite's locks,
 //! copies the main file and its `-wal` byte for byte into a staging folder
 //! (`<database>.staging`), upgrades the copy, syncs it, sets the original's
 //! `-wal` and `-shm` aside in the staging folder, renames the copy over the
@@ -11,17 +11,25 @@
 //!
 //! The guard is an advisory lock (`flock`, through `File::try_lock`) on a
 //! file of its own, so it outlasts the database file being replaced. A
-//! process that ignores the guard is found through the locks SQLite itself
-//! takes (POSIX `fcntl` locks): every connection holds a read lock on the
-//! `-shm` file's "DMS" byte while it has a WAL database open, and a read
-//! lock on the main file's shared range during a transaction. The upgrade
-//! takes write locks on both, so it fails while anyone else holds them, and
-//! SQLite refuses anyone who tries to open the database while it holds
-//! them.
+//! process that ignores the guard is found through the locks SQLite's
+//! default unix locking takes (POSIX `fcntl` locks): such a connection
+//! holds a read lock on the `-shm` file's "DMS" byte while it has a WAL
+//! database open, and a read lock on the main file's shared range during a
+//! transaction. The upgrade takes write locks on both, so it fails while
+//! another process holds them, and a connection of another process that
+//! takes them is refused while the upgrade holds them.
 //!
 //! Before the rename, the upgrade takes the same write locks on the copy,
-//! which become the live file's when it is renamed: SQLite refuses every
-//! other process from the rename until the upgrade has finished.
+//! which become the live file's when it is renamed, and holds them until
+//! the upgrade has finished.
+//!
+//! Only kkt's opens, which take the guard, and other processes' SQLite
+//! connections that take these locks are seen or fenced. A connection that
+//! takes no lock is neither: one opened `immutable=1` or with no locking,
+//! an idle connection of a DELETE-mode file, or one opened but not yet
+//! used. Those programs must be stopped before an upgrade starts and kept
+//! stopped, after an interrupted one, until a guard-aware kkt open has
+//! finished recovery.
 //!
 //! The staging folder tells the next opener what to do after an abrupt
 //! exit. With the copy still in it, the original was never replaced: any
@@ -132,7 +140,7 @@ pub enum Refusal {
     /// Another process holds the guard: a kkt process has the database open,
     /// or another upgrade is running.
     GuardHeld,
-    /// A process that ignores the guard has the database open in SQLite;
+    /// Another process holds SQLite's locks on the database;
     /// with which of SQLite's locks showed it.
     InUse(&'static str),
 }
