@@ -357,6 +357,32 @@ fn match_names_only_the_callers_tokens() {
     }
 }
 
+/// Every crowded file the searches ran on, with the caller and variant it
+/// was made for, and the messages it should index: those posted, less the
+/// deleted ones, plus the late ones.
+fn searched_files(dir: &Path) -> Vec<(&'static str, Variant, PathBuf, Vec<corpus::Message>)> {
+    let mut out = Vec::new();
+    for (caller, other) in [(MAIN, OTHER), (OTHER, MAIN)] {
+        let crowd = corpus::crowd(other, CROWD);
+        for variant in VARIANTS {
+            let mut messages = corpus::posted(&corpus::own(caller), &crowd);
+            match variant {
+                Variant::AsPosted | Variant::Optimized => {}
+                Variant::WithDeletes => {
+                    let gone: BTreeSet<i64> = crowd.iter().step_by(4).map(|m| m.rowid).collect();
+                    messages.retain(|m| !gone.contains(&m.rowid));
+                }
+                Variant::OtherPostsLast => messages.extend(late(other)),
+            }
+            let path = dir
+                .join(format!("{caller}-crowded.db"))
+                .with_extension(format!("{variant:?}.db"));
+            out.push((caller, variant, path, messages));
+        }
+    }
+    out
+}
+
 /// The plan's design: one FTS5 index, words prefixed by partition.
 ///
 /// Conditions 1 to 3 hold. Condition 4 does not. FTS5 looks a term up in
@@ -376,49 +402,27 @@ fn shared_prefixed_index() {
 
     // Condition 2, in every file the searches ran on: each token's posting
     // list holds exactly the rows of its partition that have the word.
-    for (caller, other) in [(MAIN, OTHER), (OTHER, MAIN)] {
-        let own = corpus::own(caller);
-        let crowd = corpus::crowd(other, CROWD);
-        for variant in VARIANTS {
-            let mut posted = corpus::posted(&own, &crowd);
-            if variant == Variant::OtherPostsLast {
-                posted.extend(late(other));
-            }
-            let owners = corpus::owners(&posted);
-            let path = dir
-                .join(format!("{caller}-crowded.db"))
-                .with_extension(format!("{variant:?}.db"));
-            let found = corpus::instances(&path, corpus::SHARED_INDEX);
-            for (term, doc) in &found {
-                let part = corpus::partition_of(term.as_bytes());
-                assert_eq!(part.as_deref(), owners.get(doc).copied(), "{term} in {doc}");
-            }
-            let deleted: BTreeSet<i64> = if variant == Variant::WithDeletes {
-                crowd.iter().step_by(4).map(|m| m.rowid).collect()
-            } else {
-                BTreeSet::new()
-            };
-            let wanted: BTreeSet<(String, i64)> = posted
-                .iter()
-                .filter(|m| !deleted.contains(&m.rowid))
-                .flat_map(|m| {
-                    m.words
-                        .iter()
-                        .map(|w| (corpus::prefixed(m.org, w), m.rowid))
-                })
-                .collect();
-            assert_eq!(found, wanted, "{caller} {variant:?}: the index's postings");
+    for (caller, variant, path, messages) in searched_files(&dir) {
+        let found = corpus::instances(&path, corpus::SHARED_INDEX);
+        let wanted: BTreeSet<(String, i64)> = messages
+            .iter()
+            .flat_map(|m| {
+                m.words
+                    .iter()
+                    .map(|w| (corpus::prefixed(m.org, w), m.rowid))
+            })
+            .collect();
+        assert_eq!(found, wanted, "{caller} {variant:?}: the index's postings");
 
-            // The page decoder reads exactly the terms FTS5 lists, so the
-            // pages it gives each partition can be trusted.
-            let conn = rusqlite::Connection::open(&path).expect("open the file");
-            let listed: BTreeSet<String> = found.iter().map(|(t, _)| t.clone()).collect();
-            assert_eq!(
-                layout::terms(&conn, corpus::SHARED_INDEX),
-                listed,
-                "{caller} {variant:?}: decoded terms"
-            );
-        }
+        // The page decoder reads exactly the terms FTS5 lists, so the
+        // pages it gives each partition can be trusted.
+        let conn = rusqlite::Connection::open(&path).expect("open the file");
+        let listed: BTreeSet<String> = found.iter().map(|(t, _)| t.clone()).collect();
+        assert_eq!(
+            layout::terms(&conn, corpus::SHARED_INDEX),
+            listed,
+            "{caller} {variant:?}: decoded terms"
+        );
     }
 
     // Condition 4 fails: searches read pages holding the other org's
@@ -469,15 +473,17 @@ fn index_per_partition() {
             r.query
         );
     }
-    // Condition 2: the caller's index lists only the caller's rows.
-    for (caller, other) in [(MAIN, OTHER), (OTHER, MAIN)] {
-        let owners = corpus::owners(&corpus::posted(
-            &corpus::own(caller),
-            &corpus::crowd(other, CROWD),
-        ));
-        let path = dir.join(format!("{caller}-crowded.db"));
-        for (term, doc) in corpus::instances(&path, &corpus::partition_index(caller)) {
-            assert_eq!(owners.get(&doc).copied(), Some(caller), "{term} in {doc}");
+    // Condition 2, in every file the searches ran on: each org's index
+    // holds exactly that org's rows that have each word, and nothing else.
+    for (caller, variant, path, messages) in searched_files(&dir) {
+        for org in [MAIN, OTHER] {
+            let found = corpus::instances(&path, &corpus::partition_index(org));
+            let wanted: BTreeSet<(String, i64)> = messages
+                .iter()
+                .filter(|m| m.org == org)
+                .flat_map(|m| m.words.iter().map(|w| (w.clone(), m.rowid)))
+                .collect();
+            assert_eq!(found, wanted, "{caller} {variant:?}: {org}'s index");
         }
     }
 }

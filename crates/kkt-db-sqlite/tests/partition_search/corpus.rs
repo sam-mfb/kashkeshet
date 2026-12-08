@@ -1,7 +1,7 @@
 //! The spike's data: two orgs' messages over one shared vocabulary, and
 //! the two index designs it compares.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, params};
@@ -332,9 +332,4 @@ pub fn instances(path: &Path, index: &str) -> BTreeSet<(String, i64)> {
         .expect("query vocab")
         .map(|r| r.expect("an instance"))
         .collect()
-}
-
-/// The partition each key belongs to, by the corpus.
-pub fn owners(messages: &[Message]) -> BTreeMap<i64, &'static str> {
-    messages.iter().map(|m| (m.rowid, m.org)).collect()
 }
