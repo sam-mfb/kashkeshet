@@ -357,12 +357,17 @@ fn match_names_only_the_callers_tokens() {
     }
 }
 
-/// Every crowded file the searches ran on, with the caller and variant it
-/// was made for, and the messages it should index: those posted, less the
+/// Every file the searches ran on, quiet and crowded, named for its caller
+/// and shape, with the messages it should index: those posted, less the
 /// deleted ones, plus the late ones.
-fn searched_files(dir: &Path) -> Vec<(&'static str, Variant, PathBuf, Vec<corpus::Message>)> {
+fn searched_files(dir: &Path) -> Vec<(String, PathBuf, Vec<corpus::Message>)> {
     let mut out = Vec::new();
     for (caller, other) in [(MAIN, OTHER), (OTHER, MAIN)] {
+        out.push((
+            format!("{caller} quiet"),
+            dir.join(format!("{caller}-quiet.db")),
+            corpus::own(caller),
+        ));
         let crowd = corpus::crowd(other, CROWD);
         for variant in VARIANTS {
             let mut messages = corpus::posted(&corpus::own(caller), &crowd);
@@ -377,7 +382,7 @@ fn searched_files(dir: &Path) -> Vec<(&'static str, Variant, PathBuf, Vec<corpus
             let path = dir
                 .join(format!("{caller}-crowded.db"))
                 .with_extension(format!("{variant:?}.db"));
-            out.push((caller, variant, path, messages));
+            out.push((format!("{caller} {variant:?}"), path, messages));
         }
     }
     out
@@ -402,7 +407,7 @@ fn shared_prefixed_index() {
 
     // Condition 2, in every file the searches ran on: each token's posting
     // list holds exactly the rows of its partition that have the word.
-    for (caller, variant, path, messages) in searched_files(&dir) {
+    for (file, path, messages) in searched_files(&dir) {
         let found = corpus::instances(&path, corpus::SHARED_INDEX);
         let wanted: BTreeSet<(String, i64)> = messages
             .iter()
@@ -412,7 +417,7 @@ fn shared_prefixed_index() {
                     .map(|w| (corpus::prefixed(m.org, w), m.rowid))
             })
             .collect();
-        assert_eq!(found, wanted, "{caller} {variant:?}: the index's postings");
+        assert_eq!(found, wanted, "{file}: the index's postings");
 
         // The page decoder reads exactly the terms FTS5 lists, so the
         // pages it gives each partition can be trusted.
@@ -421,7 +426,7 @@ fn shared_prefixed_index() {
         assert_eq!(
             layout::terms(&conn, corpus::SHARED_INDEX),
             listed,
-            "{caller} {variant:?}: decoded terms"
+            "{file}: decoded terms"
         );
     }
 
@@ -475,15 +480,28 @@ fn index_per_partition() {
     }
     // Condition 2, in every file the searches ran on: each org's index
     // holds exactly that org's rows that have each word, and nothing else.
-    for (caller, variant, path, messages) in searched_files(&dir) {
-        for org in [MAIN, OTHER] {
+    // A file has an index for each org with messages in it, and no other.
+    for (file, path, messages) in searched_files(&dir) {
+        let orgs: BTreeSet<&str> = messages.iter().map(|m| m.org).collect();
+        let conn = rusqlite::Connection::open(&path).expect("open the file");
+        let indexes: BTreeSet<String> = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE sql LIKE 'CREATE VIRTUAL TABLE%'")
+            .expect("list the indexes")
+            .query_map([], |r| r.get(0))
+            .expect("query the schema")
+            .map(|r| r.expect("an index name"))
+            .collect();
+        let wanted_indexes: BTreeSet<String> =
+            orgs.iter().map(|o| corpus::partition_index(o)).collect();
+        assert_eq!(indexes, wanted_indexes, "{file}: the indexes");
+        for org in orgs {
             let found = corpus::instances(&path, &corpus::partition_index(org));
             let wanted: BTreeSet<(String, i64)> = messages
                 .iter()
                 .filter(|m| m.org == org)
                 .flat_map(|m| m.words.iter().map(|w| (w.clone(), m.rowid)))
                 .collect();
-            assert_eq!(found, wanted, "{caller} {variant:?}: {org}'s index");
+            assert_eq!(found, wanted, "{file}: {org}'s index");
         }
     }
 }
