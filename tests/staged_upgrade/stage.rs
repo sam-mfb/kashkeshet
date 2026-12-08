@@ -19,11 +19,16 @@
 //! SQLite refuses anyone who tries to open the database while it holds
 //! them.
 //!
+//! Before the rename, the upgrade takes the same write locks on the copy,
+//! which become the live file's when it is renamed: SQLite refuses every
+//! other process from the rename until the upgrade has finished.
+//!
 //! The staging folder tells the next opener what to do after an abrupt
-//! exit. Without the `ready` marker, or with the copy still in it, the
-//! original never changed, apart from sidecars set aside: they are moved
-//! back. With the marker and no copy, the rename happened: the set-aside
-//! sidecars belong to the old file and are removed.
+//! exit. With the copy still in it, the original was never replaced: any
+//! sidecars set aside are moved back. With the copy gone, it was renamed
+//! over the original (or never made, if the upgrade stopped while making
+//! it): nothing set aside ever goes back, and the folder is removed, old
+//! sidecars first, then the `ready` marker, then the folder.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Seek, SeekFrom};
@@ -54,19 +59,44 @@ pub enum Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Point {
     AfterCopy,
+    /// Inside the checked migration's transaction on the copy, after it has
+    /// copied rows and before it commits.
     DuringMigration,
     AfterSetAside,
     BeforeFolderSync,
     BeforeCleanup,
+    /// Cleaning up a published upgrade: the old sidecars are removed, the
+    /// marker is not.
+    AfterOldSidecarsRemoved,
+    /// Cleaning up a published upgrade: the marker is removed, the folder
+    /// is not.
+    AfterMarkerRemoved,
+    /// Rolling back: the sidecars are back beside the original, the folder
+    /// is not removed.
+    AfterPutBack,
 }
 
 impl Point {
-    pub const ALL: [Point; 5] = [
+    /// The points an upgrade passes on its way to success.
+    pub const UPGRADE: [Point; 7] = [
         Point::AfterCopy,
         Point::DuringMigration,
         Point::AfterSetAside,
         Point::BeforeFolderSync,
         Point::BeforeCleanup,
+        Point::AfterOldSidecarsRemoved,
+        Point::AfterMarkerRemoved,
+    ];
+
+    const ALL: [Point; 8] = [
+        Point::AfterCopy,
+        Point::DuringMigration,
+        Point::AfterSetAside,
+        Point::BeforeFolderSync,
+        Point::BeforeCleanup,
+        Point::AfterOldSidecarsRemoved,
+        Point::AfterMarkerRemoved,
+        Point::AfterPutBack,
     ];
 
     pub fn name(self) -> &'static str {
@@ -76,6 +106,9 @@ impl Point {
             Point::AfterSetAside => "after-set-aside",
             Point::BeforeFolderSync => "before-folder-sync",
             Point::BeforeCleanup => "before-cleanup",
+            Point::AfterOldSidecarsRemoved => "after-old-sidecars-removed",
+            Point::AfterMarkerRemoved => "after-marker-removed",
+            Point::AfterPutBack => "after-put-back",
         }
     }
 
@@ -197,7 +230,43 @@ fn guard_file(db: &Path) -> io::Result<File> {
         .open(guard_path(db))
 }
 
+/// How long a process waits for the guard before it refuses. A `flock`
+/// belongs to the open file, and a process that forks to spawn a child
+/// lends the child its descriptors until the child's `exec` closes them: a
+/// guard just released can stay held for that moment.
+pub const GUARD_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Tries `take` until it gives the guard or `GUARD_WAIT` has passed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a bounded wait for another process's lock, in real time"
+)]
+fn waiting(take: impl Fn() -> io::Result<Option<Guard>>) -> io::Result<Option<Guard>> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(guard) = take()? {
+            return Ok(Some(guard));
+        }
+        if start.elapsed() > GUARD_WAIT {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 impl Guard {
+    /// The guard exclusive, waiting up to `GUARD_WAIT`; `None` if another
+    /// process holds it.
+    pub fn exclusive_waiting(db: &Path) -> io::Result<Option<Guard>> {
+        waiting(|| Guard::exclusive(db))
+    }
+
+    /// The guard shared, waiting up to `GUARD_WAIT`; `None` if a process
+    /// holds it exclusive.
+    pub fn shared_waiting(db: &Path) -> io::Result<Option<Guard>> {
+        waiting(|| Guard::shared(db))
+    }
+
     /// The guard exclusive, or `None` if another process holds it.
     pub fn exclusive(db: &Path) -> io::Result<Option<Guard>> {
         let file = guard_file(db)?;
@@ -296,6 +365,13 @@ fn parent(db: &Path) -> &Path {
 }
 
 /// Moves `from` to `to` if `from` exists; whether it did.
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 fn move_if_present(from: &Path, to: &Path) -> io::Result<bool> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(true),
@@ -312,27 +388,55 @@ pub enum Recovered {
     RolledBack,
     /// The upgrade was published: what was set aside is removed.
     RolledForward,
+    /// The copy and the marker were gone: a published upgrade's last
+    /// cleanup, or an upgrade that stopped before making its copy. The
+    /// folder is removed; nothing goes back.
+    Cleared,
 }
 
 /// Finishes an unfinished upgrade, rolling it back or forward. The caller
 /// holds the guard exclusive.
 pub fn recover(db: &Path) -> io::Result<Recovered> {
+    recover_with(db, &mut |_| {})
+}
+
+/// As `recover`, calling `at` at each point of its own cleanup.
+pub fn recover_with(db: &Path, at: &mut dyn FnMut(Point)) -> io::Result<Recovered> {
     let staging = staging_path(db);
     if !staging.exists() {
         return Ok(Recovered::Nothing);
     }
-    let published = staging.join(READY).exists() && !staging.join(COPY).exists();
-    if published {
-        std::fs::remove_dir_all(&staging)?;
-        sync_dir(parent(db))?;
-        return Ok(Recovered::RolledForward);
+    if staging.join(COPY).exists() {
+        put_back(db, at)?;
+        return Ok(Recovered::RolledBack);
     }
-    put_back(db)?;
-    Ok(Recovered::RolledBack)
+    let marked = staging.join(READY).exists();
+    finish(db, at)?;
+    Ok(if marked {
+        Recovered::RolledForward
+    } else {
+        Recovered::Cleared
+    })
+}
+
+/// Removes a published upgrade's staging folder: the old sidecars first,
+/// then the marker, then the folder, so an interruption never leaves old
+/// sidecars without the record that they are old.
+fn finish(db: &Path, at: &mut dyn FnMut(Point)) -> io::Result<()> {
+    let staging = staging_path(db);
+    remove_if_present(&staging.join(OLD_WAL))?;
+    remove_if_present(&staging.join(OLD_SHM))?;
+    sync_dir(&staging)?;
+    at(Point::AfterOldSidecarsRemoved);
+    remove_if_present(&staging.join(READY))?;
+    sync_dir(&staging)?;
+    at(Point::AfterMarkerRemoved);
+    std::fs::remove_dir_all(&staging)?;
+    sync_dir(parent(db))
 }
 
 /// Moves the set-aside sidecars back and removes the staging folder.
-fn put_back(db: &Path) -> io::Result<()> {
+fn put_back(db: &Path, at: &mut dyn FnMut(Point)) -> io::Result<()> {
     let staging = staging_path(db);
     for (aside, original) in [(OLD_WAL, wal(db)), (OLD_SHM, shm(db))] {
         let aside = staging.join(aside);
@@ -347,6 +451,7 @@ fn put_back(db: &Path) -> io::Result<()> {
         }
     }
     sync_dir(parent(db))?;
+    at(Point::AfterPutBack);
     std::fs::remove_dir_all(&staging)?;
     sync_dir(parent(db))
 }
@@ -359,16 +464,17 @@ pub fn upgrade(db: &Path, migration: Migration, inject: Inject) -> Result<(), Up
             cause: e.to_string(),
         }
     };
-    let Some(guard) = Guard::exclusive(db).map_err(not_changed(Step::Guard))? else {
+    let Some(guard) = Guard::exclusive_waiting(db).map_err(not_changed(Step::Guard))? else {
         return Err(UpgradeError::Refused(Refusal::GuardHeld));
     };
     recover(db).map_err(not_changed(Step::Guard))?;
     let locks = SqliteLocks::take(db)?;
     let staged = stage(db, &locks, migration, inject.fail, inject.at);
-    match staged {
-        Ok(()) => {}
+    // Held from before the rename until the upgrade has finished.
+    let _fence = match staged {
+        Ok(fence) => fence,
         Err((step, cause)) => {
-            return Err(match put_back(db) {
+            return Err(match put_back(db, inject.at) {
                 Ok(()) => UpgradeError::NotChanged { step, cause },
                 Err(undo) => UpgradeError::NotUndone {
                     step,
@@ -377,12 +483,12 @@ pub fn upgrade(db: &Path, migration: Migration, inject: Inject) -> Result<(), Up
                 },
             });
         }
-    }
+    };
     // 6. Publish: the rename is the commit point.
     let staging = staging_path(db);
     if let Err(e) = std::fs::rename(staging.join(COPY), db) {
         let cause = e.to_string();
-        return Err(match put_back(db) {
+        return Err(match put_back(db, inject.at) {
             Ok(()) => UpgradeError::NotChanged {
                 step: Step::Publish,
                 cause,
@@ -406,21 +512,22 @@ pub fn upgrade(db: &Path, migration: Migration, inject: Inject) -> Result<(), Up
             cause: "injected failure while finishing".into(),
         });
     }
-    std::fs::remove_dir_all(&staging).map_err(upgraded)?;
-    sync_dir(parent(db)).map_err(upgraded)?;
+    finish(db, inject.at).map_err(upgraded)?;
     drop(locks);
     drop(guard);
     Ok(())
 }
 
-/// Steps 2 to 5; an error names the step that failed.
+/// Steps 2 to 5; an error names the step that failed. Returns the copy,
+/// open with SQLite's write locks on it, for the caller to hold through
+/// publication.
 fn stage(
     db: &Path,
     locks: &SqliteLocks,
     migration: Migration,
     fail: Option<Step>,
     at: &mut dyn FnMut(Point),
-) -> Result<(), (Step, String)> {
+) -> Result<File, (Step, String)> {
     let staging = staging_path(db);
     let copy = staging.join(COPY);
     let failed = |step| move |e: io::Error| (step, e.to_string());
@@ -476,6 +583,17 @@ fn stage(
     File::open(&copy)
         .and_then(|f| f.sync_all())
         .map_err(failed(Step::CloseAndSync))?;
+    // The fence: SQLite's write locks on the copy, which follow it when it
+    // is renamed over the original. Nothing in this process opens the copy
+    // again while they are held.
+    let fence = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&copy)
+        .map_err(failed(Step::CloseAndSync))?;
+    if !write_lock(&fence, MAIN_LOCKS).map_err(failed(Step::CloseAndSync))? {
+        return Err((Step::CloseAndSync, "the copy is locked".into()));
+    }
     for suffix in ["-wal", "-shm", "-journal"] {
         let left = staging.join(format!("{COPY}{suffix}"));
         if left.exists() {
@@ -498,7 +616,7 @@ fn stage(
     sync_dir(&staging).map_err(failed(Step::SetAside))?;
     sync_dir(parent(db)).map_err(failed(Step::SetAside))?;
     at(Point::AfterSetAside);
-    Ok(())
+    Ok(fence)
 }
 
 /// Why a guarded open was refused.
@@ -511,19 +629,22 @@ pub enum OpenRefused {
     Io(#[expect(dead_code, reason = "shown through Debug when a test fails")] io::Error),
 }
 
-/// How every kkt-db-sqlite open would take the guard: exclusive first, to
-/// finish an unfinished upgrade, then shared for as long as the database
-/// is open. Returns the shared guard and what recovery did.
+/// How every kkt-db-sqlite open would take the guard: exclusive first if
+/// an upgrade was left unfinished, to finish it, then shared for as long
+/// as the database is open. Returns the shared guard and what recovery
+/// did.
 pub fn guarded(db: &Path) -> Result<(Guard, Recovered), OpenRefused> {
-    let recovered = match Guard::exclusive(db).map_err(OpenRefused::Io)? {
-        Some(exclusive) => {
-            let recovered = recover(db).map_err(OpenRefused::Io)?;
-            drop(exclusive);
-            recovered
-        }
-        None => Recovered::Nothing,
+    let recovered = if staging_path(db).exists() {
+        let Some(exclusive) = Guard::exclusive_waiting(db).map_err(OpenRefused::Io)? else {
+            return Err(OpenRefused::Upgrading);
+        };
+        let recovered = recover(db).map_err(OpenRefused::Io)?;
+        drop(exclusive);
+        recovered
+    } else {
+        Recovered::Nothing
     };
-    let Some(shared) = Guard::shared(db).map_err(OpenRefused::Io)? else {
+    let Some(shared) = Guard::shared_waiting(db).map_err(OpenRefused::Io)? else {
         return Err(OpenRefused::Upgrading);
     };
     if staging_path(db).exists() {

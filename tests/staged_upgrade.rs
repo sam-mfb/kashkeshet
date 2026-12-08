@@ -170,11 +170,8 @@ fn a_process_holding_the_guard_makes_the_upgrade_refuse() {
 
 #[test]
 fn an_open_during_the_upgrade_is_refused() {
-    for point in [
-        Point::AfterCopy,
-        Point::DuringMigration,
-        Point::AfterSetAside,
-    ] {
+    // Every point to the end, the rename and its folder sync included.
+    for point in Point::UPGRADE {
         let dir = scratch::Dir::new(&format!("staged-open-during-{}", point.name()));
         let db = source(&dir);
         let expected = expected(&db, &dir);
@@ -284,7 +281,7 @@ async fn a_running_kkt_serve_makes_the_upgrade_refuse() {
 
 #[test]
 fn a_process_killed_mid_upgrade_leaves_the_old_database_or_the_upgrade() {
-    for point in Point::ALL {
+    for point in Point::UPGRADE {
         let dir = scratch::Dir::new(&format!("staged-kill-{}", point.name()));
         let db = source(&dir);
         let expected = expected(&db, &dir);
@@ -292,25 +289,136 @@ fn a_process_killed_mid_upgrade_leaves_the_old_database_or_the_upgrade() {
 
         let status = fixtures::upgrade_killed_at(&db, point);
         assert_eq!(status.signal(), Some(libc::SIGKILL), "{point:?}");
+        if point == Point::DuringMigration {
+            // Killed inside the checked migration's live transaction.
+            assert!(
+                stage::staging_path(&db).join("main.db-journal").exists(),
+                "a rollback journal beside the copy"
+            );
+        }
 
         let (_guard, recovered) = stage::guarded(&db).expect("the next open");
-        match point {
+        let wanted = match point {
             Point::AfterCopy | Point::DuringMigration | Point::AfterSetAside => {
-                assert_eq!(recovered, Recovered::RolledBack, "{point:?}");
-                assert_eq!(
-                    fixtures::hashes(&db).main_and_wal(),
-                    before.main_and_wal(),
-                    "{point:?}"
-                );
-                assert!(!fixtures::has_table(&db, "messages_v2"), "{point:?}");
-                assert_eq!(fixtures::messages(&db, "messages"), expected, "{point:?}");
+                Recovered::RolledBack
             }
-            Point::BeforeFolderSync | Point::BeforeCleanup => {
-                assert_eq!(recovered, Recovered::RolledForward, "{point:?}");
-                assert_upgraded(&db, &expected);
+            Point::BeforeFolderSync | Point::BeforeCleanup | Point::AfterOldSidecarsRemoved => {
+                Recovered::RolledForward
             }
+            Point::AfterMarkerRemoved => Recovered::Cleared,
+            Point::AfterPutBack => unreachable!("not an upgrade's point"),
+        };
+        assert_eq!(recovered, wanted, "{point:?}");
+        if wanted == Recovered::RolledBack {
+            assert_old(&db, &before, &expected);
+        } else {
+            assert_upgraded(&db, &expected);
         }
     }
+}
+
+/// The original, as it was, with every commit.
+fn assert_old(db: &Path, before: &fixtures::Hashes, expected: &[(i64, String)]) {
+    assert!(!stage::staging_path(db).exists(), "no staging folder");
+    assert_eq!(fixtures::hashes(db).main_and_wal(), before.main_and_wal());
+    assert!(!fixtures::has_table(db, "messages_v2"));
+    assert_eq!(fixtures::messages(db, "messages"), expected);
+}
+
+/// Recovery killed during its own cleanup, both ways: the next open still
+/// gets the old database with every commit, or the upgrade.
+#[test]
+fn recovery_killed_during_its_own_cleanup_still_ends_old_or_upgraded() {
+    for point in [Point::AfterOldSidecarsRemoved, Point::AfterMarkerRemoved] {
+        let dir = scratch::Dir::new(&format!("staged-recover-forward-{}", point.name()));
+        let db = source(&dir);
+        let expected = expected(&db, &dir);
+        fixtures::upgrade_killed_at(&db, Point::BeforeCleanup);
+
+        let status = fixtures::recovery_killed_at(&db, point);
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{point:?}");
+
+        let _guard = stage::guarded(&db).expect("the next open");
+        assert_upgraded(&db, &expected);
+    }
+
+    let dir = scratch::Dir::new("staged-recover-back");
+    let db = source(&dir);
+    let expected = expected(&db, &dir);
+    let before = fixtures::hashes(&db);
+    fixtures::upgrade_killed_at(&db, Point::AfterSetAside);
+
+    let status = fixtures::recovery_killed_at(&db, Point::AfterPutBack);
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+    let (_guard, recovered) = stage::guarded(&db).expect("the next open");
+    assert_eq!(recovered, Recovered::RolledBack);
+    assert_old(&db, &before, &expected);
+}
+
+/// After publication, a staging folder that has lost its marker but still
+/// holds the old sidecars (an interruption the ordered cleanup never makes)
+/// is cleared, and the old `-wal` never goes back beside the new file.
+#[test]
+fn old_sidecars_without_their_marker_never_go_back() {
+    let dir = scratch::Dir::new("staged-no-marker");
+    let db = source(&dir);
+    let expected = expected(&db, &dir);
+    fixtures::upgrade_killed_at(&db, Point::BeforeCleanup);
+    let staging = stage::staging_path(&db);
+    assert!(staging.join("original-wal").exists());
+    std::fs::remove_file(staging.join("ready")).expect("remove the marker");
+
+    let (_guard, recovered) = stage::guarded(&db).expect("the next open");
+
+    assert_eq!(recovered, Recovered::Cleared);
+    assert!(!stage::wal(&db).exists(), "no old -wal beside the new file");
+    assert_upgraded(&db, &expected);
+}
+
+/// A limit, not a pass: in rollback (DELETE) journal mode, an idle SQLite
+/// connection holds no lock and no `-shm`, so the upgrade cannot see it and
+/// goes ahead. kkt always runs its files in WAL mode; a DELETE-mode file
+/// needs outside programs stopped by hand.
+#[test]
+fn limit_an_idle_client_of_a_delete_mode_file_is_not_seen() {
+    let dir = scratch::Dir::new("staged-limit-delete");
+    let db = dir.join("kkt.db");
+    fixtures::current(&db);
+    rusqlite::Connection::open(&db)
+        .and_then(|c| {
+            c.query_row("PRAGMA journal_mode = DELETE", [], |r| {
+                r.get::<_, String>(0)
+            })
+        })
+        .expect("DELETE mode");
+    let client = fixtures::plain_client(&db, false);
+
+    fixtures::upgrade(&db, None, false).expect("the upgrade does not see the client");
+    drop(client);
+}
+
+/// A limit, not a pass: killed after the sidecars are set aside, a program
+/// that ignores the guard and opens the file before any kkt process has
+/// recovered it reads the old main file without its `-wal` commits.
+/// Recovery afterwards still puts them back if that program only read and
+/// closed. SQLite pairs whatever `-wal` sits beside a main file, so no
+/// order of renames closes this window; outside programs must be kept out
+/// until kkt has opened the file once.
+#[test]
+fn limit_a_client_that_ignores_the_guard_and_opens_first_after_a_crash() {
+    let dir = scratch::Dir::new("staged-limit-first");
+    let db = source(&dir);
+    let expected = expected(&db, &dir);
+    let before = fixtures::hashes(&db);
+    fixtures::upgrade_killed_at(&db, Point::AfterSetAside);
+
+    let seen = fixtures::messages(&db, "messages");
+    assert_eq!(seen.len(), CHECKPOINTED as usize, "only the main file's");
+
+    let (_guard, recovered) = stage::guarded(&db).expect("the next open");
+    assert_eq!(recovered, Recovered::RolledBack);
+    assert_old(&db, &before, &expected);
 }
 
 #[test]

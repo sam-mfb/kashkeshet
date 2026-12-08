@@ -211,8 +211,16 @@ pub fn migration(lose_row: bool) -> impl Fn(&Path, &mut dyn FnMut(Point)) -> Res
                 .open(&[kkt_rules::schema()])
                 .map_err(|e| e.to_string())?,
         );
-        at(Point::DuringMigration);
-        checked_messages(copy, lose_row).map_err(|e| e.to_string())
+        // kkt-db-sqlite's open leaves the file in WAL mode; the checked
+        // migration runs on the copy in DELETE mode, as plan 2.3 says.
+        Connection::open(copy)
+            .and_then(|c| {
+                c.query_row("PRAGMA journal_mode = DELETE", [], |r| {
+                    r.get::<_, String>(0)
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        checked_messages(copy, lose_row, at).map_err(|e| e.to_string())
     }
 }
 
@@ -224,7 +232,11 @@ enum CheckedError {
     Check(&'static str),
 }
 
-fn checked_messages(copy: &Path, lose_row: bool) -> Result<(), CheckedError> {
+fn checked_messages(
+    copy: &Path,
+    lose_row: bool,
+    at: &mut dyn FnMut(Point),
+) -> Result<(), CheckedError> {
     let mut conn = Connection::open(copy)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
@@ -249,6 +261,8 @@ fn checked_messages(copy: &Path, lose_row: bool) -> Result<(), CheckedError> {
         ),
         [],
     )?;
+    // Inside the live transaction, after it has written to the copy.
+    at(Point::DuringMigration);
     // The old counter, never the highest copied row.
     let old: i64 = tx.query_row(
         "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), (SELECT max(id) FROM messages), 0)",
@@ -440,6 +454,12 @@ pub fn upgrade_killed_at(db: &Path, point: Point) -> ExitStatus {
     run_bounded(child("upgrade", db, &[(KILL, point.name())]))
 }
 
+/// Runs recovery in a child process that kills itself at `point`, and
+/// returns how it ended.
+pub fn recovery_killed_at(db: &Path, point: Point) -> ExitStatus {
+    run_bounded(child("recover", db, &[(KILL, point.name())]))
+}
+
 /// A child that runs an upgrade and pauses at `point`.
 pub fn upgrade_paused_at(db: &Path, point: Point) -> Held {
     Held::start(child("upgrade", db, &[(PAUSE, point.name())]), "paused")
@@ -523,6 +543,19 @@ pub fn run_child() {
             let _guard = stage::guarded(&db).expect("guard");
             say("ready");
             wait_for_parent();
+        }
+        "recover" => {
+            let kill = std::env::var(KILL).ok().and_then(|p| Point::named(&p));
+            let _guard = stage::Guard::exclusive_waiting(&db)
+                .expect("guard")
+                .expect("the guard is free");
+            let mut at = |point: Point| {
+                if kill == Some(point) {
+                    kill_self();
+                }
+            };
+            let recovered = stage::recover_with(&db, &mut at).expect("recover");
+            say(&format!("recovered: {recovered:?}"));
         }
         "upgrade" => {
             let kill = std::env::var(KILL).ok().and_then(|p| Point::named(&p));
