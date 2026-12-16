@@ -284,8 +284,22 @@ pub enum DatabaseError {
     Path(crate::PartError),
     #[error("no database at {}; pass --db with the server's database file", path.display())]
     Missing { path: PathBuf },
+    /// What a person can do about it is the same for every command.
+    #[error(
+        "{0}; restart the server on this version of kkt, or stop it, then run this command again"
+    )]
+    InUse(#[source] crate::PartError),
     #[error(transparent)]
     Open(crate::PartError),
+}
+
+impl From<crate::OpenFailure> for DatabaseError {
+    fn from(failure: crate::OpenFailure) -> DatabaseError {
+        match failure {
+            crate::OpenFailure::InUse(e) => DatabaseError::InUse(e),
+            crate::OpenFailure::Other(e) => DatabaseError::Open(e),
+        }
+    }
 }
 
 /// The database file `kkt serve` would use given the config file's `db`,
@@ -316,7 +330,7 @@ pub fn local_operator(
     let from_file = parts.serve.config(config).map_err(LaneError::Config)?;
     let max_lane_chars = from_file.max_lane_chars;
     let path = existing_db(parts, db, from_file.db)?;
-    let db = parts.database.open(&path).map_err(DatabaseError::Open)?;
+    let db = parts.database.open(&path).map_err(DatabaseError::from)?;
     // Key mode: the one swarm. Lanes belong to the server, not to a swarm.
     Ok((
         DirectAccess::new(db, kkt_api_agent::SwarmId::main(), parts.clock.clone()),

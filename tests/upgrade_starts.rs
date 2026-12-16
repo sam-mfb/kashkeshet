@@ -1,0 +1,641 @@
+//! `kkt serve` on a database a 1.1.0 server left, as a service manager runs
+//! it: again and again when it fails, and killed at any moment. What stays
+//! on the disk, and which backups are still there.
+
+mod common;
+#[path = "common/home.rs"]
+mod home;
+
+use home::OwnHome;
+use kkt_db_sqlite::{Options, SqlitePlace};
+use kkt_scratch as scratch;
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::process::{Child, Command};
+
+/// A `kkt` 1.1.0, to run as well as this one (see `tests/staged_upgrade.rs`).
+const OLD_KKT: &str = "KKT_TEST_KKT_1_1_0";
+const KKT: &str = env!("CARGO_BIN_EXE_kkt");
+const MARK: &str = "upgrade-unfinished";
+const TIMES: usize = 20;
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One home with a 1.1.0 database in it.
+struct Install {
+    home: scratch::Dir,
+    db: PathBuf,
+}
+
+impl Install {
+    fn new(test: &str) -> Install {
+        let home = scratch::Dir::new(&format!("upgrade-starts-{test}"));
+        let db = home.canonicalize().expect("the folder").join("kkt.db");
+        copy_fixture(&db);
+        Install { home, db }
+    }
+
+    fn sql(&self, sql: &str) {
+        let conn = Connection::open(&self.db).expect("open");
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .expect("foreign keys off");
+        conn.execute_batch(sql).expect("change the database");
+    }
+
+    /// A message in no channel: the upgrade's own check refuses it.
+    fn break_it(&self) {
+        self.sql(
+            "INSERT INTO messages (channel_id, agent, body, created_at)
+             VALUES ('ch_none', 'operator', 'lost', 't')",
+        );
+    }
+
+    fn add_messages(&self, count: usize, bytes: usize) {
+        self.sql(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+             INSERT INTO messages (channel_id, agent, body, created_at)
+             SELECT (SELECT id FROM channels LIMIT 1), 'operator',
+                    i || ' ' || hex(zeroblob({bytes} / 2)), 't' FROM n"
+        ));
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.db.with_file_name("upgrade-backups")
+    }
+
+    /// A backup made earlier, by this version or an older one.
+    fn earlier(&self, name: &str) -> PathBuf {
+        let backup = self.folder().join(name);
+        std::fs::create_dir_all(&backup).expect("a backup folder");
+        std::fs::write(backup.join("kashkeshet.db"), name).expect("its database");
+        backup
+    }
+
+    /// `kkt serve`, from `program`, on `db`, at no address yet.
+    fn serve(&self, program: &Path, db: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
+            .args(["serve", "--no-access-key"])
+            .args(["--upgrade-backups-kept", "2", "--db"])
+            .arg(db)
+            .own_home(&self.home)
+            .kill_on_drop(true);
+        command
+    }
+
+    /// This version's, at an address no other server needs.
+    fn this_version(&self) -> Command {
+        let mut command = self.serve(Path::new(KKT), &self.db);
+        command.args(["--bind", "127.0.0.1:0"]);
+        command
+    }
+
+    /// Runs a start that must fail, and returns what it said.
+    async fn fails(&self) -> String {
+        let out = within(self.this_version().output()).await.expect("run kkt");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "{said}");
+        said
+    }
+
+    /// Starts the server on `db` and stops it once it answers.
+    async fn serves(&self, program: &Path, db: &Path) {
+        let (mut server, _) = common::serving::start_quiet(|_| self.serve(program, db)).await;
+        server.kill().await.expect("stop kkt");
+    }
+
+    /// Starts the server and kills it as soon as `now` holds. A start that
+    /// ends before that fails the test.
+    async fn killed_when(&self, now: impl Fn() -> bool) {
+        let mut child: Child = self
+            .this_version()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start kkt");
+        within(async {
+            while !now() {
+                assert!(child.try_wait().expect("ask").is_none(), "it ended first");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        child.kill().await.expect("kill kkt");
+    }
+
+    /// The names in the backup folder that end as `of` says, sorted.
+    fn names(&self, of: impl Fn(&Path) -> bool) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.folder()) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|e| e.expect("entry").path())
+            .filter(|path| of(path))
+            .map(|path| name(&path))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn partial(&self) -> Vec<String> {
+        self.names(|path| name(path).ends_with(".partial"))
+    }
+
+    fn marked(&self) -> Vec<String> {
+        self.names(|path| !name(path).ends_with(".partial") && path.join(MARK).exists())
+    }
+
+    fn messages(&self) -> i64 {
+        Connection::open(&self.db)
+            .and_then(|c| c.query_row("SELECT count(*) FROM messages_v2", [], |r| r.get(0)))
+            .expect("the upgraded messages")
+    }
+}
+
+fn name(path: &Path) -> String {
+    path.file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn copy_fixture(to: &Path) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/migrations/v1_1_0.sqlite");
+    std::fs::write(to, std::fs::read(fixture).expect("the fixture")).expect("a copy");
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kkt runs as a real process; this bounds the real wait so a hang fails the test"
+)]
+async fn within<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(TIMEOUT, work)
+        .await
+        .expect("kkt took too long")
+}
+
+/// Every file under `folder`, with what it holds.
+fn everything(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(folder).expect("list") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            found.extend(everything(&path));
+            found.insert(path, Vec::new());
+        } else {
+            let holds = std::fs::read(&path).expect("read");
+            found.insert(path, holds);
+        }
+    }
+    found
+}
+
+/// A start that fails leaves the disk as it found it, however often it is
+/// tried, and the version before can go on with the database.
+#[tokio::test]
+async fn failed_starts_leave_every_backup_and_take_no_space() {
+    let install = Install::new("failed");
+    install.break_it();
+    for day in 1..=4 {
+        install.earlier(&format!("kkt-202001{day:02}T000000.000Z-v1.1.0"));
+    }
+    let said = install.fails().await;
+    assert!(said.contains("the database was not changed"), "{said}");
+    assert!(
+        said.contains("the previous version of kkt still opens the database"),
+        "{said}"
+    );
+    assert!(!said.contains("the backup made before"), "{said}");
+    let after_one = everything(&install.home);
+    assert_eq!(install.names(|_| true).len(), 4);
+
+    for _ in 1..TIMES {
+        install.fails().await;
+    }
+
+    let after_all = everything(&install.home);
+    assert!(
+        after_all == after_one,
+        "{:?} became {:?}",
+        after_one.keys(),
+        after_all.keys()
+    );
+    // As 1.1.0 opens it, and by 1.1.0 itself if there is one to run.
+    SqlitePlace::new(&install.db, Options::DEFAULT)
+        .open(&[kkt_rules::schema()])
+        .expect("1.1.0's tables open");
+    match std::env::var_os(OLD_KKT).map(PathBuf::from) {
+        Some(old) => install.serves(&old, &install.db).await,
+        None => eprintln!("not run: {OLD_KKT} names no kkt 1.1.0"),
+    }
+}
+
+/// Killed while it upgrades, a start leaves its backup; the next one makes
+/// its own and removes that one, which holds the same.
+#[tokio::test]
+async fn starts_killed_while_they_upgrade_leave_one_backup() {
+    const MESSAGES: usize = 20_000;
+    let install = Install::new("killed");
+    install.add_messages(MESSAGES, 400);
+    let older = [
+        "kkt-20200101T000000.000Z-v1.1.0",
+        "kkt-20200102T000000.000Z-v1.1.0",
+    ];
+    for name in older {
+        install.earlier(name);
+    }
+    let staging = install.db.with_file_name("kkt.db.staging");
+    let full = std::fs::metadata(&install.db).expect("the database").len();
+    let mut while_migrating = 0;
+    for n in 0..TIMES as u64 {
+        // First as the copy appears, then further into its migration each
+        // time: the copy outgrows the original.
+        let reached = full * n / 19 + full * n / 90;
+        install
+            .killed_when(|| {
+                std::fs::metadata(staging.join("main.db")).is_ok_and(|m| m.len() >= reached)
+            })
+            .await;
+        while_migrating += usize::from(staging.join("main.db-journal").exists());
+        assert_eq!(install.marked().len(), 1);
+        assert_eq!(install.partial(), [""; 0]);
+        assert_eq!(install.names(|_| true).len(), 3);
+    }
+    assert!(
+        while_migrating > 2,
+        "only {while_migrating} in the migration"
+    );
+    let last = install.marked();
+
+    install.serves(Path::new(KKT), &install.db).await;
+
+    assert_eq!(install.messages(), 27 + MESSAGES as i64);
+    assert_eq!(install.marked(), [""; 0]);
+    let left = install.names(|_| true);
+    assert_eq!(left.len(), 2, "pruned to two: {left:?}");
+    assert_eq!(left[0], older[1]);
+    assert!(left[1] > last[0], "its own backup: {left:?}");
+}
+
+/// A start is killed while it upgrades, and the ones after it fail. One
+/// backup was there before them, so one is there after each.
+#[tokio::test]
+async fn starts_that_fail_after_one_was_killed_keep_one_backup() {
+    let install = Install::new("killed-then-failed");
+    install.break_it();
+    install.add_messages(3_000, 200);
+    let staging = install.db.with_file_name("kkt.db.staging");
+    install.killed_when(|| staging.exists()).await;
+    let held = |name: &String| {
+        let database = install.folder().join(name).join("kashkeshet.db");
+        std::fs::read(database).expect("the backup")
+    };
+    let killed = install.marked();
+    let before = held(&killed[0]);
+
+    for _ in 0..3 {
+        install.fails().await;
+        let left = install.names(|_| true);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(install.marked(), left);
+        assert!(held(&left[0]) == before, "it holds something else");
+    }
+}
+
+/// Killed while it backs up, a start leaves a partial backup, and the next
+/// one removes it. A start killed before its mark is written leaves an
+/// empty folder, which nothing claims and which takes no space.
+#[tokio::test]
+async fn starts_killed_while_they_back_up_leave_at_most_one_partial_copy() {
+    let install = Install::new("killed-backup");
+    install.add_messages(300, 200_000);
+    let older = name(&install.earlier("kkt-20200101T000000.000Z-v1.1.0.partial"));
+    let copies = || {
+        install
+            .names(|path| name(path).ends_with(".partial") && path.join("kashkeshet.db").exists())
+    };
+    let mut left_one = 0;
+    for _ in 0..TIMES {
+        let before = copies();
+        install
+            .killed_when(|| copies().iter().any(|name| !before.contains(name)))
+            .await;
+        let left = copies();
+        assert!(left.contains(&older), "1.1.0's own was removed");
+        assert!(left.len() <= 2, "{left:?}");
+        left_one += left.len() - 1;
+    }
+    assert!(left_one > TIMES / 2, "only {left_one} were killed in time");
+}
+
+/// The person restores an older backup after a start was killed. The killed
+/// start's backup may hold the only copy of what came after, so the next
+/// start keeps it, even past the number of backups it keeps.
+#[tokio::test]
+async fn a_killed_starts_backup_that_differs_is_kept_after_a_restore() {
+    let install = Install::new("restored");
+    install.add_messages(3_000, 200);
+    let staging = install.db.with_file_name("kkt.db.staging");
+    install.killed_when(|| staging.exists()).await;
+    let killed = install.marked();
+    copy_fixture(&install.db);
+    let older = install.earlier("kkt-20200101T000000.000Z-v1.1.0");
+    let newer = install.earlier("kkt-20990101T000000.000Z-v1.1.0");
+
+    install.serves(Path::new(KKT), &install.db).await;
+
+    assert_eq!(install.messages(), 27);
+    assert_eq!(install.marked(), [""; 0]);
+    let left = install.names(|_| true);
+    assert_eq!(left.len(), 3, "{left:?}");
+    assert_eq!((&left[0], &left[2]), (&killed[0], &name(&newer)));
+    assert!(!older.exists(), "the two newest of the others are kept");
+    let kept = install.folder().join(&left[0]).join("kashkeshet.db");
+    let count: i64 = Connection::open(kept)
+        .and_then(|c| c.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)))
+        .expect("read the kept backup");
+    assert_eq!(count, 27 + 3_000);
+}
+
+fn mark(backup: &Path, db: &Path) {
+    std::fs::write(backup.join(MARK), db.to_str().expect("text")).expect("a mark");
+}
+
+async fn signal(server: &Child, signal: &str) {
+    let pid = server.id().expect("running").to_string();
+    let sent = Command::new("kill").args([signal, &pid]).status();
+    assert!(sent.await.expect("run kill").success());
+}
+
+/// The first start is stopped as it prunes, its upgrade live, a second runs to its
+/// end, and then the first goes on. It still knows which backup an earlier
+/// start left, so it does not prune it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_between_an_upgrade_and_its_pruning_takes_no_mark_off() {
+    use std::os::unix::fs::MetadataExt;
+    let install = Install::new("between");
+    install.add_messages(3_000, 200);
+    let differs = install.earlier("kkt-20200101T000000.000Z-v2.0.0");
+    mark(&differs, &install.db);
+    // Enough to prune that the first start is stopped before it is done.
+    let older: Vec<_> = (0..2_000)
+        .map(|n| {
+            install.earlier(&format!(
+                "kkt-20200102T00000{}.{:03}Z-v1.1.0",
+                n / 1_000,
+                n % 1_000
+            ))
+        })
+        .collect();
+    let inode = || std::fs::metadata(&install.db).expect("it").ino();
+    let before = inode();
+    let mut first = install.this_version().spawn().expect("start kkt");
+    within(async {
+        while older[0].exists() {
+            assert!(first.try_wait().expect("ask").is_none(), "it ended first");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    signal(&first, "-STOP").await;
+    assert!(older[1_999].exists(), "stopped too late");
+    assert_ne!(inode(), before, "the upgrade is not live");
+
+    // At an address in use, so it ends even if it is let in.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("an address");
+    let mut second = install.serve(Path::new(KKT), &install.db);
+    second
+        .arg("--bind")
+        .arg(taken.local_addr().expect("it").to_string());
+    let out = within(second.output()).await.expect("run kkt");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        said.contains("another kkt process is upgrading this database"),
+        "{said}"
+    );
+    assert!(differs.join(MARK).exists(), "its mark was taken off");
+
+    signal(&first, "-CONT").await;
+    within(async {
+        while !install.marked().is_empty() {
+            assert!(first.try_wait().expect("ask").is_none(), "it ended first");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(differs.exists(), "it was pruned");
+    assert_eq!(
+        install.names(|_| true).len(),
+        3,
+        "it, the newest and its own"
+    );
+    first.kill().await.expect("stop kkt");
+}
+
+/// Marks come off only under the lock an upgrade takes, which a start
+/// cannot have while another server has the database open. It serves all
+/// the same, and a later start takes them off.
+#[tokio::test]
+async fn a_start_beside_another_server_leaves_the_marks_and_serves() {
+    let install = Install::new("beside");
+    let kkt = Path::new(KKT);
+    let (mut other, _) = common::serving::start_quiet(|_| install.serve(kkt, &install.db)).await;
+    let left = install.folder().join(&install.names(|_| true)[0]);
+    mark(&left, &install.db);
+
+    install.serves(kkt, &install.db).await;
+    assert!(left.join(MARK).exists(), "its mark was taken off");
+
+    other.kill().await.expect("stop kkt");
+    install.serves(kkt, &install.db).await;
+    assert!(left.join("kashkeshet.db").exists());
+    assert_eq!(install.marked(), [""; 0]);
+}
+
+/// With the clock set back, this start's own backup is the oldest by name.
+#[tokio::test]
+async fn a_start_never_prunes_its_own_backup() {
+    let install = Install::new("clock");
+    let later = [1, 2].map(|day| {
+        let name = format!("kkt-209901{day:02}T000000.000Z-v1.1.0");
+        install.earlier(&name);
+        name
+    });
+
+    install.serves(Path::new(KKT), &install.db).await;
+
+    let left = install.names(|_| true);
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(!later.contains(&left[0]), "its own went: {left:?}");
+    assert_eq!(left[1], later[1]);
+}
+
+/// Killed once the upgrade is live and before its mark is off, which is the
+/// state made here: the next start has nothing to upgrade and takes it off.
+/// A mark that names another database in the folder stays.
+#[tokio::test]
+async fn a_start_with_nothing_to_upgrade_takes_its_own_marks_off() {
+    let install = Install::new("published");
+    let kkt = Path::new(KKT);
+    install.serves(kkt, &install.db).await;
+    let own = install.folder().join(&install.names(|_| true)[0]);
+    mark(&own, &install.db);
+    let other_db = install.db.with_file_name("other.db");
+    let others = install.earlier("kkt-20200101T000000.000Z-v2.0.0");
+    // Found to differ by the start that was killed before it was done.
+    let differs = install.earlier("kkt-20191231T000000.000Z-v2.0.0");
+    mark(&differs, &install.db);
+    let others_partial = install.earlier("kkt-20200102T000000.000Z-v2.0.0.partial");
+    mark(&others, &other_db);
+    mark(&others_partial, &other_db);
+
+    install.serves(kkt, &install.db).await;
+
+    assert!(own.join("kashkeshet.db").exists() && differs.exists());
+    assert_eq!(install.marked(), [name(&others)]);
+    assert!(others_partial.join(MARK).exists());
+
+    // The other database's own start settles them: the partial one goes,
+    // and the finished one differs from its backup, so it stays.
+    copy_fixture(&other_db);
+    install.serves(kkt, &other_db).await;
+    assert!(!others_partial.exists());
+    assert_eq!(install.marked(), [""; 0]);
+}
+
+/// A second start, while the first upgrades, is refused before it makes or
+/// removes anything.
+#[tokio::test]
+async fn a_second_start_during_an_upgrade_touches_nothing() {
+    let install = Install::new("second");
+    let partial = install.earlier("kkt-20200101T000000.000Z-v2.0.0.partial");
+    std::fs::write(partial.join(MARK), install.db.to_str().expect("text")).expect("a mark");
+    let first = SqlitePlace::new(&install.db, Options::DEFAULT)
+        .lock_for_upgrade()
+        .expect("the first start's lock");
+    let before = everything(&install.folder());
+
+    let said = install.fails().await;
+
+    assert!(
+        said.contains("another kkt process is upgrading this database"),
+        "{said}"
+    );
+    assert!(
+        everything(&install.folder()) == before,
+        "it changed something"
+    );
+    drop(first);
+    install.serves(Path::new(KKT), &install.db).await;
+    assert!(!partial.exists());
+}
+
+/// The other commands that write the database bring an older one up to date
+/// on a copy too, with no backup, as in 1.1.0.
+#[tokio::test]
+async fn a_command_that_writes_the_database_upgrades_it_on_a_copy() {
+    let install = Install::new("command");
+    let agent: String = Connection::open(&install.db)
+        .and_then(|c| {
+            let sql = "SELECT name FROM agents WHERE revoked_at IS NULL LIMIT 1";
+            c.query_row(sql, [], |r| r.get(0))
+        })
+        .expect("an agent");
+    let revoke = || {
+        let mut command = Command::new(KKT);
+        command
+            .args(["agent", "revoke", &agent, "--db"])
+            .arg(&install.db)
+            .own_home(&install.home);
+        command
+    };
+    let good = std::fs::read(&install.db).expect("read");
+    install.break_it();
+    let broken = std::fs::read(&install.db).expect("read");
+    let out = within(revoke().output()).await.expect("run kkt");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success());
+    assert!(said.contains("the database was not changed"), "{said}");
+    assert!(std::fs::read(&install.db).expect("read") == broken);
+
+    std::fs::write(&install.db, good).expect("put it back");
+    let out = within(revoke().output()).await.expect("run kkt");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{said}");
+    assert_eq!(install.messages(), 27);
+    assert!(!install.folder().exists());
+}
+
+/// A running 1.1.0 server keeps its tables: the commands refuse and say what
+/// to do, and work once it has stopped.
+#[tokio::test]
+async fn commands_refuse_to_upgrade_under_a_running_1_1_0_server() {
+    let Some(old) = std::env::var_os(OLD_KKT).map(PathBuf::from) else {
+        eprintln!("not run: {OLD_KKT} names no kkt 1.1.0");
+        return;
+    };
+    let install = Install::new("running");
+    let lanes = install.home.join("lanes");
+    std::fs::create_dir(&lanes).expect("a lanes folder");
+    std::fs::write(
+        lanes.join("docs.md"),
+        "---\nname: docs\ndescription: The documentation\n---\nKeep it short.\n",
+    )
+    .expect("a lane");
+    let agent: String = Connection::open(&install.db)
+        .and_then(|c| {
+            let sql = "SELECT name FROM agents WHERE revoked_at IS NULL LIMIT 1";
+            c.query_row(sql, [], |r| r.get(0))
+        })
+        .expect("an agent");
+    let run = async |args: &[&str]| {
+        let mut command = Command::new(KKT);
+        command
+            .args(args)
+            .arg("--db")
+            .arg(&install.db)
+            .own_home(&install.home);
+        let out = within(command.output()).await.expect("run kkt");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), said)
+    };
+    let revoke = ["agent", "revoke", agent.as_str()];
+    let import = ["lanes", "import", lanes.to_str().expect("text")];
+
+    let (mut server, _) = common::serving::start_quiet(|_| install.serve(&old, &install.db)).await;
+    let page = format!("to end {agent}'s access now, hide it on the server's web page");
+    for (args, about_the_page) in [(&revoke, true), (&import, false)] {
+        let (ok, said) = run(args).await;
+        assert!(!ok, "{said}");
+        assert!(
+            said.contains("restart the server on this version of kkt, or stop it"),
+            "{said}"
+        );
+        assert_eq!(said.contains(&page), about_the_page, "{said}");
+    }
+    assert!(
+        server.try_wait().expect("ask").is_none(),
+        "the server ended"
+    );
+    server.kill().await.expect("stop kkt");
+
+    for args in [&revoke, &import] {
+        let (ok, said) = run(args).await;
+        assert!(ok, "{said}");
+    }
+    assert_eq!(install.messages(), 27);
+}

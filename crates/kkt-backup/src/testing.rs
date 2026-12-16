@@ -126,6 +126,12 @@ impl Backups for Memory {
             .map(|name| folder.join(name))
             .collect())
     }
+
+    /// None does: it keeps no marks.
+    fn awaits_upgrade(&self, _backup: &Path) -> Result<bool, BackupError> {
+        self.check().map(|()| false)
+    }
+
     fn prune(&self, folder: &Path, keep: usize) -> Result<Vec<PathBuf>, BackupError> {
         self.check()?;
         let mut folders = self.folders.borrow_mut();

@@ -76,8 +76,9 @@ docker compose up -d
 
 Compose pulls the new image and restarts kkt. When the database needs an
 upgrade, the server backs it up inside the volume and migrates a separate
-copy before answering requests. For the default database, the backup goes
-under `/data/.local/share/kashkeshet/upgrade-backups`. Follow progress with
+copy before answering requests. If the backup fails, the server stops
+startup. For the default database, the backup goes under
+`/data/.local/share/kashkeshet/upgrade-backups`. Follow progress with
 `docker compose logs kkt`, or read the `log_file` named in the kkt config.
 For a managed upgrade, `kkt upgrade` names the backup directory for the
 default database and points to the container log for the completed path.

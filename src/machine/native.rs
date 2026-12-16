@@ -761,8 +761,14 @@ impl kkt_operator_commands::Databases for NativeDatabases {
     fn exists(&self, path: &Path) -> bool {
         kkt_db_sqlite::SqlitePlace::exists(path)
     }
-    fn open(&self, path: &Path) -> Result<kkt_rules::Db, kkt_operator_commands::PartError> {
-        super::database::open(path).map_err(operator_part)
+    fn open(&self, path: &Path) -> Result<kkt_rules::Db, kkt_operator_commands::OpenFailure> {
+        super::database::open(path).map_err(|e| {
+            if e.in_use() {
+                kkt_operator_commands::OpenFailure::InUse(operator_part(e))
+            } else {
+                kkt_operator_commands::OpenFailure::Other(operator_part(e))
+            }
+        })
     }
 }
 

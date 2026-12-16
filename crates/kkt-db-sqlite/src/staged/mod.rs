@@ -164,6 +164,21 @@ pub enum UpgradeError {
     Upgraded(#[source] StepError),
 }
 
+impl UpgradeError {
+    /// Whether the database is known to hold what it held before.
+    pub fn unchanged(&self) -> bool {
+        match self {
+            UpgradeError::GuardHeld
+            | UpgradeError::InUse(_)
+            | UpgradeError::NoFileLocks(_)
+            | UpgradeError::NotStarted(_)
+            | UpgradeError::NotChanged { .. }
+            | UpgradeError::NotCleared { .. } => true,
+            UpgradeError::Unfinished(_) | UpgradeError::Upgraded(_) => false,
+        }
+    }
+}
+
 /// A moment in an upgrade at which a test can fail it, stop it or kill it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
@@ -340,35 +355,46 @@ fn sqlite_failed(e: rusqlite::Error) -> StepError {
     StepError::Database(DbError::Backend(e.to_string()))
 }
 
-/// Upgrades the database at `path` with `work`, which is given the path of
-/// a copy and must have closed it when it returns. On an error, what the
-/// error says of the original holds.
-pub(crate) fn upgrade(
-    path: &Path,
-    locking: Locking,
-    work: impl FnOnce(&Path) -> Result<(), DbError>,
-) -> Result<(), UpgradeError> {
-    upgrade_at(path, locking, work, &mut |_| Ok(()))
+/// A database that only the holder may open through this crate, with no
+/// unfinished upgrade beside it.
+pub(crate) struct Locked {
+    db: PathBuf,
+    _guard: Guard,
 }
 
-fn upgrade_at(
-    path: &Path,
-    locking: Locking,
-    work: impl FnOnce(&Path) -> Result<(), DbError>,
-    at: At,
-) -> Result<(), UpgradeError> {
-    let db = &real_path(path).map_err(UpgradeError::NotStarted)?;
-    // Dropped last, after the locks.
-    let guard = Guard::exclusive(db, locking).map_err(|e| match e {
+/// Step 1.
+pub(crate) fn lock(path: &Path, locking: Locking) -> Result<Locked, UpgradeError> {
+    let db = real_path(path).map_err(UpgradeError::NotStarted)?;
+    let guard = Guard::exclusive(&db, locking).map_err(|e| match e {
         StepError::File { source, .. } if unsupported(&source) => {
             UpgradeError::NoFileLocks(db.clone())
         }
         e => UpgradeError::NotStarted(e),
     })?;
-    let Some(_guard) = guard else {
+    let Some(guard) = guard else {
         return Err(UpgradeError::GuardHeld);
     };
-    recover(db).map_err(UpgradeError::Unfinished)?;
+    recover(&db).map_err(UpgradeError::Unfinished)?;
+    Ok(Locked { db, _guard: guard })
+}
+
+/// Steps 2 to 7: upgrades the database with `work`, which is given the path
+/// of a copy and must have closed it when it returns. On an error, what the
+/// error says of the original holds.
+pub(crate) fn upgrade(
+    locked: &Locked,
+    work: impl FnOnce(&Path) -> Result<(), DbError>,
+) -> Result<(), UpgradeError> {
+    upgrade_at(locked, work, &mut |_| Ok(()))
+}
+
+/// `locked` is the caller's, so it goes last, after SQLite's locks.
+fn upgrade_at(
+    locked: &Locked,
+    work: impl FnOnce(&Path) -> Result<(), DbError>,
+    at: At,
+) -> Result<(), UpgradeError> {
+    let db = &locked.db;
     let original = settle(db, at)?;
 
     let published = stage(db, &original, work, at).and_then(|copy| {

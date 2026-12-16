@@ -81,23 +81,36 @@ to start. See [the migration benchmark](https://github.com/sam-mfb/kashkeshet/pu
 | 300,000 | 11.51 seconds |
 | 1,000,000 | 39.33 seconds |
 
-After a successful upgrade, the server normally keeps the newest five
-migration backups. To set a different number, use `upgrade_backups_kept` or
-`--upgrade-backups-kept`. Pruning always keeps the backup from the upgrade
-that just succeeded, even if other backups have later timestamps. After an
-interrupted upgrade, the next start cleans up the staging area and retries
-if the database still needs an upgrade. Backups from interrupted upgrades
-can stay longer so a retry keeps a copy of the original. Backups you make
-with `kkt backup` are kept separately.
+After a successful upgrade, the server keeps the backup it just made and
+the newest eligible older backups, five in total by default. The new backup
+counts toward this limit and is kept even if other backups have later
+timestamps. To set a different limit, use `upgrade_backups_kept` or
+`--upgrade-backups-kept`. Backups you make with `kkt backup` are kept
+separately.
+
+The file `upgrade-unfinished` marks a backup whose upgrade is unfinished
+or whose backup cleanup is still in progress. Pruning skips marked backups
+from earlier starts and leaves them outside the retention count. A retry
+may replace an earlier marked backup with its own complete copy if the
+database files match byte for byte. It keeps earlier marked backups that
+differ and clears the marks for its database after a successful upgrade
+and pruning.
+
+After an interrupted upgrade, the next start clears the staging area and
+retries if the database still needs an upgrade. A start with no upgrade
+pending also clears its database's marks if it can take the upgrade lock.
+If another server has the database open or the lock is otherwise
+unavailable, a later start can clear the marks.
 
 A service upgrade makes a full backup before restarting the service. The
 running server may accept more messages after that copy. The new server
 therefore also takes the database-only copy immediately before migrating.
 `kkt upgrade` reports the path of a new migration backup only once the
 upgrade has finished and the backup is kept. If the service is still
-upgrading when the command checks, it names the directory and points to
-`kkt service logs` for the completed path. Recording the optional highest
-ID on the migration copy runs independently of the migration.
+upgrading when the command checks, or if the upgrade failed, it names the
+directory and points to `kkt service logs`. The log shows how the upgrade
+ended and the backup's path if a copy was kept. Recording the optional
+highest ID on the migration copy runs independently of the migration.
 
 A managed Docker upgrade runs the backup command inside the old image.
 Images older than rc.3 omit the ID. Their private backup directory
