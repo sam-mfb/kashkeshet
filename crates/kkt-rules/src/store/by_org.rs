@@ -343,6 +343,8 @@ fn agreements() -> Vec<CheckedStep> {
     vec![
         matching("agents_v2", "swarm", &["org"]),
         matching("agents_v2", "owner", &["org"]),
+        // Not checked for an avatar that has taken no lane.
+        matching("agents_v2", "lane_id", &["org"]),
         matching("channels_v2", "swarm", &["org"]),
         matching("messages_v2", "channel_id", &["swarm", "org"]),
         CheckedStep::AddUnique {

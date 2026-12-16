@@ -176,6 +176,19 @@ async fn populated(place: &dyn CheckedPlace) -> std::sync::Arc<dyn Backend> {
                 client_recorded_at = T,
                 client_run_id = 2,
             ),
+            // Gone, and still on a lane that was retired since.
+            row!(
+                "agents",
+                name = "kim",
+                token_hash = vec![4u8],
+                created_at = "2026-12-01T00:00:00Z",
+                revoked_at = T,
+                hidden = true,
+                lane = "build",
+                lane_version = 1,
+                lane_taken_at = T,
+                lane_run_id = 1,
+            ),
             row!(
                 "channels",
                 id = "ch_a",
@@ -328,6 +341,20 @@ async fn every_row_moves_to_the_main_org_and_keeps_its_values() {
                     NONE,
                     NONE
                 ],
+                [
+                    3,
+                    "org_main",
+                    "sw_main",
+                    "user_main",
+                    "kim",
+                    vec![4u8],
+                    NONE,
+                    true,
+                    NONE,
+                    NONE,
+                    1,
+                    1
+                ],
             ]
         );
         assert_eq!(
@@ -397,7 +424,7 @@ async fn every_row_moves_to_the_main_org_and_keeps_its_values() {
         }
         assert_eq!(
             read(&*db, "id_counters", &["name", "next"]).await,
-            values![["agent", 3], ["lane", 3]]
+            values![["agent", 4], ["lane", 3]]
         );
     }
 }
@@ -589,7 +616,7 @@ async fn the_new_tables_refuse_rows_that_mix_orgs() {
                     run_id = 1,
                 ),
                 // Each org has its own handles and lane names.
-                agent("zoe", 3, "org_other", "user_other"),
+                agent("zoe", 4, "org_other", "user_other"),
                 row!(
                     "lanes_v2",
                     id = 3,
@@ -615,12 +642,17 @@ async fn the_new_tables_refuse_rows_that_mix_orgs() {
         for (what, row, kind) in [
             (
                 "an avatar outside its swarm's org",
-                agent("new", 4, "org_main", "user_main"),
+                agent("new", 5, "org_main", "user_main"),
                 ConstraintKind::Reference,
             ),
             (
                 "an owner in another org",
-                agent("new", 4, "org_other", "user_main"),
+                agent("new", 5, "org_other", "user_main"),
+                ConstraintKind::Reference,
+            ),
+            (
+                "a lane of another org",
+                agent("new", 5, "org_other", "user_other").value("lane_id", 2),
                 ConstraintKind::Reference,
             ),
             (
