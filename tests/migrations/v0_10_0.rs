@@ -487,7 +487,7 @@ async fn a_v0_10_0_database_upgrades_on_a_copy() {
 
     let failed = place
         .upgrade_staged(|copy| {
-            copy.migrate_plans(&[kkt_rules::plan()])?;
+            copy.migrate_plans(&[kkt_rules::plan()]).map(drop)?;
             Err(kkt_db::DbError::Backend("a check failed".into()))
         })
         .expect_err("the check fails");
@@ -506,7 +506,8 @@ async fn a_v0_10_0_database_upgrades_on_a_copy() {
         .upgrade_staged(|copy| copy.migrate_plans(&[kkt_rules::plan()]).map(drop))
         .expect("upgrade");
 
-    assert_eq!(shape(&path), new_shapes("v0_10_0-staged-new").await.1);
+    let (_, used) = new_shapes("v0_10_0-staged-new").await;
+    assert_eq!(shape(&path), used);
     let opened = again("opened.db");
     let mut reads = Vec::new();
     for path in [&path, &opened] {

@@ -378,11 +378,14 @@ fn a_database_named_by_a_symlink_is_upgraded_where_it_is() {
 #[test]
 fn every_open_keeps_an_upgrade_out_until_it_is_closed() {
     type Open = fn(&SqlitePlace) -> Result<std::sync::Arc<dyn kkt_db::Backend>, DbError>;
-    let opens: [(&str, Open); 4] = [
+    let opens: [(&str, Open); 5] = [
         ("open", |place| place.open(&sets())),
         ("read-only", |place| place.open_read_only(&sets())),
         ("snapshot", |place| place.open_snapshot(&sets())),
         ("plans", |place| place.open_plans(&plans_now())),
+        ("snapshot by plans", |place| {
+            place.open_snapshot_plans(&plans_now())
+        }),
     ];
     for (name, open) in opens {
         let db = Database::new(&format!("holds-{name}"));
@@ -432,6 +435,8 @@ fn a_read_makes_no_guard() {
 
     let place = SqlitePlace::new(&copy, fixtures::options());
     drop(place.open_snapshot(&sets()).expect("snapshot"));
+    drop(place.open_snapshot_plans(&plans_now()).expect("by plans"));
+    place.snapshot_upgrades(&plans_now()).expect("upgrades");
     drop(place.open_read_only(&sets()).expect("read-only"));
     assert!(!guard_path(&copy).exists(), "a guard beside a backup");
 

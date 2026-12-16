@@ -38,7 +38,7 @@ async fn world(messages: &[(&'static str, &'static str, &'static str)]) -> Db {
                 &UserId::main(),
                 &NewAgentRecord {
                     name: name.into(),
-                    token_hash: name.as_bytes().to_vec(),
+                    token_hash: Some(name.as_bytes().to_vec()),
                     recovery_hash: None,
                     created_at: T.into(),
                     last_seen: None,
@@ -570,7 +570,7 @@ async fn a_taken_name_is_found_whatever_its_case() {
             &UserId::main(),
             &NewAgentRecord {
                 name: "Mixed-Case".into(),
-                token_hash: vec![21],
+                token_hash: Some(vec![21]),
                 recovery_hash: None,
                 created_at: T.into(),
                 last_seen: None,
@@ -603,7 +603,7 @@ async fn recovery_lookup_requires_both_name_and_hash_and_token_replacement_is_lo
             &UserId::main(),
             &NewAgentRecord {
                 name: "recoverable".into(),
-                token_hash: vec![11],
+                token_hash: Some(vec![11]),
                 recovery_hash: Some(vec![42]),
                 created_at: T.into(),
                 last_seen: None,
@@ -889,7 +889,7 @@ async fn two_orgs() -> Db {
 fn avatar(name: &str, tag: &str) -> NewAgentRecord {
     NewAgentRecord {
         name: name.into(),
-        token_hash: format!("{name} of {tag}").into_bytes(),
+        token_hash: Some(format!("{name} of {tag}").into_bytes()),
         recovery_hash: None,
         created_at: T.into(),
         last_seen: None,
@@ -989,6 +989,45 @@ async fn nothing_is_tied_to_another_org() {
         .await
         .expect("what is left");
     assert_eq!(left, (vec!["a".into(), "b".into()], 0, false, false, 0));
+}
+
+/// Any number of avatars may have no token, and no token finds one: not the
+/// empty text, nor its hash, nor the hash of the avatar's own name.
+#[tokio::test]
+async fn an_avatar_with_no_token_is_found_by_none() {
+    let db = world(&[]).await;
+    db.write(|w| {
+        for name in ["silent", "mute"] {
+            let agent = NewAgentRecord {
+                token_hash: None,
+                ..avatar(name, "")
+            };
+            w.insert_agent(&SwarmId::main(), &UserId::main(), &agent)?;
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .expect("two avatars with no token");
+    let found = db
+        .read(|r| {
+            let home = SwarmId::main();
+            let hash = crate::auth::hash_token;
+            assert!(r.agent(&home, "silent")?.is_some());
+            for tried in [vec![], vec![0], hash(""), hash("silent"), hash("null")] {
+                if let Some(agent) = r.agent_by_token_hash(&home, &tried)? {
+                    return Ok(Some(agent.name));
+                }
+                if let Some(agent) = r.agent_by_recovery_hash(&home, "silent", &tried)? {
+                    return Ok(Some(agent.name));
+                }
+            }
+            // One that has a token is still found by it.
+            assert!(r.agent_by_token_hash(&home, b"a")?.is_some());
+            Ok::<_, StoreError>(None)
+        })
+        .await
+        .expect("lookups");
+    assert_eq!(found, None);
 }
 
 /// A handle is one avatar's in an org, whichever of its swarms that is in,

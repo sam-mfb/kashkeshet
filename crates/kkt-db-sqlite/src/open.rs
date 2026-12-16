@@ -693,6 +693,15 @@ impl SqlitePlace {
         )
     }
 
+    /// As [`SqlitePlace::create`], with checked migration plans.
+    pub fn create_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, CreateError> {
+        if self.path.exists() {
+            return Err(CreateError::Exists);
+        }
+        self.migrate_plans(plans).map_err(CreateError::Open)?;
+        self.open_plans(plans).map_err(CreateError::Open)
+    }
+
     /// Upgrades the file on a copy, which then takes its place: for an
     /// upgrade that drops or rebuilds tables, so that nothing short of a
     /// whole, checked upgrade ever reaches the original. `upgrade` is given
@@ -757,15 +766,6 @@ impl SqlitePlace {
             legacy: self.legacy.clone(),
             locking: self.locking,
         }
-    }
-
-    /// As [`SqlitePlace::create`], with checked migration plans.
-    pub fn create_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, CreateError> {
-        if self.path.exists() {
-            return Err(CreateError::Exists);
-        }
-        self.migrate_plans(plans).map_err(CreateError::Open)?;
-        self.open_plans(plans).map_err(CreateError::Open)
     }
 
     /// Reports plan upgrades without creating a database or applying a
