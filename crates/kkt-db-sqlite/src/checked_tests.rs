@@ -641,3 +641,745 @@ async fn a_full_database_preserves_the_error_and_aborts_the_whole_write() {
     .await
     .unwrap();
 }
+
+fn search_notes(term: &str) -> Search {
+    Search {
+        select: Select::columns("notes", &["id"]),
+        terms: vec![term.into()],
+        excerpt: Excerpt {
+            open: "[",
+            close: "]",
+            ellipsis: "...",
+            words: 5,
+        },
+    }
+}
+
+/// New-row inserts (`insert` and `insert_unless_present`) index directly
+/// from the supplied partition without probing `sqlite_schema`, re-reading
+/// the inserted row, or deleting a non-existent FTS entry, while `save`
+/// (replacing a row) and `update` still take the delete-then-insert path so
+/// old words do not linger in the contentless FTS5 table.
+#[tokio::test]
+async fn new_row_inserts_use_the_fast_fts_path_while_save_and_update_clear_prior_entries() {
+    let place = MemoryPlace::new().unwrap();
+    let plan = Plan {
+        name: "notes",
+        migrations: vec![Migration::Checked(CheckedMigration {
+            steps: vec![Step::AddTable(
+                Table::new(
+                    "notes",
+                    vec![
+                        Column::int("id"),
+                        Column::text("partition"),
+                        Column::text("body"),
+                    ],
+                    vec!["id"],
+                )
+                .constraint(Constraint::Fixed("partition")),
+            )],
+            checked: vec![CheckedStep::AddSearch {
+                table: "notes",
+                column: "body",
+                partition: "partition",
+            }],
+            pairs: Vec::new(),
+        })],
+    };
+    let db = place.open_plans(&[plan]).unwrap();
+    let fts = partition::name("notes", "p1");
+
+    // Seed partition p1 so its FTS5 table exists and its insert statement is cached.
+    BackendExt::write(&*db, |c| {
+        c.insert(
+            &Insert::new("notes")
+                .value("id", 1)
+                .value("partition", "p1")
+                .value("body", "alpha bird"),
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    let reads = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let fts_deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let reads = reads.clone();
+        let fts_deletes = fts_deletes.clone();
+        let fts = fts.clone();
+        place
+            .conn
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                match ctx.action {
+                    AuthAction::Read {
+                        table_name,
+                        column_name,
+                    } => {
+                        reads
+                            .lock()
+                            .unwrap()
+                            .push((table_name.to_string(), column_name.to_string()));
+                    }
+                    AuthAction::Delete { table_name } if table_name == fts => {
+                        fts_deletes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+    }
+
+    BackendExt::write(&*db, |c| {
+        c.insert(
+            &Insert::new("notes")
+                .value("id", 2)
+                .value("partition", "p1")
+                .value("body", "bravo bird"),
+        )?;
+        assert!(
+            c.insert_unless_present(
+                &Insert::new("notes")
+                    .value("id", 3)
+                    .value("partition", "p1")
+                    .value("body", "charlie bird")
+            )?
+        );
+        // Ignored conflict leaves row 1's words untouched.
+        assert!(
+            !c.insert_unless_present(
+                &Insert::new("notes")
+                    .value("id", 1)
+                    .value("partition", "p1")
+                    .value("body", "ignored words")
+            )?
+        );
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    {
+        let observed_reads = reads.lock().unwrap();
+        assert!(
+            !observed_reads.iter().any(|(t, c)| {
+                t == "sqlite_master" || t == "sqlite_schema" || (t == "notes" && c == "partition")
+            }),
+            "unexpected schema or partition reads during new-row inserts: {observed_reads:?}"
+        );
+        assert_eq!(
+            fts_deletes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "new-row inserts must not run DELETE on the FTS5 table"
+        );
+    }
+
+    // `save` (replacing row 1) and `update` (changing row 2) still delete the old FTS entry.
+    BackendExt::write(&*db, |c| {
+        c.save(
+            &Insert::new("notes")
+                .value("id", 1)
+                .value("partition", "p1")
+                .value("body", "delta bird"),
+        )?;
+        c.update(
+            &kkt_db::Update::new("notes", kkt_db::Condition::Eq(kkt_db::col("id"), 2.into()))
+                .set("body", "echo bird"),
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        fts_deletes.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+        "save and update must clear prior FTS5 entries via DELETE"
+    );
+    place
+        .conn
+        .lock()
+        .unwrap()
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+
+    BackendExt::read(&*db, |c| {
+        for stale in ["alpha", "bravo", "ignored"] {
+            assert!(
+                c.search_in(&search_notes(stale), &"p1".into())?.is_empty(),
+                "stale word {stale} remained indexed"
+            );
+        }
+        for (term, expected_id) in [("delta", 1_i64), ("echo", 2), ("charlie", 3)] {
+            let hits = c.search_in(&search_notes(term), &"p1".into())?;
+            assert_eq!(hits.len(), 1, "term {term}");
+            assert_eq!(hits[0].row.get::<i64>(0)?, expected_id);
+        }
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+}
+
+/// When a brand-new partition's FTS5 table is lost to an outer transaction
+/// rollback or an inner savepoint rollback after its insert statement was
+/// cached, the next new-row insert recreates the table and indexes cleanly.
+#[tokio::test]
+async fn a_partitions_fts_table_lost_to_rollback_is_recreated_on_the_next_insert() {
+    let place = MemoryPlace::new().unwrap();
+    let db = place.open_plans(&[partition_plan()]).unwrap();
+
+    // 1. Outer write rollback after creating `"outer-lost"` and caching its FTS insert.
+    let aborted = BackendExt::write(&*db, |c| {
+        c.insert(
+            &Insert::new("notes")
+                .value("partition", "outer-lost")
+                .value("body", "vanished bird"),
+        )?;
+        Err::<(), _>(DbError::Backend("abort outer write".into()))
+    })
+    .await;
+    assert_eq!(aborted, Err(DbError::Backend("abort outer write".into())));
+    assert!(
+        !partition::exists(
+            &place.conn.lock().unwrap(),
+            &partition::name("notes", "outer-lost")
+        )
+        .unwrap()
+    );
+
+    BackendExt::write(&*db, |c| {
+        c.insert(
+            &Insert::new("notes")
+                .value("partition", "outer-lost")
+                .value("body", "recovered outer"),
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    // 2. Inner savepoint rollback inside one `write`, handled by the caller.
+    let inner_fts = partition::name("notes", "inner-lost");
+    let deny_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let deny_once = deny_once.clone();
+        let inner_fts = inner_fts.clone();
+        place
+            .conn
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(ctx.action, AuthAction::Insert { table_name } if table_name == inner_fts)
+                    && deny_once.swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Authorization::Deny;
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+    }
+
+    BackendExt::write(&*db, |c| {
+        let first = c.insert(
+            &Insert::new("notes")
+                .value("partition", "inner-lost")
+                .value("body", "rolled back inner"),
+        );
+        assert!(first.is_err(), "the denied FTS insert fails the savepoint");
+        // Retrying in the same write transaction recreates `"inner-lost"`'s FTS5 table.
+        c.insert(
+            &Insert::new("notes")
+                .value("partition", "inner-lost")
+                .value("body", "recovered inner"),
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    place
+        .conn
+        .lock()
+        .unwrap()
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+
+    BackendExt::read(&*db, |c| {
+        assert!(
+            c.search_in(&search_notes("vanished"), &"outer-lost".into())?
+                .is_empty()
+        );
+        assert_eq!(
+            c.search_in(&search_notes("recovered"), &"outer-lost".into())?
+                .len(),
+            1
+        );
+        assert!(
+            c.search_in(&search_notes("rolled"), &"inner-lost".into())?
+                .is_empty()
+        );
+        assert_eq!(
+            c.search_in(&search_notes("recovered"), &"inner-lost".into())?
+                .len(),
+            1
+        );
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+}
+
+/// A checked migration's `pair.copy` runs without per-row savepoints and
+/// fails the migration if any SQL write in the copy failed (even when the
+/// copy's own closure swallows the error), while ordinary writes keep their
+/// per-operation savepoint.
+#[tokio::test]
+async fn a_copy_skips_savepoints_and_latches_any_write_failure_while_ordinary_writes_keep_theirs() {
+    let base_table = |name: &'static str| {
+        Table::new(
+            name,
+            vec![
+                Column::int("id"),
+                Column::text("partition"),
+                Column::text("body"),
+            ],
+            vec!["id"],
+        )
+    };
+
+    // 1. Swallowed SQL write failure in `pair.copy` (both partitioned and unpartitioned)
+    //    poisons later writes and fails `migrate_plans`, leaving the old table intact.
+    for partitioned in [true, false] {
+        let place = MemoryPlace::new().unwrap();
+        let initial = Set {
+            name: "notes",
+            migrations: vec![vec![Step::AddTable(base_table("old_notes"))]],
+        };
+        let db = place.open(std::slice::from_ref(&initial)).unwrap();
+        BackendExt::write(&*db, |c| {
+            c.insert(
+                &Insert::new("old_notes")
+                    .value("id", 1)
+                    .value("partition", "p1")
+                    .value("body", "first"),
+            )?;
+            Ok::<_, DbError>(())
+        })
+        .await
+        .unwrap();
+
+        let new_table = if partitioned {
+            base_table("notes").constraint(Constraint::Fixed("partition"))
+        } else {
+            base_table("notes")
+        };
+        let checked = if partitioned {
+            vec![CheckedStep::AddSearch {
+                table: "notes",
+                column: "body",
+                partition: "partition",
+            }]
+        } else {
+            Vec::new()
+        };
+        let failing_plan = Plan {
+            name: "notes",
+            migrations: vec![
+                Migration::Ordinary(initial.migrations[0].clone()),
+                Migration::Checked(CheckedMigration {
+                    steps: vec![Step::AddTable(new_table)],
+                    checked,
+                    pairs: vec![Pair {
+                        old: "old_notes",
+                        new: "notes",
+                        carry_key: false,
+                        copy: |c| {
+                            c.insert(
+                                &Insert::new("notes")
+                                    .value("id", 1)
+                                    .value("partition", "p1")
+                                    .value("body", "first"),
+                            )?;
+                            // Duplicate primary key fails in SQLite; the closure swallows it.
+                            let dup = c.insert(
+                                &Insert::new("notes")
+                                    .value("id", 1)
+                                    .value("partition", "p1")
+                                    .value("body", "duplicate"),
+                            );
+                            let expected = DbError::Constraint {
+                                table: "notes".into(),
+                                column: Some("id".into()),
+                                kind: kkt_db::ConstraintKind::PrimaryKey,
+                            };
+                            assert_eq!(dup, Err(expected.clone()));
+                            // Any subsequent write sees the latched first error.
+                            let after = c.insert(
+                                &Insert::new("notes")
+                                    .value("id", 2)
+                                    .value("partition", "p1")
+                                    .value("body", "second"),
+                            );
+                            assert_eq!(after, Err(expected));
+                            // Even returning Ok(()) cannot hide the failed write.
+                            Ok(())
+                        },
+                        check: |_| Ok(()),
+                    }],
+                }),
+            ],
+        };
+        let result = Evolver { conn: &place.conn }.migrate_plans(&[failing_plan]);
+        assert_eq!(
+            result,
+            Err(DbError::Constraint {
+                table: "notes".into(),
+                column: Some("id".into()),
+                kind: kkt_db::ConstraintKind::PrimaryKey,
+            }),
+            "partitioned={partitioned}"
+        );
+        assert_eq!(Evolver { conn: &place.conn }.version("notes").unwrap(), 1);
+    }
+
+    // 2. A valid partitioned copy uses zero savepoints, and ordinary writes afterwards still use savepoints.
+    let place = MemoryPlace::new().unwrap();
+    let initial = Set {
+        name: "notes",
+        migrations: vec![vec![Step::AddTable(base_table("old_notes"))]],
+    };
+    let db = place.open(std::slice::from_ref(&initial)).unwrap();
+    BackendExt::write(&*db, |c| {
+        for id in [1_i64, 2] {
+            c.insert(
+                &Insert::new("old_notes")
+                    .value("id", id)
+                    .value("partition", "p1")
+                    .value("body", format!("note {id}")),
+            )?;
+        }
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    let savepoints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let savepoints = savepoints.clone();
+        place
+            .conn
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(ctx.action, AuthAction::Savepoint { .. }) {
+                    savepoints.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+    }
+
+    let valid_plan = Plan {
+        name: "notes",
+        migrations: vec![
+            Migration::Ordinary(initial.migrations[0].clone()),
+            Migration::Checked(CheckedMigration {
+                steps: vec![Step::AddTable(
+                    base_table("notes").constraint(Constraint::Fixed("partition")),
+                )],
+                checked: vec![CheckedStep::AddSearch {
+                    table: "notes",
+                    column: "body",
+                    partition: "partition",
+                }],
+                pairs: vec![Pair {
+                    old: "old_notes",
+                    new: "notes",
+                    carry_key: false,
+                    copy: |c| {
+                        for row in
+                            c.select(&Select::columns("old_notes", &["id", "partition", "body"]))?
+                        {
+                            c.insert(
+                                &Insert::new("notes")
+                                    .value("id", row.get::<i64>(0)?)
+                                    .value("partition", row.get::<String>(1)?)
+                                    .value("body", row.get::<String>(2)?),
+                            )?;
+                        }
+                        Ok(())
+                    },
+                    check: |_| Ok(()),
+                }],
+            }),
+        ],
+    };
+    let db = place.open_plans(&[valid_plan]).unwrap();
+    assert_eq!(
+        savepoints.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "pair.copy must not emit per-row savepoints"
+    );
+
+    // Ordinary `BackendExt::write` keeps its savepoint so a handled error rolls back cleanly.
+    BackendExt::write(&*db, |c| {
+        c.insert(
+            &Insert::new("notes")
+                .value("id", 3)
+                .value("partition", "p1")
+                .value("body", "kept before"),
+        )?;
+        assert!(
+            c.insert(
+                &Insert::new("notes")
+                    .value("id", 3)
+                    .value("partition", "p1")
+                    .value("body", "duplicate")
+            )
+            .is_err()
+        );
+        c.insert(
+            &Insert::new("notes")
+                .value("id", 4)
+                .value("partition", "p1")
+                .value("body", "kept after"),
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    assert!(
+        savepoints.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "ordinary partitioned writes must still use savepoints"
+    );
+    BackendExt::read(&*db, |c| {
+        assert_eq!(c.select(&Select::columns("notes", &["id"]))?.len(), 4);
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+}
+
+/// Streaming `partition::verify` compares rowids in step across interleaved
+/// partitions without loading them into memory, accepting an empty FTS5
+/// table and refusing every missing, extra or misplaced entry with the same
+/// error as before.
+#[tokio::test]
+async fn streaming_partition_verify_refuses_every_disagreement() {
+    let place = MemoryPlace::new().unwrap();
+    let db = place.open_plans(&[partition_plan()]).unwrap();
+    BackendExt::write(&*db, |c| {
+        for (partition, body) in [
+            ("p1", "one"),
+            ("p2", "two"),
+            ("p3", "three"),
+            ("p1", "four"),
+            ("p2", "five"),
+            ("p3", "six"),
+            ("p1", "seven"),
+            ("empty", "temporary"),
+        ] {
+            c.insert(
+                &Insert::new("notes")
+                    .value("partition", partition)
+                    .value("body", body),
+            )?;
+        }
+        c.delete(&kkt_db::Delete::new(
+            "notes",
+            kkt_db::Condition::Eq(kkt_db::col("partition"), "empty".into()),
+        ))?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    let expected_err = Err(DbError::Backend(
+        "the partitioned index of notes disagrees with its rows".into(),
+    ));
+    let conn = place.conn.lock().unwrap();
+    let p1 = partition::name("notes", "p1");
+    let p2 = partition::name("notes", "p2");
+    let empty = partition::name("notes", "empty");
+
+    // Clean state (with `empty`'s FTS5 table still present and empty) passes.
+    assert_eq!(partition::verify(&conn, "notes", "partition"), Ok(()));
+
+    // Missing middle rowid in p1 (rowid 4).
+    partition::remove(&conn, &p1, 4).unwrap();
+    assert_eq!(partition::verify(&conn, "notes", "partition"), expected_err);
+    partition::insert_new(&conn, &p1, 4, None).unwrap();
+    assert_eq!(partition::verify(&conn, "notes", "partition"), Ok(()));
+
+    // Missing trailing rowid in p1 (rowid 7).
+    partition::remove(&conn, &p1, 7).unwrap();
+    assert_eq!(partition::verify(&conn, "notes", "partition"), expected_err);
+    partition::insert_new(&conn, &p1, 7, None).unwrap();
+
+    // Extra leading, middle and trailing rowids.
+    for extra in [0_i64, 3, 99] {
+        partition::insert_new(&conn, &p1, extra, None).unwrap();
+        assert_eq!(partition::verify(&conn, "notes", "partition"), expected_err);
+        partition::remove(&conn, &p1, extra).unwrap();
+    }
+
+    // Non-empty FTS5 table for a partition with zero rows in `notes`.
+    partition::insert_new(&conn, &empty, 8, None).unwrap();
+    assert_eq!(partition::verify(&conn, "notes", "partition"), expected_err);
+    partition::remove(&conn, &empty, 8).unwrap();
+
+    // Rowid moved to the wrong partition's FTS5 table (rowid 5 from p2 into p1).
+    partition::remove(&conn, &p2, 5).unwrap();
+    partition::insert_new(&conn, &p1, 5, None).unwrap();
+    assert_eq!(partition::verify(&conn, "notes", "partition"), expected_err);
+    partition::remove(&conn, &p1, 5).unwrap();
+    partition::insert_new(&conn, &p2, 5, None).unwrap();
+
+    // Missing FTS5 table altogether for a partition that has rows (`p2`).
+    conn.execute(&format!("DROP TABLE {}", sql::q(&p2)), [])
+        .unwrap();
+    assert_eq!(partition::verify(&conn, "notes", "partition"), expected_err);
+}
+
+/// Starting or calling `migrate_plans` when no migration or legacy adoption
+/// is pending does not read any application table (`check_references` is
+/// skipped), while a pending migration or adoption still runs the reference
+/// check.
+#[tokio::test]
+async fn migrate_plans_reads_no_tables_when_nothing_is_pending_and_checks_references_when_upgrading()
+ {
+    let parents_and_children = || {
+        vec![
+            Step::AddTable(Table::new(
+                "parents",
+                vec![Column::key("id"), Column::text("name")],
+                vec!["id"],
+            )),
+            Step::AddTable(Table::new(
+                "children",
+                vec![
+                    Column::key("id"),
+                    Column::int("parent_id").references("parents", "id"),
+                ],
+                vec!["id"],
+            )),
+        ]
+    };
+
+    let plan_v1 = Plan {
+        name: "family",
+        migrations: vec![Migration::Ordinary(parents_and_children())],
+    };
+    let place = MemoryPlace::new().unwrap();
+    let db = place.open_plans(std::slice::from_ref(&plan_v1)).unwrap();
+    BackendExt::write(&*db, |c| {
+        c.insert(&Insert::new("parents").value("name", "alice"))?;
+        c.insert(&Insert::new("children").value("parent_id", 1))?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    let table_reads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    {
+        let table_reads = table_reads.clone();
+        place
+            .conn
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = ctx.action
+                    && matches!(table_name, "parents" | "children")
+                {
+                    table_reads.lock().unwrap().push(table_name.to_string());
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+    }
+
+    // Nothing pending: zero reads of `parents` or `children`.
+    assert_eq!(
+        Evolver { conn: &place.conn }
+            .migrate_plans(std::slice::from_ref(&plan_v1))
+            .unwrap(),
+        Vec::new()
+    );
+    assert!(
+        table_reads.lock().unwrap().is_empty(),
+        "migrate_plans read application tables with nothing pending: {:?}",
+        *table_reads.lock().unwrap()
+    );
+    place
+        .conn
+        .lock()
+        .unwrap()
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+
+    // Plant a broken foreign key behind SQLite's back.
+    {
+        let conn = place.conn.lock().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute("INSERT INTO children (parent_id) VALUES (999)", [])
+            .unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+    }
+
+    // With nothing pending, `migrate_plans` still skips `check_references`.
+    assert_eq!(
+        Evolver { conn: &place.conn }
+            .migrate_plans(std::slice::from_ref(&plan_v1))
+            .unwrap(),
+        Vec::new()
+    );
+
+    // As soon as a migration is pending, `check_references` runs and refuses.
+    let plan_v2 = Plan {
+        name: "family",
+        migrations: vec![
+            Migration::Ordinary(parents_and_children()),
+            Migration::Ordinary(vec![Step::AddColumn {
+                table: "parents",
+                column: Column::text("note").nullable(),
+            }]),
+        ],
+    };
+    assert_eq!(
+        Evolver { conn: &place.conn }.migrate_plans(&[plan_v2]),
+        Err(DbError::Constraint {
+            table: "children".into(),
+            column: None,
+            kind: kkt_db::ConstraintKind::Reference,
+        })
+    );
+
+    // A pending legacy adoption (even with no migrations past the adopted version)
+    // also runs `check_references`.
+    let scratch = kkt_scratch::Dir::new("sqlite-adopt-fk-check");
+    let path = scratch.join("legacy.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE parents (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+             CREATE TABLE children (id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER NOT NULL REFERENCES parents(id));
+             INSERT INTO children (parent_id) VALUES (999);
+             PRAGMA user_version = 42;",
+        )
+        .unwrap();
+    }
+    let adopting = SqlitePlace::new(&path, Options::DEFAULT).adopting(Legacy {
+        set: "family",
+        adopted: vec![(42, 1)],
+        dropped: Vec::new(),
+        too_old: "unsupported".into(),
+    });
+    let refused = adopting.migrate_plans(&[plan_v1]);
+    assert!(
+        matches!(refused, Err(DbError::Backend(ref m)) if m.contains("refers to a row of parents")),
+        "expected adoption reference failure, got {refused:?}"
+    );
+}
