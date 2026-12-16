@@ -276,8 +276,10 @@ async fn admit(
 #[cfg(test)]
 mod assembly_tests;
 
-#[cfg(all(test, feature = "multi_org"))]
+#[cfg(feature = "multi_org")]
 mod product;
+#[cfg(feature = "multi_org")]
+pub use product::{Product, ProductRefused, build_product};
 
 #[cfg(test)]
 mod tests {

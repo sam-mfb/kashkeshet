@@ -1,12 +1,11 @@
 use super::*;
-use crate::{admitted_endpoint, mount};
+use axum::Router;
 use axum::body::Body;
 use axum::http::header::{AUTHORIZATION, COOKIE, HOST, LOCATION, SET_COOKIE, WWW_AUTHENTICATE};
-use axum::http::{HeaderValue, Request, StatusCode};
+use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use axum::routing::get;
 use futures::future::BoxFuture;
-use kkt_admission::{Admission, Principal};
+use kkt_admission::{AdminAdmission, Admission};
 use kkt_api_agent::{Audit, Operator, Permission, Permissions, Scope, SwarmId, UserId};
 use kkt_clock::testing::FixedClock;
 use kkt_entropy::testing::SeqEntropy;
@@ -16,6 +15,8 @@ struct Provider;
 
 const AUTHORIZE: &str = "https://provider.example/authorize";
 const CALLBACK: &str = "/provider/callback";
+const AGENT: &str = "https://product.example/agent-metadata";
+const ADMIN: &str = "https://product.example/admin-metadata";
 
 impl web::Gate for Provider {
     type SignedIn = String;
@@ -93,25 +94,47 @@ async fn parts() -> Parts {
     )
 }
 
-fn product_page(parts: &Parts, access: web::Access) -> Result<Router, web::OpenAccess> {
+fn assemble(
+    parts: Parts,
+    access: web::Access,
+    admin_admission: Option<AdminAdmission>,
+) -> Result<App, ProductRefused> {
+    let product = product(&parts, access);
+    build_product(parts, config(admin_admission), product, Shutdown::new())
+}
+
+fn config(admin_admission: Option<AdminAdmission>) -> AppConfig {
+    AppConfig {
+        admission: Admission::Bearer,
+        web_admission: Admission::Open,
+        admin_admission,
+        instructions: None,
+    }
+}
+
+fn product(parts: &Parts, access: web::Access) -> Product<String> {
     let sessions = Arc::new(web::Sessions::new(
         parts.clock.clone(),
         parts.entropy.clone(),
         parts.settings.web.session_lifetime,
         access,
     ));
-    redirect_page(
-        parts,
-        Arc::new(Provider),
+    Product {
+        gate: Arc::new(Provider),
         sessions,
-        web::RedirectSignIn {
+        sign_in: web::RedirectSignIn {
             session_cookie: "product_session".into(),
             pending_cookie: "product_pending".into(),
             callback_path: CALLBACK.into(),
             pending_lifetime: std::time::Duration::from_secs(60),
             secure: true,
         },
-    )
+        agent_tools: vec![],
+        admin_tools: vec![],
+        swarm_parameter: "The swarm to administer".into(),
+        agent_resource_metadata: AGENT.into(),
+        admin_resource_metadata: ADMIN.into(),
+    }
 }
 
 async fn request(
@@ -148,33 +171,11 @@ fn cookie(response: &Response, name: &str) -> String {
         .into()
 }
 
-fn mcp_stub(path: &str, challenge: &'static str) -> Router {
-    let router = Router::new().route(
-        path,
-        get(|request: axum::extract::Request| async move {
-            assert!(matches!(
-                request.extensions().get::<Principal>(),
-                Some(Principal::Bearer(_))
-            ));
-            StatusCode::NO_CONTENT
-        }),
-    );
-    admitted_endpoint(
-        router,
-        Admission::Bearer,
-        HeaderValue::from_static(challenge),
-    )
-}
-
 #[tokio::test]
 async fn the_assembled_page_uses_the_products_provider_and_sessions() {
-    let parts = parts().await;
-    let mcp = mcp_stub("/mcp", "Bearer");
-    let router = mount(
-        product_page(&parts, web::Access::SignIn).unwrap(),
-        mcp,
-        None,
-    );
+    let router = assemble(parts().await, web::Access::SignIn, None)
+        .unwrap()
+        .into_router();
 
     let start = request(&router, "/", None, None).await;
     assert!(start.status().is_redirection());
@@ -214,27 +215,68 @@ async fn the_assembled_page_uses_the_products_provider_and_sessions() {
 #[tokio::test]
 async fn the_product_page_refuses_open_sessions() {
     assert!(matches!(
-        product_page(&parts().await, web::Access::Open),
-        Err(web::OpenAccess)
+        assemble(parts().await, web::Access::Open, None),
+        Err(ProductRefused::Page(web::OpenAccess))
     ));
 }
 
 #[tokio::test]
 async fn each_mcp_endpoint_uses_its_own_admission_challenge() {
-    const AGENT: &str = "Bearer resource_metadata=\"https://product.example/agent-metadata\"";
-    const ADMIN: &str = "Bearer resource_metadata=\"https://product.example/admin-metadata\"";
-    let parts = parts().await;
-    let page = product_page(&parts, web::Access::SignIn).unwrap();
-    let router = mount(
-        page,
-        mcp_stub("/mcp", AGENT),
-        Some(mcp_stub("/mcp-admin", ADMIN)),
-    );
+    let router = assemble(
+        parts().await,
+        web::Access::SignIn,
+        Some(AdminAdmission::Bearer),
+    )
+    .unwrap()
+    .into_router();
     for (path, challenge) in [("/mcp", AGENT), ("/mcp-admin", ADMIN)] {
         let refused = request(&router, path, None, None).await;
         assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(refused.headers()[WWW_AUTHENTICATE], challenge);
-        let accepted = request(&router, path, None, Some("Bearer example-token")).await;
-        assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            refused.headers()[WWW_AUTHENTICATE],
+            format!("Bearer resource_metadata=\"{challenge}\"")
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_builder_returns_tool_refusals_from_both_endpoints() {
+    struct Uncalled;
+
+    impl mcp::ToolHandler for Uncalled {
+        fn call<'a>(&'a self, _: mcp::ToolCall<'a>) -> kkt_api_agent::Answer<'a, mcp::ToolOutput> {
+            unreachable!("tool declaration refused at assembly")
+        }
+    }
+
+    for (name, admin) in [("unregister", false), ("hide_agent", true)] {
+        let parts = parts().await;
+        let mut product = product(&parts, web::Access::SignIn);
+        let tool = mcp::ProductTool {
+            name: name.into(),
+            description: "A duplicate name".into(),
+            parameters: Default::default(),
+            required: vec![],
+            handler: Arc::new(Uncalled),
+            needs: mcp::Capability {
+                permission: Permission::Read,
+                level: Scope::Swarm,
+                names_swarm: false,
+            },
+        };
+        if admin {
+            product.admin_tools.push(tool);
+        } else {
+            product.agent_tools.push(tool);
+        }
+        let result = build_product(
+            parts,
+            config(Some(AdminAdmission::Bearer)),
+            product,
+            Shutdown::new(),
+        );
+        assert!(
+            matches!(result, Err(ProductRefused::Tool(mcp::ToolRefused::Duplicate(duplicate))) if duplicate == name)
+        );
     }
 }
