@@ -1,6 +1,7 @@
 //! Opening a database: a new one gets the core's tables with their
-//! protections; one from 0.10.0 or `next` is adopted (`v0_10_0`); an older
-//! one is refused, unchanged.
+//! protections; one from 1.1.0 (`v1_1_0`) or from 0.10.0 or `next`
+//! (`v0_10_0`) keeps answering every pinned read; an older one is refused,
+//! unchanged.
 //!
 //! A database from before 0.10.0 is not upgraded directly: its owner
 //! upgrades through 0.10 first. The database's own protections, that it
@@ -8,12 +9,16 @@
 //! changes to versions that are kept for good, are checked here on a new
 //! database.
 
+mod common;
+
 use kkt_scratch as scratch;
 
 use rusqlite::Connection;
 
 #[path = "migrations/v0_10_0.rs"]
 mod v0_10_0;
+#[path = "migrations/v1_1_0.rs"]
+mod v1_1_0;
 
 const V1: &str = include_str!("migrations/sql/0001_init.sql");
 

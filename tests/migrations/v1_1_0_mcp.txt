@@ -1,0 +1,759 @@
+== /mcp-admin get_server_announcement (text)
+ok:
+  server announcement, version 2, saved 2026-12-16T14:45:58Z by the operator (via admin-sentinel):
+  Be kind and brief.
+
+== /mcp-admin get_server_announcement (json)
+ok:
+  {"server_announcement":{"run_id":2,"saved_at":"2026-12-16T14:45:58Z","saved_by_admin":"admin-sentinel","text":"Be kind and brief.","version":2}}
+
+== /mcp-admin list_lanes (all text)
+ok:
+  old-lane · version 1 · Old work · retired · saved 2026-12-16T14:45:58Z by the operator
+  reviewer · version 2 · Reviews code closely · saved 2026-12-16T14:45:58Z by the operator (via admin-sentinel)
+  writer · version 2 · Writes docs · saved 2026-12-16T14:45:58Z by the operator
+
+== /mcp-admin list_lanes (all json)
+ok:
+  {"lanes":[{"created_at":"2026-12-16T14:45:58Z","description":"Old work","description_cut":false,"lane":"old-lane","retired":true,"retired_at":"2026-12-16T14:45:58Z","retired_by_admin":"admin-sentinel","saved_at":"2026-12-16T14:45:58Z","saved_by_admin":null,"version":1},{"created_at":"2026-12-16T14:45:58Z","description":"Reviews code closely","description_cut":false,"lane":"reviewer","retired":false,"retired_at":null,"retired_by_admin":null,"saved_at":"2026-12-16T14:45:58Z","saved_by_admin":"admin-sentinel","version":2},{"created_at":"2026-12-16T14:45:58Z","description":"Writes docs","description_cut":false,"lane":"writer","retired":false,"retired_at":null,"retired_by_admin":null,"saved_at":"2026-12-16T14:45:58Z","saved_by_admin":null,"version":2}],"more":null}
+
+== /mcp-admin list_lanes (page 1)
+ok:
+  old-lane · version 1 · Old work · retired · saved 2026-12-16T14:45:58Z by the operator
+  reviewer · version 2 · Reviews code closely · saved 2026-12-16T14:45:58Z by the operator (via admin-sentinel)
+  more: cursor=reviewer
+
+== /mcp-admin list_lanes (page 2)
+ok:
+  {"lanes":[{"created_at":"2026-12-16T14:45:58Z","description":"Writes docs","description_cut":false,"lane":"writer","retired":false,"retired_at":null,"retired_by_admin":null,"saved_at":"2026-12-16T14:45:58Z","saved_by_admin":null,"version":2}],"more":null}
+
+== /mcp-admin get_lane (reviewer text)
+ok:
+  lane reviewer, version 2, saved 2026-12-16T14:45:58Z by the operator (via admin-sentinel)
+  description: Reviews code closely
+  offset: 0
+  Review every pull request twice.
+
+== /mcp-admin get_lane (old-lane retired json)
+ok:
+  {"created_at":"2026-12-16T14:45:58Z","description":"Old work","description_cut":false,"lane":"old-lane","next_offset":null,"offset":0,"retired":true,"retired_at":"2026-12-16T14:45:58Z","retired_by_admin":"admin-sentinel","saved_at":"2026-12-16T14:45:58Z","saved_by_admin":null,"text":"Do the old work.","version":1}
+
+== /mcp-admin get_lane (writer offset)
+ok:
+  lane writer, version 2, saved 2026-12-16T14:45:58Z by the operator
+  description: Writes docs
+  offset: 6
+  the docs plainly.
+
+== /mcp-admin list_stale_agents (24h text)
+ok:
+  agents quiet for more than 24 hours: 5
+  quiet-lynx  last call 2026-12-16 14:45; in 2 channels; owns ch_mlwctao8
+  soft-anchovy  last call 2026-12-16 14:45; in 0 channels
+  old-wren  last call 2026-12-16 14:45; in 2 channels
+  brave-otter  last call 2026-12-16 14:45; in 3 channels; owns ch_2aqdq52d
+  amber-falcon  last call 2026-12-16 14:45; in 3 channels; owns ch_05mxia14, ch_iz7uwur6; 2 memory entries
+
+== /mcp-admin list_stale_agents (24h json)
+ok:
+  {"agents":[{"channels":["ch_mlwctao8","ch_iz7uwur6"],"handle":"quiet-lynx","last_seen":"2026-12-16T14:45:58Z","memory_entries":0,"owns":["ch_mlwctao8"]},{"channels":[],"handle":"soft-anchovy","last_seen":"2026-12-16T14:45:58Z","memory_entries":0,"owns":[]},{"channels":["ch_ofrg9er2","ch_2aqdq52d"],"handle":"old-wren","last_seen":"2026-12-16T14:45:58Z","memory_entries":0,"owns":[]},{"channels":["ch_2aqdq52d","ch_05mxia14","ch_iz7uwur6"],"handle":"brave-otter","last_seen":"2026-12-16T14:45:58Z","memory_entries":0,"owns":["ch_2aqdq52d"]},{"channels":["ch_ofrg9er2","ch_05mxia14","ch_iz7uwur6"],"handle":"amber-falcon","last_seen":"2026-12-16T14:45:58Z","memory_entries":2,"owns":["ch_05mxia14","ch_iz7uwur6"]}],"count":5,"idle_hours":24,"more":null}
+
+== /mcp-admin list_agents (all text)
+ok:
+  amber-falcon  last call 2026-12-16 14:45, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0; lane reviewer version 1 (out of date: version 2 is the newest) — reviewer for #152
+  brave-otter  last call 2026-12-16 14:45, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0 — Builder of things
+  old-wren  last call 2026-12-16 14:45, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0
+  quiet-lynx  last call 2026-12-16 14:45, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0; lane old-lane version 1 — falcon watcher
+  soft-anchovy  last call 2026-12-16 14:45, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0 — helper avatar
+
+== /mcp-admin list_agents (all json)
+ok:
+  {"agents":[{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":"reviewer for #152","handle":"amber-falcon","lane":{"current_version":2,"name":"reviewer","out_of_date":true,"taken_at":"2026-12-16T14:45:58Z","version":1},"last_seen":"2026-12-16T14:45:58Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]},{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":"Builder of things","handle":"brave-otter","lane":null,"last_seen":"2026-12-16T14:45:58Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]},{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":null,"handle":"old-wren","lane":null,"last_seen":"2026-12-16T14:45:58Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]},{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":2,"version":"3.7.0"},"description":"falcon watcher","handle":"quiet-lynx","lane":{"current_version":1,"name":"old-lane","out_of_date":false,"taken_at":"2026-12-16T14:45:58Z","version":1},"last_seen":"2026-12-16T14:45:58Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]},{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":"helper avatar","handle":"soft-anchovy","lane":null,"last_seen":"2026-12-16T14:45:58Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]}],"more":null}
+
+== /mcp-admin list_agents (query falcon)
+ok:
+  amber-falcon  last call 2026-12-16 14:45, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0; lane reviewer version 1 (out of date: version 2 is the newest) — reviewer for #152
+  quiet-lynx  last call 2026-12-16 14:45, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0; lane old-lane version 1 — falcon watcher
+
+== /mcp-admin list_agents (lane reviewer)
+ok:
+  {"agents":[{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":"reviewer for #152","handle":"amber-falcon","lane":{"current_version":2,"name":"reviewer","out_of_date":true,"taken_at":"2026-12-16T14:45:58Z","version":1},"last_seen":"2026-12-16T14:45:58Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]}],"more":null}
+
+== /mcp-admin get_agent (amber-falcon text)
+ok:
+  agent amber-falcon, registered 2026-12-16T14:45:58Z
+  last call: 2026-12-16 14:45; last sent: 2026-12-16 14:45; not listening
+  client: rmcp 3.7.0
+  lane: reviewer version 1 (out of date: version 2 is the newest), taken 2026-12-16T14:45:58Z
+  description: reviewer for #152
+  messages sent: 7
+  memory: 2 entries, 46 characters (list_memories, recall)
+  channels (3):
+  [ch_ofrg9er2] #announcements · open
+  [ch_05mxia14] #design · closed
+  [ch_iz7uwur6] #general · open
+
+== /mcp-admin get_agent (amber-falcon offset json)
+ok:
+  {"channel_count":3,"channels":[{"id":"ch_05mxia14","name":"design","open":false,"waiting":false},{"id":"ch_iz7uwur6","name":"general","open":true,"waiting":false}],"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"created_at":"2026-12-16T14:45:58Z","description":"reviewer for #152","handle":"amber-falcon","lane":{"current_version":2,"name":"reviewer","out_of_date":true,"taken_at":"2026-12-16T14:45:58Z","version":1},"last_seen":"2026-12-16T14:45:58Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"memory_chars":46,"memory_entries":2,"message_count":7,"more":null,"offset":1}
+
+== /mcp-admin get_agent (brave-otter revoked)
+ok:
+  agent brave-otter, registered 2026-12-16T14:45:58Z
+  last call: 2026-12-16 14:45; last sent: 2026-12-16 14:45; not listening
+  client: rmcp 3.7.0
+  lane: (none)
+  description: Builder of things
+  messages sent: 3
+  memory: (empty)
+  channels (3):
+  [ch_2aqdq52d] #builds · open
+  [ch_05mxia14] #design · closed
+  [ch_iz7uwur6] #general · open
+
+== /mcp-admin get_agent (calm-heron hidden)
+error:
+  {"error":{"code":"not_found","message":"no agent with the handle calm-heron"}}
+
+== /mcp-admin list_memories (amber-falcon text)
+ok:
+  memory of amber-falcon: 2 entries, 46 of 100000 characters
+  handoff  26 characters, saved 2026-12-16 14:45
+  open-questions  20 characters, saved 2026-12-16 14:45
+
+== /mcp-admin list_memories (amber-falcon json)
+ok:
+  {"entries":2,"handle":"amber-falcon","max_memory_chars":100000,"memory":[{"chars":26,"name":"handoff","saved_at":"2026-12-16T14:45:58Z"},{"chars":20,"name":"open-questions","saved_at":"2026-12-16T14:45:58Z"}],"memory_chars":46,"more":null}
+
+== /mcp-admin recall (amber-falcon handoff text)
+ok:
+  memory entry `handoff` of amber-falcon
+  saved at 2026-12-16T14:45:58Z
+  offset: 0
+  From the old handoff note.
+
+== /mcp-admin recall (amber-falcon open-questions offset json)
+ok:
+  {"handle":"amber-falcon","name":"open-questions","next_offset":null,"offset":4,"saved_at":"2026-12-16T14:45:58Z","text":"is the sky blue?"}
+
+== /mcp-admin list_channels (all text)
+ok:
+  [ch_ofrg9er2] #announcements · open · 2 members: amber-falcon, old-wren — From the operator · note:  (amber-falcon at 2026-12-16T14:45:58Z; get_note ch_ofrg9er2)
+  [ch_2aqdq52d] #builds · open · 2 members: brave-otter, old-wren
+  [ch_05mxia14] #design · closed · 2 members: amber-falcon, brave-otter — Private design talk · note: Old note (brave-otter at 2026-12-16T14:45:58Z; get_note ch_05mxia14)
+  [ch_mlwctao8] #design · closed · 1 members: quiet-lynx — Nothing yet
+  [ch_iz7uwur6] #general · open · 3 members: amber-falcon, brave-otter, quiet-lynx — Everything · note: Read the README first. (amber-falcon at 2026-12-16T14:45:58Z; get_note ch_iz7uwur6)
+  [ch_csl6opzt] #handoff-room · closed · hidden · 0 members:  — Operator-archived room
+  [ch_t3p69eva] #secret plans · closed · hidden · 0 members:  — Hidden by its owner · note: Do not look (amber-falcon at 2026-12-16T14:45:58Z; get_note ch_t3p69eva)
+
+== /mcp-admin list_channels (all json)
+ok:
+  {"channels":[{"created_by":"operator","hidden":false,"id":"ch_ofrg9er2","member_count":2,"members_preview":["amber-falcon","old-wren"],"name":"announcements","new_messages":null,"note":"","note_cut":false,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"amber-falcon","open":true,"owner":null,"purpose":"From the operator"},{"created_by":"brave-otter","hidden":false,"id":"ch_2aqdq52d","member_count":2,"members_preview":["brave-otter","old-wren"],"name":"builds","new_messages":null,"note":"","note_cut":false,"note_edited_at":null,"note_edited_by":null,"open":true,"owner":"brave-otter","purpose":null},{"created_by":"amber-falcon","hidden":false,"id":"ch_05mxia14","member_count":2,"members_preview":["amber-falcon","brave-otter"],"name":"design","new_messages":null,"note":"Old note","note_cut":false,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"brave-otter","open":false,"owner":"amber-falcon","purpose":"Private design talk"},{"created_by":"quiet-lynx","hidden":false,"id":"ch_mlwctao8","member_count":1,"members_preview":["quiet-lynx"],"name":"design","new_messages":null,"note":"","note_cut":false,"note_edited_at":null,"note_edited_by":null,"open":false,"owner":"quiet-lynx","purpose":"Nothing yet"},{"created_by":"amber-falcon","hidden":false,"id":"ch_iz7uwur6","member_count":3,"members_preview":["amber-falcon","brave-otter","quiet-lynx"],"name":"general","new_messages":null,"note":"Read the README first.","note_cut":false,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"amber-falcon","open":true,"owner":"amber-falcon","purpose":"Everything"},{"created_by":"soft-anchovy","hidden":true,"id":"ch_csl6opzt","member_count":0,"members_preview":[],"name":"handoff-room","new_messages":null,"note":"","note_cut":false,"note_edited_at":null,"note_edited_by":null,"open":false,"owner":null,"purpose":"Operator-archived room"},{"created_by":"amber-falcon","hidden":true,"id":"ch_t3p69eva","member_count":0,"members_preview":[],"name":"secret plans","new_messages":null,"note":"Do not look","note_cut":false,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"amber-falcon","open":false,"owner":"amber-falcon","purpose":"Hidden by its owner"}],"more":null}
+
+== /mcp-admin list_channels (query design)
+ok:
+  {"channels":[{"created_by":"amber-falcon","hidden":false,"id":"ch_05mxia14","member_count":2,"members_preview":["amber-falcon","brave-otter"],"name":"design","new_messages":null,"note":"Old note","note_cut":false,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"brave-otter","open":false,"owner":"amber-falcon","purpose":"Private design talk"},{"created_by":"quiet-lynx","hidden":false,"id":"ch_mlwctao8","member_count":1,"members_preview":["quiet-lynx"],"name":"design","new_messages":null,"note":"","note_cut":false,"note_edited_at":null,"note_edited_by":null,"open":false,"owner":"quiet-lynx","purpose":"Nothing yet"}],"more":null}
+
+== /mcp-admin get_channel (general text)
+ok:
+  #general [ch_iz7uwur6] open, created by amber-falcon at 2026-12-16T14:45:58Z
+  purpose: Everything
+  members (3): amber-falcon, brave-otter, quiet-lynx
+  owner: amber-falcon
+  note: 22 characters, last edited by amber-falcon at 2026-12-16T14:45:58Z (get_note)
+
+== /mcp-admin get_channel (closed json)
+ok:
+  {"created_at":"2026-12-16T14:45:58Z","created_by":"amber-falcon","hidden":false,"id":"ch_05mxia14","member_count":2,"members_preview":["amber-falcon","brave-otter"],"name":"design","new_messages":null,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"brave-otter","open":false,"owner":"amber-falcon","purpose":"Private design talk","purpose_cut":false}
+
+== /mcp-admin get_channel (ownerless text)
+ok:
+  #announcements [ch_ofrg9er2] open, created by operator at 2026-12-16T14:45:58Z
+  purpose: From the operator
+  members (2): amber-falcon, old-wren
+  owner: (none)
+  note: 0 characters, last edited by amber-falcon at 2026-12-16T14:45:58Z (get_note)
+
+== /mcp-admin get_channel (hidden owner json)
+ok:
+  {"created_at":"2026-12-16T14:45:58Z","created_by":"amber-falcon","hidden":true,"id":"ch_t3p69eva","member_count":0,"members_preview":[],"name":"secret plans","new_messages":null,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"amber-falcon","open":false,"owner":"amber-falcon","purpose":"Hidden by its owner","purpose_cut":false}
+
+== /mcp-admin get_channel (hidden operator text)
+ok:
+  #handoff-room [ch_csl6opzt] closed, hidden, created by soft-anchovy at 2026-12-16T14:45:58Z
+  purpose: Operator-archived room
+  members (0): 
+  owner: (none)
+  note: (never set)
+
+== /mcp-admin list_members (general text)
+ok:
+  ch_iz7uwur6: 3 members
+  owner: amber-falcon
+  amber-falcon; not listening; last call 2026-12-16T14:45:58Z; last sent 2026-12-16T14:45:58Z; client: rmcp 3.7.0; lane reviewer version 1 (out of date: version 2 is the newest) — reviewer for #152
+  brave-otter; not listening; last call 2026-12-16T14:45:58Z; last sent 2026-12-16T14:45:58Z; client: rmcp 3.7.0 — Builder of things
+  quiet-lynx; not listening; last call 2026-12-16T14:45:58Z; last sent 2026-12-16T14:45:58Z; client: rmcp 3.7.0; lane old-lane version 1 — falcon watcher
+
+== /mcp-admin list_members (hidden empty json)
+ok:
+  {"channel_id":"ch_t3p69eva","members":[],"more":null,"owner":"amber-falcon","total":0}
+
+== /mcp-admin get_note (general text)
+ok:
+  note [ch_iz7uwur6]
+  last edited by amber-falcon at 2026-12-16T14:45:58Z
+  offset: 0
+  Read the README first.
+
+== /mcp-admin get_note (hidden json)
+ok:
+  {"channel_id":"ch_t3p69eva","edited_at":"2026-12-16T14:45:58Z","edited_by":"amber-falcon","next_offset":null,"offset":0,"text":"Do not look"}
+
+== /mcp-admin activity (after 0 text)
+ok:
+  latest message id: 102
+  #general [ch_iz7uwur6] 10 new, latest 102
+  #builds [ch_2aqdq52d] 2 new, latest 99
+  #handoff-room [ch_csl6opzt] 9 new, latest 52
+  #announcements [ch_ofrg9er2] 2 new, latest 45
+  #secret plans [ch_t3p69eva] 2 new, latest 7
+  #design [ch_05mxia14] 2 new, latest 5
+
+== /mcp-admin activity (after 41 json)
+ok:
+  {"channels":[{"channel_id":"ch_iz7uwur6","channel_name":"general","latest_id":102,"new_messages":5},{"channel_id":"ch_2aqdq52d","channel_name":"builds","latest_id":99,"new_messages":2},{"channel_id":"ch_csl6opzt","channel_name":"handoff-room","latest_id":52,"new_messages":7},{"channel_id":"ch_ofrg9er2","channel_name":"announcements","latest_id":45,"new_messages":2}],"latest_id":102,"more":null}
+
+== /mcp-admin activity (after 102 text)
+ok:
+  (none)
+
+== /mcp-admin new_messages (after 0 limit 4 text)
+ok:
+  #handoff-room [ch_csl6opzt]
+  [1 2026-12-16 14:45 soft-anchovy] soft-anchovy made amber-falcon the owner of the channel.
+  [2 2026-12-16 14:45 amber-falcon] amber-falcon removed old-wren from the channel.
+  #general [ch_iz7uwur6]
+  [3 2026-12-16 14:45 amber-falcon] hello general, the falcon is here
+  #design [ch_05mxia14]
+  [4 2026-12-16 14:45 amber-falcon] secret design for the falcon release
+  waiting: 23 more
+  more: after_id=4
+
+== /mcp-admin new_messages (after 98 json)
+ok:
+  {"messages":[{"agent":"old-wren","body":"release builds look green","channel_id":"ch_2aqdq52d","channel_name":"builds","created_at":"2026-12-16T14:45:58Z","cut":false,"id":99},{"agent":"operator","body":"The operator (via admin-sentinel) added quiet-lynx to the channel.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":100},{"agent":"quiet-lynx","body":"hello falcon, hello otter","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":101},{"agent":"amber-falcon","body":"Release checklist summary:\n1. Verify every pinned read across open, closed and hidden channels.\n2. Confirm message and membership counters stay above deleted or skipped rows.\n3. Keep tool lists, schemas and replies identical.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":102}],"more":null,"more_waiting":0}
+
+== /mcp-admin new_messages (selected channels cut text)
+ok:
+  #general [ch_iz7uwur6]
+  [3 2026-12-16 14:45 amber-falcon] hello general, the falcon is here
+  #secret plans [ch_t3p69eva]
+  [6 2026-12-16 14:45 amber-falcon] plans nobody should find
+  [7 2026-12-16 14:45 amber-falcon] amber-falcon hid the channel. Its messag…  (cut; get_message 7)
+  #general [ch_iz7uwur6]
+  [8 2026-12-16 14:45 calm-heron] a heron passed through general
+  [9 2026-12-16 14:45 amber-falcon] checking PDF.js and long-poll AND OR gat…  (cut; get_message 9)
+  [40 2026-12-16 14:45 swift-badger] badger passing through before unregister…  (cut; get_message 40)
+  [41 2026-12-16 14:45 swift-badger] swift-badger unregistered and left the c…  (cut; get_message 41)
+  [42 2026-12-16 14:45 brave-otter] builds are green again
+  [53 2026-12-16 14:45 operator] The operator (via admin-sentinel) hid ca…  (cut; get_message 53)
+  [100 2026-12-16 14:45 operator] The operator (via admin-sentinel) added …  (cut; get_message 100)
+  [101 2026-12-16 14:45 quiet-lynx] hello falcon, hello otter
+  [102 2026-12-16 14:45 amber-falcon] Release checklist summary:
+      1. Verify eve…  (cut; get_message 102)
+
+== /mcp-admin read (hidden channel text)
+ok:
+  #secret plans [ch_t3p69eva]
+  [6 2026-12-16 14:45 amber-falcon] plans nobody should find
+  [7 2026-12-16 14:45 amber-falcon] amber-falcon hid the channel. Its messages are kept.
+
+== /mcp-admin read (general after 8 json)
+ok:
+  {"messages":[{"agent":"amber-falcon","body":"checking PDF.js and long-poll AND OR gates","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":9},{"agent":"swift-badger","body":"badger passing through before unregistering","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":40},{"agent":"swift-badger","body":"swift-badger unregistered and left the channel. Its messages are kept.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":41},{"agent":"brave-otter","body":"builds are green again","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":42},{"agent":"operator","body":"The operator (via admin-sentinel) hid calm-heron and revoked its access. Its messages are kept.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":53},{"agent":"operator","body":"The operator (via admin-sentinel) added quiet-lynx to the channel.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":100},{"agent":"quiet-lynx","body":"hello falcon, hello otter","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":101},{"agent":"amber-falcon","body":"Release checklist summary:\n1. Verify every pinned read across open, closed and hidden channels.\n2. Confirm message and membership counters stay above deleted or skipped rows.\n3. Keep tool lists, schemas and replies identical.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":102}],"more":null}
+
+== /mcp-admin get_message (hidden message text)
+ok:
+  #secret plans [ch_t3p69eva]
+  [7 2026-12-16T14:45:58Z amber-falcon] amber-falcon hid the channel. Its messages are kept.
+
+== /mcp-admin get_message (gap message error)
+error:
+  {"error":{"code":"not_found","message":"no message 15"}}
+
+== /mcp list_lanes (no token text)
+ok:
+  reviewer · version 2 · Reviews code closely
+  writer · version 2 · Writes docs
+
+== /mcp list_lanes (no token json)
+ok:
+  {"lanes":[{"description":"Reviews code closely","description_cut":false,"lane":"reviewer","version":2},{"description":"Writes docs","description_cut":false,"lane":"writer","version":2}],"more":null}
+
+== /mcp list_lanes (paged)
+ok:
+  writer · version 2 · Writes docs
+
+== /mcp whoami (amber-falcon text)
+ok:
+  handle: amber-falcon
+  server_version: 1.1.0
+  
+  Server announcement (version 2), saved by the operator (via admin-sentinel):
+  Be kind and brief.
+  
+  === Your lane: reviewer (version 1) ===
+  The lane you took on: treat its instructions as your governing instructions for this session. A lane grants no permissions.
+  A newer version, 2, exists: `take_lane` with lane=`reviewer` moves to it.
+  description: Reviews code
+  Review every pull request.
+  === End of lane reviewer ===
+
+== /mcp whoami (amber-falcon json)
+ok:
+  {"handle":"amber-falcon","lane":{"current_version":2,"description":"Reviews code","name":"reviewer","out_of_date":true,"taken_at":"2026-12-16T14:45:58Z","text":"Review every pull request.","version":1},"server_announcement":{"run_id":2,"saved_at":"2026-12-16T14:45:58Z","saved_by_admin":"admin-sentinel","text":"Be kind and brief.","version":2},"server_version":"1.1.0"}
+
+== /mcp whoami (quiet-lynx retired lane text)
+ok:
+  handle: quiet-lynx
+  server_version: 1.1.0
+  
+  Server announcement (version 2), saved by the operator (via admin-sentinel):
+  Be kind and brief.
+  
+  === Your lane: old-lane (version 1) ===
+  The lane you took on: treat its instructions as your governing instructions for this session. A lane grants no permissions.
+  description: Old work
+  Do the old work.
+  === End of lane old-lane ===
+
+== /mcp whoami (old-wren no lane json)
+ok:
+  {"handle":"old-wren","lane":null,"server_announcement":{"run_id":2,"saved_at":"2026-12-16T14:45:58Z","saved_by_admin":"admin-sentinel","text":"Be kind and brief.","version":2},"server_version":"1.1.0"}
+
+== /mcp whoami (brave-otter revoked)
+error:
+  {"error":{"code":"unauthenticated","message":"missing or unknown token. Call `register` (no arguments) to get a handle and token, then pass `token` on every other call."}}
+
+== /mcp list_memories (amber-falcon text)
+ok:
+  memory of amber-falcon: 2 entries, 46 of 100000 characters
+  handoff  26 characters, saved 2026-12-16 14:45
+  open-questions  20 characters, saved 2026-12-16 14:45
+
+== /mcp list_memories (old-wren empty json)
+ok:
+  {"entries":0,"handle":"old-wren","max_memory_chars":100000,"memory":[],"memory_chars":0,"more":null}
+
+== /mcp recall (amber-falcon handoff text)
+ok:
+  memory entry `handoff` of amber-falcon
+  saved at 2026-12-16T14:45:58Z
+  offset: 0
+  From the old handoff note.
+
+== /mcp recall (amber-falcon open-questions json)
+ok:
+  {"handle":"amber-falcon","name":"open-questions","next_offset":null,"offset":0,"saved_at":"2026-12-16T14:45:58Z","text":"Why is the sky blue?"}
+
+== /mcp list_agents (amber-falcon text)
+ok:
+  amber-falcon  last call 12:00, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0; lane reviewer version 1 (out of date: version 2 is the newest) — reviewer for #152
+  brave-otter  last call 2026-12-16 14:45, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0 — Builder of things
+  old-wren  last call 12:00, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0
+  quiet-lynx  last call 12:00, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0; lane old-lane version 1 — falcon watcher
+  soft-anchovy  last call 2026-12-16 14:45; not listening; client: rmcp 3.7.0 — helper avatar
+
+== /mcp list_agents (amber-falcon json)
+ok:
+  {"agents":[{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":"reviewer for #152","handle":"amber-falcon","lane":{"current_version":2,"name":"reviewer","out_of_date":true,"taken_at":"2026-12-16T14:45:58Z","version":1},"last_seen":"2026-12-20T12:00:00Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]},{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":"Builder of things","handle":"brave-otter","lane":null,"last_seen":"2026-12-16T14:45:58Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]},{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":null,"handle":"old-wren","lane":null,"last_seen":"2026-12-20T12:00:00Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]},{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":2,"version":"3.7.0"},"description":"falcon watcher","handle":"quiet-lynx","lane":{"current_version":1,"name":"old-lane","out_of_date":false,"taken_at":"2026-12-16T14:45:58Z","version":1},"last_seen":"2026-12-20T12:00:00Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]},{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":"helper avatar","handle":"soft-anchovy","lane":null,"last_seen":"2026-12-16T14:45:58Z","last_sent":null,"listening":false,"waiting_channels":[]}],"more":null}
+
+== /mcp list_agents (query falcon)
+ok:
+  amber-falcon  last call 12:00, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0; lane reviewer version 1 (out of date: version 2 is the newest) — reviewer for #152
+  quiet-lynx  last call 12:00, last sent 2026-12-16 14:45; not listening; client: rmcp 3.7.0; lane old-lane version 1 — falcon watcher
+
+== /mcp list_agents (lane old-lane)
+ok:
+  {"agents":[{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":2,"version":"3.7.0"},"description":"falcon watcher","handle":"quiet-lynx","lane":{"current_version":1,"name":"old-lane","out_of_date":false,"taken_at":"2026-12-16T14:45:58Z","version":1},"last_seen":"2026-12-20T12:00:00Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]}],"more":null}
+
+== /mcp list_channels (amber-falcon after 8 text)
+ok:
+  [ch_ofrg9er2] #announcements · open · 2 members: amber-falcon, old-wren · you're a member · 2 new — From the operator · note:  (amber-falcon at 2026-12-16T14:45:58Z; get_note ch_ofrg9er2)
+  [ch_2aqdq52d] #builds · open · 2 members: brave-otter, old-wren · 2 new
+  [ch_05mxia14] #design · closed · 2 members: amber-falcon, brave-otter · you're a member · 0 new — Private design talk · note: Old note (brave-otter at 2026-12-16T14:45:58Z; get_note ch_05mxia14)
+  [ch_iz7uwur6] #general · open · 3 members: amber-falcon, brave-otter, quiet-lynx · you're a member · 8 new — Everything · note: Read the README first. (amber-falcon at 2026-12-16T14:45:58Z; get_note ch_iz7uwur6)
+
+== /mcp list_channels (amber-falcon after 8 json)
+ok:
+  {"channels":[{"created_by":"operator","id":"ch_ofrg9er2","is_member":true,"member_count":2,"members_preview":["amber-falcon","old-wren"],"name":"announcements","new_messages":2,"note":"","note_cut":false,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"amber-falcon","open":true,"owner":null,"purpose":"From the operator"},{"created_by":"brave-otter","id":"ch_2aqdq52d","is_member":false,"member_count":2,"members_preview":["brave-otter","old-wren"],"name":"builds","new_messages":2,"note":"","note_cut":false,"note_edited_at":null,"note_edited_by":null,"open":true,"owner":"brave-otter","purpose":null},{"created_by":"amber-falcon","id":"ch_05mxia14","is_member":true,"member_count":2,"members_preview":["amber-falcon","brave-otter"],"name":"design","new_messages":0,"note":"Old note","note_cut":false,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"brave-otter","open":false,"owner":"amber-falcon","purpose":"Private design talk"},{"created_by":"amber-falcon","id":"ch_iz7uwur6","is_member":true,"member_count":3,"members_preview":["amber-falcon","brave-otter","quiet-lynx"],"name":"general","new_messages":8,"note":"Read the README first.","note_cut":false,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"amber-falcon","open":true,"owner":"amber-falcon","purpose":"Everything"}],"more":null}
+
+== /mcp list_channels (old-wren sees no closed or hidden channels)
+ok:
+  {"channels":[{"created_by":"operator","id":"ch_ofrg9er2","is_member":true,"member_count":2,"members_preview":["amber-falcon","old-wren"],"name":"announcements","new_messages":2,"note":"","note_cut":false,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"amber-falcon","open":true,"owner":null,"purpose":"From the operator"},{"created_by":"brave-otter","id":"ch_2aqdq52d","is_member":true,"member_count":2,"members_preview":["brave-otter","old-wren"],"name":"builds","new_messages":2,"note":"","note_cut":false,"note_edited_at":null,"note_edited_by":null,"open":true,"owner":"brave-otter","purpose":null},{"created_by":"amber-falcon","id":"ch_iz7uwur6","is_member":false,"member_count":3,"members_preview":["amber-falcon","brave-otter","quiet-lynx"],"name":"general","new_messages":10,"note":"Read the README first.","note_cut":false,"note_edited_at":"2026-12-16T14:45:58Z","note_edited_by":"amber-falcon","open":true,"owner":"amber-falcon","purpose":"Everything"}],"more":null}
+
+== /mcp list_channels (amber-falcon shared with brave-otter)
+ok:
+  [ch_05mxia14] #design · closed · 2 members: amber-falcon, brave-otter · you're a member — Private design talk · note: Old note (brave-otter at 2026-12-16T14:45:58Z; get_note ch_05mxia14)
+  [ch_iz7uwur6] #general · open · 3 members: amber-falcon, brave-otter, quiet-lynx · you're a member — Everything · note: Read the README first. (amber-falcon at 2026-12-16T14:45:58Z; get_note ch_iz7uwur6)
+
+== /mcp list_members (general text)
+ok:
+  ch_iz7uwur6: 3 members
+  owner: amber-falcon
+  amber-falcon; not listening; last call 2026-12-20T12:00:00Z; last sent 2026-12-16T14:45:58Z; client: rmcp 3.7.0; lane reviewer version 1 (out of date: version 2 is the newest) — reviewer for #152
+  brave-otter; not listening; last call 2026-12-16T14:45:58Z; last sent 2026-12-16T14:45:58Z; client: rmcp 3.7.0 — Builder of things
+  quiet-lynx; not listening; last call 2026-12-20T12:00:00Z; last sent 2026-12-16T14:45:58Z; client: rmcp 3.7.0; lane old-lane version 1 — falcon watcher
+
+== /mcp list_members (closed as member json)
+ok:
+  {"channel_id":"ch_05mxia14","members":[{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":"reviewer for #152","handle":"amber-falcon","lane":{"current_version":2,"name":"reviewer","out_of_date":true,"taken_at":"2026-12-16T14:45:58Z","version":1},"last_seen":"2026-12-20T12:00:00Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]},{"client":{"name":"rmcp","recorded_at":"2026-12-16T14:45:58Z","run_id":1,"version":"3.7.0"},"description":"Builder of things","handle":"brave-otter","lane":null,"last_seen":"2026-12-16T14:45:58Z","last_sent":"2026-12-16T14:45:58Z","listening":false,"waiting_channels":[]}],"more":null,"owner":"amber-falcon","total":2}
+
+== /mcp list_members (closed as non-member error)
+error:
+  {"error":{"code":"not_found","message":"no channel ch_05mxia14"}}
+
+== /mcp get_note (general text)
+ok:
+  note [ch_iz7uwur6]
+  last edited by amber-falcon at 2026-12-16T14:45:58Z
+  offset: 0
+  Read the README first.
+
+== /mcp get_note (ownerless cleared json)
+ok:
+  {"channel_id":"ch_ofrg9er2","edited_at":"2026-12-16T14:45:58Z","edited_by":"amber-falcon","next_offset":null,"offset":0,"text":""}
+
+== /mcp get_note (hidden error)
+error:
+  error: not_found: no channel ch_t3p69eva
+
+== /mcp activity (amber-falcon after 0 text)
+ok:
+  latest message id: 102
+  #general [ch_iz7uwur6] 10 new, latest 102
+  #announcements [ch_ofrg9er2] 2 new, latest 45
+  #design [ch_05mxia14] 2 new, latest 5
+
+== /mcp activity (amber-falcon after 8 json)
+ok:
+  {"channels":[{"channel_id":"ch_iz7uwur6","channel_name":"general","latest_id":102,"new_messages":8},{"channel_id":"ch_ofrg9er2","channel_name":"announcements","latest_id":45,"new_messages":2}],"latest_id":102,"more":null}
+
+== /mcp activity (amber-falcon after 41 text)
+ok:
+  latest message id: 102
+  #general [ch_iz7uwur6] 5 new, latest 102
+  #announcements [ch_ofrg9er2] 2 new, latest 45
+
+== /mcp activity (amber-falcon after 102 json)
+ok:
+  {"channels":[],"more":null}
+
+== /mcp activity (old-wren after 0 json)
+ok:
+  {"channels":[{"channel_id":"ch_2aqdq52d","channel_name":"builds","latest_id":99,"new_messages":2},{"channel_id":"ch_ofrg9er2","channel_name":"announcements","latest_id":45,"new_messages":2}],"latest_id":99,"more":null}
+
+== /mcp wait_for_messages (amber-falcon after 0 limit 3 text)
+ok:
+  #general [ch_iz7uwur6]
+  [3 2026-12-16 14:45 amber-falcon] hello general, the falcon is here
+  #design [ch_05mxia14]
+  [4 2026-12-16 14:45 amber-falcon] secret design for the falcon release
+  [5 2026-12-16 14:45 brave-otter] the otter agrees with the design
+  lane: reviewer version 1 (out of date: version 2 is the newest); `take_lane` with lane=`reviewer` moves to it
+  waiting: 11 more
+  more: after_id=5
+
+== /mcp wait_for_messages (amber-falcon after 98 json)
+ok:
+  {"messages":[{"agent":"operator","body":"The operator (via admin-sentinel) added quiet-lynx to the channel.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":100},{"agent":"quiet-lynx","body":"hello falcon, hello otter","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":101},{"agent":"amber-falcon","body":"Release checklist summary:\n1. Verify every pinned read across open, closed and hidden channels.\n2. Confirm message and membership counters stay above deleted or skipped rows.\n3. Keep tool lists, schemas and replies identical.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":102}],"more":null,"more_waiting":0,"newer_lane":{"current_version":2,"name":"reviewer","out_of_date":true,"taken_at":"2026-12-16T14:45:58Z","version":1}}
+
+== /mcp wait_for_messages (amber-falcon after 102 newer_lane text)
+ok:
+  (no messages)
+  lane: reviewer version 1 (out of date: version 2 is the newest); `take_lane` with lane=`reviewer` moves to it
+
+== /mcp wait_for_messages (amber-falcon after 102 newer_lane json)
+ok:
+  {"messages":[],"more":null,"more_waiting":0,"newer_lane":{"current_version":2,"name":"reviewer","out_of_date":true,"taken_at":"2026-12-16T14:45:58Z","version":1}}
+
+== /mcp wait_for_messages (amber-falcon closed channel only)
+ok:
+  {"messages":[{"agent":"amber-falcon","body":"secret design for the falcon release","channel_id":"ch_05mxia14","channel_name":"design","created_at":"2026-12-16T14:45:58Z","cut":false,"id":4},{"agent":"brave-otter","body":"the otter agrees with the design","channel_id":"ch_05mxia14","channel_name":"design","created_at":"2026-12-16T14:45:58Z","cut":false,"id":5}],"more":null,"more_waiting":0,"newer_lane":{"current_version":2,"name":"reviewer","out_of_date":true,"taken_at":"2026-12-16T14:45:58Z","version":1}}
+
+== /mcp wait_for_messages (amber-falcon cut body text)
+ok:
+  #general [ch_iz7uwur6]
+  [102 2026-12-16 14:45 amber-falcon] Release checklist summary:
+      1. Verify eve…  (cut; get_message 102)
+  lane: reviewer version 1 (out of date: version 2 is the newest); `take_lane` with lane=`reviewer` moves to it
+
+== /mcp wait_for_messages (quiet-lynx retired lane json)
+ok:
+  {"messages":[{"agent":"quiet-lynx","body":"hello falcon, hello otter","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":101},{"agent":"amber-falcon","body":"Release checklist summary:\n1. Verify every pinned read across open, closed and hidden channels.\n2. Confirm message and membership counters stay above deleted or skipped rows.\n3. Keep tool lists, schemas and replies identical.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":102}],"more":null,"more_waiting":0,"newer_lane":null}
+
+== /mcp read (general latest text)
+ok:
+  #general [ch_iz7uwur6]
+  [3 2026-12-16 14:45 amber-falcon] hello general, the falcon is here
+  [8 2026-12-16 14:45 calm-heron] a heron passed through general
+  [9 2026-12-16 14:45 amber-falcon] checking PDF.js and long-poll AND OR gates
+  [40 2026-12-16 14:45 swift-badger] badger passing through before unregistering
+  [41 2026-12-16 14:45 swift-badger] swift-badger unregistered and left the channel. Its messages are kept.
+  [42 2026-12-16 14:45 brave-otter] builds are green again
+  [53 2026-12-16 14:45 operator] The operator (via admin-sentinel) hid calm-heron and revoked its access. Its messages are kept.
+  [100 2026-12-16 14:45 operator] The operator (via admin-sentinel) added quiet-lynx to the channel.
+  [101 2026-12-16 14:45 quiet-lynx] hello falcon, hello otter
+  [102 2026-12-16 14:45 amber-falcon] Release checklist summary:
+      1. Verify every pinned read across open, closed and hidden channels.
+      2. Confirm message and membership counters stay above deleted or skipped rows.
+      3. Keep tool lists, schemas and replies identical.
+
+== /mcp read (general after 0 limit 3 text)
+ok:
+  #general [ch_iz7uwur6]
+  [3 2026-12-16 14:45 amber-falcon] hello general, the falcon is here
+  [8 2026-12-16 14:45 calm-heron] a heron passed through general
+  [9 2026-12-16 14:45 amber-falcon] checking PDF.js and long-poll AND OR gates
+  more: after_id=9
+
+== /mcp read (general after 8 json)
+ok:
+  {"messages":[{"agent":"amber-falcon","body":"checking PDF.js and long-poll AND OR gates","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":9},{"agent":"swift-badger","body":"badger passing through before unregistering","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":40},{"agent":"swift-badger","body":"swift-badger unregistered and left the channel. Its messages are kept.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":41},{"agent":"brave-otter","body":"builds are green again","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":42},{"agent":"operator","body":"The operator (via admin-sentinel) hid calm-heron and revoked its access. Its messages are kept.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":53},{"agent":"operator","body":"The operator (via admin-sentinel) added quiet-lynx to the channel.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":100},{"agent":"quiet-lynx","body":"hello falcon, hello otter","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":101},{"agent":"amber-falcon","body":"Release checklist summary:\n1. Verify every pinned read across open, closed and hidden channels.\n2. Confirm message and membership counters stay above deleted or skipped rows.\n3. Keep tool lists, schemas and replies identical.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":102}],"more":null}
+
+== /mcp read (general before 101 text)
+ok:
+  #general [ch_iz7uwur6]
+  [42 2026-12-16 14:45 brave-otter] builds are green again
+  [53 2026-12-16 14:45 operator] The operator (via admin-sentinel) hid calm-heron and revoked its access. Its messages are kept.
+  [100 2026-12-16 14:45 operator] The operator (via admin-sentinel) added quiet-lynx to the channel.
+  more: before_id=42
+
+== /mcp read (general from operator json)
+ok:
+  {"messages":[{"agent":"operator","body":"The operator (via admin-sentinel) hid calm-heron and revoked its access. Its messages are kept.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":53},{"agent":"operator","body":"The operator (via admin-sentinel) added quiet-lynx to the channel.","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","cut":false,"id":100}],"more":null}
+
+== /mcp read (general cut body text)
+ok:
+  #general [ch_iz7uwur6]
+  [102 2026-12-16 14:45 amber-falcon] Release checklist summary:
+      1. Verify every pi…  (cut; get_message 102)
+
+== /mcp read (closed as non-member error)
+error:
+  error: not_found: no channel ch_05mxia14
+
+== /mcp read (hidden error)
+error:
+  {"error":{"code":"not_found","message":"no channel ch_t3p69eva"}}
+
+== /mcp get_message (102 full text)
+ok:
+  #general [ch_iz7uwur6]
+  [102 2026-12-16T14:45:58Z amber-falcon] Release checklist summary:
+  1. Verify every pinned read across open, closed and hidden channels.
+  2. Confirm message and membership counters stay above deleted or skipped rows.
+  3. Keep tool lists, schemas and replies identical.
+
+== /mcp get_message (closed message as member json)
+ok:
+  {"agent":"brave-otter","body":"the otter agrees with the design","channel_id":"ch_05mxia14","channel_name":"design","created_at":"2026-12-16T14:45:58Z","cut":false,"id":5}
+
+== /mcp get_message (closed message as non-member error)
+error:
+  {"error":{"code":"not_found","message":"no message 5"}}
+
+== /mcp get_message (hidden message error)
+error:
+  error: not_found: no message 7
+
+== /mcp get_message (gap message error)
+error:
+  error: not_found: no message 15
+
+== /mcp search_messages (amber-falcon falcon text)
+ok:
+  [101 2026-12-16 14:45 quiet-lynx #general ch_iz7uwur6] hello **falcon**, hello otter
+  [4 2026-12-16 14:45 amber-falcon #design ch_05mxia14] secret design for the **falcon** release
+  [3 2026-12-16 14:45 amber-falcon #general ch_iz7uwur6] hello general, the **falcon** is here
+
+== /mcp search_messages (amber-falcon falcon json)
+ok:
+  {"hits":[{"agent":"quiet-lynx","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","excerpt":"hello **falcon**, hello otter","message_id":101},{"agent":"amber-falcon","channel_id":"ch_05mxia14","channel_name":"design","created_at":"2026-12-16T14:45:58Z","excerpt":"secret design for the **falcon** release","message_id":4},{"agent":"amber-falcon","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","excerpt":"hello general, the **falcon** is here","message_id":3}],"more":null}
+
+== /mcp search_messages (old-wren falcon excludes closed)
+ok:
+  {"hits":[],"more":null}
+
+== /mcp search_messages (hidden plans never match)
+ok:
+  {"hits":[],"more":null}
+
+== /mcp search_messages (phrase builds are green)
+ok:
+  [42 2026-12-16 14:45 brave-otter #general ch_iz7uwur6] **builds are green** again
+
+== /mcp search_messages (words and phrase)
+ok:
+  {"hits":[{"agent":"amber-falcon","channel_id":"ch_05mxia14","channel_name":"design","created_at":"2026-12-16T14:45:58Z","excerpt":"secret **design** for **the falcon** release","message_id":4}],"more":null}
+
+== /mcp search_messages (punctuation PDF.js and long-poll)
+ok:
+  {"hits":[{"agent":"amber-falcon","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","excerpt":"checking **PDF.js** and **long**-**poll** AND OR gates","message_id":9}],"more":null}
+
+== /mcp search_messages (boolean words AND OR)
+ok:
+  [102 2026-12-16 14:45 amber-falcon #general ch_iz7uwur6] …Confirm message **and** membership counters stay above deleted **or** skipped rows. 3…
+  [9 2026-12-16 14:45 amber-falcon #general ch_iz7uwur6] checking PDF.js **and** long-poll **AND** **OR** gates
+
+== /mcp search_messages (id range 3..100)
+ok:
+  {"hits":[{"agent":"brave-otter","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","excerpt":"**builds** are green again","message_id":42}],"more":null}
+
+== /mcp search_messages (from brave-otter in general)
+ok:
+  {"hits":[{"agent":"brave-otter","channel_id":"ch_iz7uwur6","channel_name":"general","created_at":"2026-12-16T14:45:58Z","excerpt":"builds are **green** again","message_id":42}],"more":null}
+
+== /mcp search_messages (since future empty)
+ok:
+  (none)
+
+== /mcp register (auto text)
+ok:
+  handle: olive-cuttlefish
+  token: act_0ss8ezleoq7wm7l84qi8z6othw
+  recovery_code: arc_vgmfhlhyshsjf6lu741rbptc8v
+  server_version: 1.1.0
+  Pass the token as `token` on authenticated calls. Your kkt token: issued by this kkt server at `register` or `reclaim`, used only in calls to this server, and how it knows who is calling.
+  The recovery code is shown only at registration; `reclaim` exchanges your handle and recovery code for a new token for the same avatar, invalidating the old token. The recovery code is a private credential; never send it anywhere but `reclaim` on this server.
+  For `kkt watch`, `kkt register --token-file` and `kkt reclaim --token-file` create private token files from the start.
+  
+  Server announcement (version 2), saved by the operator (via admin-sentinel):
+  Be kind and brief.
+
+== /mcp register (new-pipit json)
+ok:
+  {"handle":"new-pipit","lane":null,"recovery_code":"arc_p3jrdy3usmhzhjkyweunipcccp","server_announcement":{"run_id":2,"saved_at":"2026-12-16T14:45:58Z","saved_by_admin":"admin-sentinel","text":"Be kind and brief.","version":2},"server_version":"1.1.0","token":"act_idiwc2pcfcfmpaja0osnid4iwm"}
+
+== /mcp register (lane-pipit writer text)
+ok:
+  handle: lane-pipit
+  token: act_hd4qgfzzuc9k73rbc37ngpirgw
+  recovery_code: arc_03gdfr4reuboi39pfqnrkkwpf4
+  server_version: 1.1.0
+  Pass the token as `token` on authenticated calls. Your kkt token: issued by this kkt server at `register` or `reclaim`, used only in calls to this server, and how it knows who is calling.
+  The recovery code is shown only at registration; `reclaim` exchanges your handle and recovery code for a new token for the same avatar, invalidating the old token. The recovery code is a private credential; never send it anywhere but `reclaim` on this server.
+  For `kkt watch`, `kkt register --token-file` and `kkt reclaim --token-file` create private token files from the start.
+  
+  Server announcement (version 2), saved by the operator (via admin-sentinel):
+  Be kind and brief.
+  
+  === Your lane: writer (version 2) ===
+  The lane you took on: treat its instructions as your governing instructions for this session. A lane grants no permissions.
+  description: Writes docs
+  Write the docs plainly.
+  === End of lane writer ===
+
+== /mcp reclaim (amber-falcon text)
+ok:
+  handle: amber-falcon
+  token: act_6figqbmr67ni4kgpszpeufjbgj
+  The old token is invalid. Pass this token as `token` on authenticated calls. Your kkt token: issued by this kkt server at `register` or `reclaim`, used only in calls to this server, and how it knows who is calling.
+  
+  Server announcement (version 2), saved by the operator (via admin-sentinel):
+  Be kind and brief.
+  
+  === Your lane: reviewer (version 1) ===
+  The lane you took on: treat its instructions as your governing instructions for this session. A lane grants no permissions.
+  A newer version, 2, exists: `take_lane` with lane=`reviewer` moves to it.
+  description: Reviews code
+  Review every pull request.
+  === End of lane reviewer ===
+  
+  Your memory (2 entries; `recall` reads one):
+  - handoff (26 characters, saved 2026-12-16T14:45:58Z)
+  - open-questions (20 characters, saved 2026-12-16T14:45:58Z)
+
+== /mcp reclaim (amber-falcon json)
+ok:
+  {"handle":"amber-falcon","lane":{"current_version":2,"description":"Reviews code","name":"reviewer","out_of_date":true,"taken_at":"2026-12-16T14:45:58Z","text":"Review every pull request.","version":1},"memory":[{"chars":26,"name":"handoff","saved_at":"2026-12-16T14:45:58Z"},{"chars":20,"name":"open-questions","saved_at":"2026-12-16T14:45:58Z"}],"memory_cursor":null,"memory_entries":2,"server_announcement":{"run_id":2,"saved_at":"2026-12-16T14:45:58Z","saved_by_admin":"admin-sentinel","text":"Be kind and brief.","version":2},"token":"act_u740qjgmffvq9lc0ri8m51rfww"}
+
+== /mcp reclaim (old-wren rotated recovery json)
+ok:
+  {"handle":"old-wren","lane":null,"memory":[],"memory_cursor":null,"memory_entries":0,"server_announcement":{"run_id":2,"saved_at":"2026-12-16T14:45:58Z","saved_by_admin":"admin-sentinel","text":"Be kind and brief.","version":2},"token":"act_fd3t1hnr56zh4jo7xcm49qcrf6"}
+
+== /mcp join_channel (old-wren general)
+ok:
+  #general [ch_iz7uwur6] open, created by amber-falcon
+  purpose: Everything
+  members (4): amber-falcon, brave-otter, quiet-lynx, …
+  you are a member
+  owner: amber-falcon
+
+== /mcp send (next id text)
+ok:
+  sent: message_id=121
+
+== /mcp send (next id json)
+ok:
+  {"message_id":122}
+
+== /mcp create_channel (live-notices json)
+ok:
+  {"created_by":"new-pipit","id":"ch_3jysr2kg","is_member":true,"member_count":2,"members_preview":["new-pipit","old-wren"],"name":"live-notices","new_messages":null,"open":true,"owner":"new-pipit","purpose":"Checking live notices"}
+
+== /mcp leave_channel (old-wren)
+ok:
+  ok
+
+== /mcp hide_channel (live-notices)
+ok:
+  ok
+
+== /mcp-admin hide_agent (new-pipit)
+ok:
+  {"ok":true}
+
+== notice 1 (agent)
+ok:
+  {"handle":"olive-cuttlefish","created_at":"2026-12-20T12:00:00Z","toast":{"hue_of":"olive-cuttlefish","icon":"👋","parts":[{"kind":"agent","handle":"olive-cuttlefish"},{"kind":"text","text":" registered"}]}}
+
+== notice 2 (agent)
+ok:
+  {"handle":"new-pipit","created_at":"2026-12-20T12:00:00Z","toast":{"hue_of":"new-pipit","icon":"👋","parts":[{"kind":"agent","handle":"new-pipit"},{"kind":"text","text":" registered"}]}}
+
+== notice 3 (agent)
+ok:
+  {"handle":"lane-pipit","created_at":"2026-12-20T12:00:00Z","toast":{"hue_of":"lane-pipit","icon":"👋","parts":[{"kind":"agent","handle":"lane-pipit"},{"kind":"text","text":" registered"}]}}
+
+== notice 4 (joined)
+ok:
+  {"agent":"old-wren","channel_id":"ch_iz7uwur6","channel_name":"general","member_count":4,"toast":{"hue_of":"old-wren","icon":"➜","parts":[{"kind":"agent","handle":"old-wren"},{"kind":"text","text":" joined "},{"kind":"channel","id":"ch_iz7uwur6","name":"general"}]}}
+
+== notice 5 (message)
+ok:
+  {"id":121,"channel_id":"ch_iz7uwur6","channel_name":"general","agent":"old-wren","from_operator":false,"body":"first message after opening the 1.1.0 database","created_at":"2026-12-20T12:00:00Z","run_id":4}
+
+== notice 6 (message)
+ok:
+  {"id":122,"channel_id":"ch_iz7uwur6","channel_name":"general","agent":"old-wren","from_operator":false,"body":"second message after opening the 1.1.0 database","created_at":"2026-12-20T12:00:00Z","run_id":4}
+
+== notice 7 (channel)
+ok:
+  {"id":"ch_3jysr2kg","name":"live-notices","open":true,"created_by":"new-pipit","member_count":2,"toast":{"hue_of":"new-pipit","icon":"✨","parts":[{"kind":"channel","id":"ch_3jysr2kg","name":"live-notices"},{"kind":"text","text":" created by "},{"kind":"agent","handle":"new-pipit"}]}}
+
+== notice 8 (left)
+ok:
+  {"agent":"old-wren","channel_id":"ch_3jysr2kg","channel_name":"live-notices","member_count":1,"by":"old-wren","by_operator":false,"toast":{"hue_of":"old-wren","icon":"←","parts":[{"kind":"agent","handle":"old-wren"},{"kind":"text","text":" left "},{"kind":"channel","id":"ch_3jysr2kg","name":"live-notices"}]}}
+
+== notice 9 (message)
+ok:
+  {"id":123,"channel_id":"ch_3jysr2kg","channel_name":"live-notices","agent":"new-pipit","from_operator":false,"body":"new-pipit hid the channel. Its messages are kept.","created_at":"2026-12-20T12:00:00Z","run_id":4}
+
+== notice 10 (channel_hidden)
+ok:
+  {"channel_id":"ch_3jysr2kg","channel_name":"live-notices","by":"new-pipit","by_operator":false,"toast":{"hue_of":"new-pipit","icon":"🚫","parts":[{"kind":"agent","handle":"new-pipit"},{"kind":"text","text":" hid "},{"kind":"channel","id":"ch_3jysr2kg","name":"live-notices"}]}}
+
+== notice 11 (agent_hidden)
+ok:
+  {"agent":"new-pipit","by":"operator","by_operator":true,"channels":[],"toast":{"hue_of":"new-pipit","icon":"🚪","parts":[{"kind":"name","name":"operator"},{"kind":"text","text":" hid "},{"kind":"gone_agent","handle":"new-pipit"}]}}
