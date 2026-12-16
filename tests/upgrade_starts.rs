@@ -282,6 +282,31 @@ async fn starts_killed_while_they_upgrade_leave_one_backup() {
     assert!(left[1] > last[0], "its own backup: {left:?}");
 }
 
+/// A start is killed while it upgrades, and the ones after it fail. One
+/// backup was there before them, so one is there after each.
+#[tokio::test]
+async fn starts_that_fail_after_one_was_killed_keep_one_backup() {
+    let install = Install::new("killed-then-failed");
+    install.break_it();
+    install.add_messages(3_000, 200);
+    let staging = install.db.with_file_name("kkt.db.staging");
+    install.killed_when(|| staging.exists()).await;
+    let held = |name: &String| {
+        let database = install.folder().join(name).join("kashkeshet.db");
+        std::fs::read(database).expect("the backup")
+    };
+    let killed = install.marked();
+    let before = held(&killed[0]);
+
+    for _ in 0..3 {
+        install.fails().await;
+        let left = install.names(|_| true);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(install.marked(), left);
+        assert!(held(&left[0]) == before, "it holds something else");
+    }
+}
+
 /// Killed while it backs up, a start leaves a partial backup, and the next
 /// one removes it. A start killed before its mark is written leaves an
 /// empty folder, which nothing claims and which takes no space.
@@ -309,7 +334,8 @@ async fn starts_killed_while_they_back_up_leave_at_most_one_partial_copy() {
 }
 
 /// The person restores an older backup after a start was killed. The killed
-/// start's backup may hold the only copy of what came after, so it stays.
+/// start's backup may hold the only copy of what came after, so the next
+/// start keeps it, even past the number of backups it keeps.
 #[tokio::test]
 async fn a_killed_starts_backup_that_differs_is_kept_after_a_restore() {
     let install = Install::new("restored");
@@ -318,14 +344,17 @@ async fn a_killed_starts_backup_that_differs_is_kept_after_a_restore() {
     install.killed_when(|| staging.exists()).await;
     let killed = install.marked();
     copy_fixture(&install.db);
+    let older = install.earlier("kkt-20200101T000000.000Z-v1.1.0");
+    let newer = install.earlier("kkt-20990101T000000.000Z-v1.1.0");
 
     install.serves(Path::new(KKT), &install.db).await;
 
     assert_eq!(install.messages(), 27);
     assert_eq!(install.marked(), [""; 0]);
     let left = install.names(|_| true);
-    assert_eq!(left.len(), 2, "{left:?}");
-    assert_eq!(left[0], killed[0]);
+    assert_eq!(left.len(), 3, "{left:?}");
+    assert_eq!((&left[0], &left[2]), (&killed[0], &name(&newer)));
+    assert!(!older.exists(), "the two newest of the others are kept");
     let kept = install.folder().join(&left[0]).join("kashkeshet.db");
     let count: i64 = Connection::open(kept)
         .and_then(|c| c.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)))
@@ -348,13 +377,16 @@ async fn a_start_with_nothing_to_upgrade_takes_its_own_marks_off() {
     mark(&own, &install.db);
     let other_db = install.db.with_file_name("other.db");
     let others = install.earlier("kkt-20200101T000000.000Z-v2.0.0");
+    // Found to differ by the start that was killed before it was done.
+    let differs = install.earlier("kkt-20191231T000000.000Z-v2.0.0");
+    mark(&differs, &install.db);
     let others_partial = install.earlier("kkt-20200102T000000.000Z-v2.0.0.partial");
     mark(&others, &other_db);
     mark(&others_partial, &other_db);
 
     install.serves(kkt, &install.db).await;
 
-    assert!(own.join("kashkeshet.db").exists());
+    assert!(own.join("kashkeshet.db").exists() && differs.exists());
     assert_eq!(install.marked(), [name(&others)]);
     assert!(others_partial.join(MARK).exists());
 

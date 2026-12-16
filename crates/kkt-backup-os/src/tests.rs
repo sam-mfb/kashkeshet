@@ -1,6 +1,7 @@
 use super::{CopyError, OsBackups};
 use kkt_backup::{
-    Backups, Contents, DATABASE_FILE, UNFINISHED_FILE, UnfinishedBackups, layout, name,
+    BackupError, Backups, Contents, DATABASE_FILE, Tidied, UNFINISHED_FILE, UnfinishedBackups,
+    layout, name,
 };
 use kkt_clock::{Span, Time};
 use std::path::{Path, PathBuf};
@@ -440,6 +441,72 @@ impl Upgrades {
 type Copy = fn(&Path, &Path) -> Result<(), CopyError>;
 const BACKUPS: OsBackups<Copy> = OsBackups::new(copy_text);
 
+/// What was done, checked to have had no failure.
+fn done(tidied: Result<Tidied, BackupError>) -> Vec<PathBuf> {
+    let tidied = tidied.expect("the folder is read");
+    assert!(tidied.failed.is_empty(), "{:?}", tidied.failed);
+    tidied.done
+}
+
+/// Every marked backup, checked to have been read.
+fn all(marked: Result<Vec<Result<PathBuf, BackupError>>, BackupError>) -> Vec<PathBuf> {
+    let marked = marked.expect("the folder is read");
+    marked.into_iter().map(|m| m.expect("its mark")).collect()
+}
+
+/// Marked backups are in use, or may be the only copy of what they hold.
+#[test]
+fn pruning_neither_counts_nor_removes_a_marked_backup_of_any_database() {
+    let up = Upgrades::new("prune-marked");
+    let other = up.dir.join("other.db");
+    let (mine, others) = (up.back_up(0, &up.database), up.back_up(1, &other));
+    let ordinary: Vec<_> = (2..5)
+        .map(|seconds| {
+            let backup = up.back_up(seconds, &up.database);
+            BACKUPS.unmark(&backup).expect("unmark");
+            backup
+        })
+        .collect();
+    let newest = up.back_up(5, &other);
+
+    let removed = BACKUPS.prune(&up.folder, 2).expect("prune");
+
+    assert_eq!(removed, ordinary[..1]);
+    let left = [
+        mine,
+        others,
+        ordinary[1].clone(),
+        ordinary[2].clone(),
+        newest,
+    ];
+    assert_eq!(BACKUPS.finished(&up.folder).expect("list"), left);
+}
+
+/// Root may write anywhere, so there the folder goes too.
+#[cfg(unix)]
+#[test]
+fn one_backup_that_cannot_be_removed_does_not_keep_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let set = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode")
+    };
+    let up = Upgrades::new("read-only");
+    let stuck = up.partial(0, Some(&up.database));
+    let later = up.partial(1, Some(&up.database));
+    set(&stuck, 0o500);
+    let tidied = BACKUPS.remove_partial(&up.folder, &up.database);
+    let is_root = !stuck.exists();
+    if !is_root {
+        set(&stuck, 0o700);
+    }
+    let tidied = tidied.expect("the folder is read");
+    assert!(!later.exists());
+    if !is_root {
+        assert_eq!(tidied.done, [later]);
+        assert_eq!(tidied.failed.len(), 1);
+    }
+}
+
 #[test]
 fn a_marked_backup_names_its_database_and_is_otherwise_like_any_other() {
     let up = Upgrades::new("mark");
@@ -452,9 +519,7 @@ fn a_marked_backup_names_its_database_and_is_otherwise_like_any_other() {
         std::slice::from_ref(&backup)
     );
 
-    let unmarked = BACKUPS
-        .unmark_all(&up.folder, &up.database)
-        .expect("unmark");
+    let unmarked = done(BACKUPS.unmark_all(&up.folder, &up.database));
     assert_eq!(unmarked, std::slice::from_ref(&backup));
     assert!(!backup.join(UNFINISHED_FILE).exists());
     assert!(backup.join(DATABASE_FILE).exists() && backup.join(ABOUT_FILE).exists());
@@ -477,7 +542,7 @@ fn the_mark_is_written_before_the_database_is_copied() {
     let seen = std::cell::Cell::new(false);
     OsBackups::new(|from: &Path, to: &Path| {
         let marked = BACKUPS.marked_partial(&up.folder, &up.database);
-        seen.set(marked.expect("list") == [to.parent().expect("folder")]);
+        seen.set(all(marked) == [to.parent().expect("folder")]);
         copy_text(from, to)
     })
     .write(&up.folder, &layout)
@@ -497,16 +562,13 @@ fn an_earlier_marked_backup_goes_only_if_the_new_one_holds_the_same() {
     BACKUPS.unmark(&ordinary).expect("unmark");
     let new = up.back_up(4, &up.database);
 
-    let settled = BACKUPS
-        .settle_marked(&up.folder, &up.database, &new)
-        .expect("settle");
+    let removed = done(BACKUPS.remove_same(&up.folder, &up.database, &new));
 
-    assert_eq!(settled.removed, [same]);
-    assert_eq!(settled.kept, std::slice::from_ref(&before));
+    assert_eq!(removed, [same]);
     let kept = [before.clone(), others.clone(), ordinary, new.clone()];
     assert_eq!(BACKUPS.finished(&up.folder).expect("list"), kept);
-    let marked = |database: &Path| BACKUPS.marked(&up.folder, database).expect("marked");
-    assert_eq!(marked(&up.database), [new]);
+    let marked = |database: &Path| all(BACKUPS.marked(&up.folder, database));
+    assert_eq!(marked(&up.database), [before.clone(), new]);
     assert_eq!(marked(&other), [others]);
     assert_eq!(
         std::fs::read_to_string(before.join(DATABASE_FILE)).expect("read"),
@@ -557,9 +619,7 @@ fn only_partial_folders_marked_for_the_database_are_removed() {
     std::os::unix::fs::symlink(&elsewhere, &link).expect("a symlink");
     let finished = up.back_up(5, &up.database);
 
-    let removed = BACKUPS
-        .remove_partial(&up.folder, &up.database)
-        .expect("remove");
+    let removed = done(BACKUPS.remove_partial(&up.folder, &up.database));
 
     assert_eq!(removed, std::slice::from_ref(&mine));
     assert!(!mine.exists());
@@ -582,14 +642,10 @@ fn a_removal_cut_short_is_finished_by_the_next_start() {
     BACKUPS.remove_marked(&backup).expect_err("cut short");
 
     assert!(BACKUPS.finished(&up.folder).expect("list").is_empty());
-    let partial = BACKUPS
-        .marked_partial(&up.folder, &up.database)
-        .expect("still marked");
+    let partial = all(BACKUPS.marked_partial(&up.folder, &up.database));
     assert_eq!(partial.len(), 1);
     std::fs::remove_dir(partial[0].join("in-the-way")).expect("out of the way");
-    BACKUPS
-        .remove_partial(&up.folder, &up.database)
-        .expect("remove");
+    done(BACKUPS.remove_partial(&up.folder, &up.database));
     assert_eq!(std::fs::read_dir(&up.folder).expect("list").count(), 0);
 }
 
@@ -597,13 +653,11 @@ fn a_removal_cut_short_is_finished_by_the_next_start() {
 fn a_missing_folder_has_nothing_marked() {
     let up = Upgrades::new("none");
     assert_eq!(
-        BACKUPS
-            .remove_partial(&up.folder, &up.database)
-            .expect("none"),
+        done(BACKUPS.remove_partial(&up.folder, &up.database)),
         Vec::<PathBuf>::new()
     );
     assert_eq!(
-        BACKUPS.unmark_all(&up.folder, &up.database).expect("none"),
+        done(BACKUPS.unmark_all(&up.folder, &up.database)),
         Vec::<PathBuf>::new()
     );
 }

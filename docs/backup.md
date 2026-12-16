@@ -72,12 +72,16 @@ If the upgrade fails, the server does not start. The log says what failed
 and whether the database was changed. If it was not, the version of kkt you
 had before still opens it, and the server removes the backup it had just
 made, so a server that is restarted again and again does not fill the disk.
+If an earlier start was stopped part way and left a backup, one such backup
+stays.
 
 Stopping the server during an upgrade is safe: the next start finds the old
 database or the upgraded one, never a mixture. The backup of an upgrade that
-did not finish has a file named `upgrade-unfinished` in it. The next start
-removes that backup only if its own new one holds exactly the same, and
-otherwise keeps it and removes the file.
+did not finish has a file named `upgrade-unfinished` in it, and is not
+counted or removed as an older backup while the file is there. The next start
+removes that backup only if its own new one holds exactly the same. Otherwise
+it keeps it, and removes the file once its own upgrade has succeeded. From
+the next upgrade on, it counts as any other.
 
 The upgrade needs a disk that supports file locks (`flock`). On one that
 does not, as some network disks do not, the server says so and changes

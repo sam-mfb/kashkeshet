@@ -22,7 +22,7 @@ pub use folders::{service_backup_folder, upgrade_backup_folder};
 pub use keys::{AccessKeyFrom, BackupKeys, FileThere, backup_keys};
 pub use settings::{Problem, Settings};
 pub use source::{BackupOf, ServerHere, backup_of};
-pub use unfinished::{Settled, UnfinishedBackups};
+pub use unfinished::{Tidied, UnfinishedBackups};
 
 use kkt_clock::Time;
 use std::path::{Path, PathBuf};

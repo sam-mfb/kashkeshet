@@ -17,11 +17,20 @@ pub trait UnfinishedBackups: Backups {
     /// The partial backups in `folder` marked for `database`, in name
     /// order: what a start killed while it made its backup left. Only a
     /// folder a backup's partial name is on counts, and not a symlink. A
-    /// missing folder has none.
-    fn marked_partial(&self, folder: &Path, database: &Path) -> Result<Vec<PathBuf>, BackupError>;
+    /// missing folder has none. One whose mark cannot be read is an error
+    /// in its place, and does not hide the others.
+    fn marked_partial(
+        &self,
+        folder: &Path,
+        database: &Path,
+    ) -> Result<Vec<Result<PathBuf, BackupError>>, BackupError>;
     /// The finished backups in `folder` marked for `database`, in name
     /// order, found as the partial ones are.
-    fn marked(&self, folder: &Path, database: &Path) -> Result<Vec<PathBuf>, BackupError>;
+    fn marked(
+        &self,
+        folder: &Path,
+        database: &Path,
+    ) -> Result<Vec<Result<PathBuf, BackupError>>, BackupError>;
     /// Whether two finished backups hold the same database, byte for byte.
     fn same_database(&self, one: &Path, other: &Path) -> Result<bool, BackupError>;
     /// Takes the mark off a finished backup, which is then like any other.
@@ -31,58 +40,68 @@ pub trait UnfinishedBackups: Backups {
     /// what is left is a partial backup that is still marked.
     fn remove_marked(&self, backup: &Path) -> Result<(), BackupError>;
 
-    /// Before a start makes its own backup: removes the partial ones marked for
-    /// `database`, which are of no use, so that starts that are killed while
-    /// they make one leave at most one.
-    fn remove_partial(&self, folder: &Path, database: &Path) -> Result<Vec<PathBuf>, BackupError> {
-        let partial = self.marked_partial(folder, database)?;
-        for backup in &partial {
-            self.remove_marked(backup)?;
-        }
-        Ok(partial)
+    /// Before a start makes its own backup: removes the partial ones marked
+    /// for `database`, which are of no use, so that starts that are killed
+    /// while they make one leave at most one. One that cannot be removed
+    /// does not keep the others.
+    fn remove_partial(&self, folder: &Path, database: &Path) -> Result<Tidied, BackupError> {
+        Ok(Tidied::each(
+            self.marked_partial(folder, database)?,
+            |backup| self.remove_marked(backup).map(|()| true),
+        ))
     }
 
-    /// Once a start has its own finished backup, `new`: removes each earlier one
-    /// marked for `database` that holds exactly the same. One that differs may
-    /// be the only copy of what it holds, as after the person restored an older
-    /// backup, so it loses its mark and stays.
-    fn settle_marked(
+    /// Once a start has its own finished backup, `new`: removes each earlier
+    /// one marked for `database` that holds exactly the same. One that
+    /// differs may be the only copy of what it holds, as after the person
+    /// restored an older backup, so it stays, still marked, which keeps it
+    /// from being pruned.
+    fn remove_same(
         &self,
         folder: &Path,
         database: &Path,
         new: &Path,
-    ) -> Result<Settled, BackupError> {
-        let mut settled = Settled::default();
-        for earlier in self.marked(folder, database)? {
-            if earlier == new {
-                continue;
+    ) -> Result<Tidied, BackupError> {
+        Ok(Tidied::each(self.marked(folder, database)?, |earlier| {
+            if earlier == new || !self.same_database(earlier, new)? {
+                return Ok(false);
             }
-            if self.same_database(&earlier, new)? {
-                self.remove_marked(&earlier)?;
-                settled.removed.push(earlier);
-            } else {
-                self.unmark(&earlier)?;
-                settled.kept.push(earlier);
-            }
-        }
-        Ok(settled)
+            self.remove_marked(earlier).map(|()| true)
+        }))
     }
 
-    /// Once the database is up to date: takes the mark off every backup marked
-    /// for it, and returns them.
-    fn unmark_all(&self, folder: &Path, database: &Path) -> Result<Vec<PathBuf>, BackupError> {
-        let marked = self.marked(folder, database)?;
-        for backup in &marked {
-            self.unmark(backup)?;
-        }
-        Ok(marked)
+    /// Once the database is up to date and old backups are pruned: takes
+    /// the mark off every backup marked for it.
+    fn unmark_all(&self, folder: &Path, database: &Path) -> Result<Tidied, BackupError> {
+        Ok(Tidied::each(self.marked(folder, database)?, |backup| {
+            self.unmark(backup).map(|()| true)
+        }))
     }
 }
 
-/// What became of the backups earlier starts left marked.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Settled {
-    pub removed: Vec<PathBuf>,
-    /// No longer marked, and kept.
-    pub kept: Vec<PathBuf>,
+/// What was done to a folder's marked backups, and what could not be.
+#[derive(Debug, Default)]
+pub struct Tidied {
+    /// The backups removed, or unmarked, as was asked.
+    pub done: Vec<PathBuf>,
+    pub failed: Vec<BackupError>,
+}
+
+impl Tidied {
+    /// Does `one` to each of `marked`, going on past a failure. `one` says
+    /// whether it changed the backup.
+    fn each(
+        marked: Vec<Result<PathBuf, BackupError>>,
+        one: impl Fn(&Path) -> Result<bool, BackupError>,
+    ) -> Tidied {
+        let mut tidied = Tidied::default();
+        for backup in marked {
+            match backup.and_then(|backup| one(&backup).map(|done| (backup, done))) {
+                Ok((backup, true)) => tidied.done.push(backup),
+                Ok((_, false)) => {}
+                Err(e) => tidied.failed.push(e),
+            }
+        }
+        tidied
+    }
 }

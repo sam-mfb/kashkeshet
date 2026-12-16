@@ -67,14 +67,22 @@ impl<C> UnfinishedBackups for OsBackups<C>
 where
     C: Fn(&Path, &Path) -> Result<(), CopyError>,
 {
-    fn marked_partial(&self, folder: &Path, database: &Path) -> Result<Vec<PathBuf>, BackupError> {
+    fn marked_partial(
+        &self,
+        folder: &Path,
+        database: &Path,
+    ) -> Result<Vec<Result<PathBuf, BackupError>>, BackupError> {
         let names = kkt_backup::partial_names(names_in(folder)?);
-        marked_among(folder, names, database)
+        Ok(marked_among(folder, names, database))
     }
 
-    fn marked(&self, folder: &Path, database: &Path) -> Result<Vec<PathBuf>, BackupError> {
+    fn marked(
+        &self,
+        folder: &Path,
+        database: &Path,
+    ) -> Result<Vec<Result<PathBuf, BackupError>>, BackupError> {
         let names = kkt_backup::old_names(names_in(folder)?, 0);
-        marked_among(folder, names, database)
+        Ok(marked_among(folder, names, database))
     }
 
     fn same_database(&self, one: &Path, other: &Path) -> Result<bool, BackupError> {
@@ -136,31 +144,42 @@ where
     }
 }
 
-/// The backups of `names` in `folder` that are folders, not symlinks to
-/// one, and whose mark names `database`.
+/// The backups of `names` in `folder` whose mark names `database`, and an
+/// error for each whose mark cannot be read.
 fn marked_among(
     folder: &Path,
     names: Vec<String>,
     database: &Path,
-) -> Result<Vec<PathBuf>, BackupError> {
-    let mut marked = Vec::new();
-    for name in names {
-        let backup = folder.join(name);
-        let is_dir = std::fs::symlink_metadata(&backup)
-            .map_err(|e| BackupError::file(FileAction::List, folder, e))?
-            .is_dir();
-        let mark = backup.join(UNFINISHED_FILE);
-        if is_dir
-            && match std::fs::read(&mark) {
-                Ok(holds) => holds == database.as_os_str().as_encoded_bytes(),
-                Err(e) if e.kind() == ErrorKind::NotFound => false,
-                Err(e) => return Err(BackupError::file(FileAction::Read, mark, e)),
+) -> Vec<Result<PathBuf, BackupError>> {
+    let named = |holds: &[u8]| holds == database.as_os_str().as_encoded_bytes();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let backup = folder.join(name);
+            match mark(&backup) {
+                Ok(Some(holds)) if named(&holds) => Some(Ok(backup)),
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
             }
-        {
-            marked.push(backup);
-        }
+        })
+        .collect()
+}
+
+/// What the mark in `backup` holds, if `backup` is a folder, not a symlink
+/// to one, and has a mark.
+fn mark(backup: &Path) -> Result<Option<Vec<u8>>, BackupError> {
+    let is_dir = std::fs::symlink_metadata(backup)
+        .map_err(|e| BackupError::file(FileAction::Read, backup, e))?
+        .is_dir();
+    if !is_dir {
+        return Ok(None);
     }
-    Ok(marked)
+    let mark = backup.join(UNFINISHED_FILE);
+    match std::fs::read(&mark) {
+        Ok(holds) => Ok(Some(holds)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(BackupError::file(FileAction::Read, mark, e)),
+    }
 }
 
 /// Why the database copy failed.
@@ -276,8 +295,20 @@ fn names_in(folder: &Path) -> Result<Vec<String>, BackupError> {
     Ok(names)
 }
 
+/// Marked backups are neither counted nor removed, whichever database they
+/// are for: an upgrade may be using one now, or may have left the only copy
+/// of something in it.
 fn prune(folder: &Path, keep: usize) -> Result<Vec<PathBuf>, BackupError> {
-    let paths = backup_paths(folder, keep)?;
+    let mut unmarked = Vec::new();
+    for name in kkt_backup::old_names(names_in(folder)?, 0) {
+        if mark(&folder.join(&name))?.is_none() {
+            unmarked.push(name);
+        }
+    }
+    let paths: Vec<_> = kkt_backup::old_names(unmarked, keep)
+        .into_iter()
+        .map(|name| folder.join(name))
+        .collect();
     for path in &paths {
         std::fs::remove_dir_all(path)
             .map_err(|e| BackupError::file(FileAction::Remove, path, e))?;

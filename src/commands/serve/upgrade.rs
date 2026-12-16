@@ -9,7 +9,7 @@
 
 use super::ServeError;
 use crate::machine::database::{self, Locked, PendingUpgrade};
-use kkt_backup::{self as backup, BackupError, Backups, UnfinishedBackups};
+use kkt_backup::{self as backup, BackupError, Backups, Tidied, UnfinishedBackups};
 use kkt_backup_os::OsBackups;
 use kkt_clock::Clock;
 use kkt_db_sqlite::UpgradeError;
@@ -30,11 +30,11 @@ pub(super) async fn open(path: &Path, keep: usize, clock: &dyn Clock) -> Result<
     // Most starts need no upgrade, and so not the lock one takes.
     let upgraded = match database::pending_upgrade(path)? {
         Some(found) => upgrade(path, found, clock).await?,
-        None => false,
+        None => None,
     };
     let db = database::open(path)?;
     let folder = backup::upgrade_backup_folder(path)?;
-    if let Err(e) = keep_backups(path, &folder, upgraded.then_some(keep)) {
+    if let Err(e) = keep_backups(path, &folder, upgraded.as_deref(), keep) {
         log(
             Level::Warn,
             format_args!("could not tidy the backups made before upgrades: {e}"),
@@ -43,13 +43,14 @@ pub(super) async fn open(path: &Path, keep: usize, clock: &dyn Clock) -> Result<
     Ok(db)
 }
 
-/// Backs the database up and upgrades it; whether it still needed that once
-/// it was locked. `found` is the upgrade it needed before.
+/// Backs the database up and upgrades it, and returns the backup; or `None`
+/// if it no longer needed that once it was locked. `found` is the upgrade it
+/// needed before.
 async fn upgrade(
     path: &Path,
     found: PendingUpgrade,
     clock: &dyn Clock,
-) -> Result<bool, ServeError> {
+) -> Result<Option<PathBuf>, ServeError> {
     let locked = match database::lock_for_upgrade(path) {
         Ok(locked) => locked,
         Err(source) => {
@@ -62,7 +63,7 @@ async fn upgrade(
     };
     // Another start may have upgraded it in between.
     let Some(pending) = locked.pending_upgrade()? else {
-        return Ok(false);
+        return Ok(None);
     };
     warn_if_space_is_short(path);
     let own = back_up(path, &locked, &pending, clock)?;
@@ -80,18 +81,20 @@ async fn upgrade(
         Level::Info,
         format_args!("upgraded the database to {}", pending.to),
     );
-    Ok(true)
+    Ok(Some(own.backup))
 }
 
 /// This start's own backup, and the task that records its highest message.
 struct Own {
     backup: PathBuf,
+    /// Whether it took the place of an earlier start's, which held the same.
+    replaced: bool,
     recorded: JoinHandle<()>,
 }
 
 /// Backs the locked database up beside it, marked as made before an upgrade
-/// that has not succeeded, and settles what earlier starts left marked for
-/// this database. Only the database: an upgrade changes nothing else, and a
+/// that has not succeeded, in place of any earlier start's that holds the
+/// same. Only the database: an upgrade changes nothing else, and a
 /// copy of the key in the data folder would be one more place it could leak
 /// from.
 fn back_up(
@@ -109,10 +112,10 @@ fn back_up(
     let database = named(path).map_err(failed)?;
     // Before the new backup, so that what killed starts leave cannot add up.
     match BACKUPS.remove_partial(&folder, &database) {
-        Ok(removed) => log_removed("unfinished backup", &removed),
+        Ok(tidied) => log_tidied("removed the unfinished backup", tidied),
         Err(e) => log(
             Level::Warn,
-            format_args!("could not remove an unfinished backup: {e}"),
+            format_args!("could not look for unfinished backups: {e}"),
         ),
     }
     let contents = backup::Contents {
@@ -139,24 +142,34 @@ fn back_up(
     );
     // This start has its backup now, so an earlier one left behind only
     // takes space.
-    match BACKUPS.settle_marked(&folder, &database, &written) {
-        Ok(settled) => log_removed("backup of an unfinished upgrade", &settled.removed),
-        Err(e) => log(
-            Level::Warn,
-            format_args!("could not tidy the backups of unfinished upgrades: {e}"),
-        ),
-    }
+    let replaced = match BACKUPS.remove_same(&folder, &database, &written) {
+        Ok(tidied) => {
+            let any = !tidied.done.is_empty();
+            log_tidied("removed the backup of an unfinished upgrade", tidied);
+            any
+        }
+        Err(e) => {
+            log(
+                Level::Warn,
+                format_args!("could not look for the backups of unfinished upgrades: {e}"),
+            );
+            false
+        }
+    };
     Ok(Own {
+        replaced,
         recorded: record_highest(written.clone()),
         backup: written,
     })
 }
 
 /// What a failed upgrade is told as. A database that is unchanged does not
-/// need this start's backup, which goes; after any other failure it stays.
+/// need this start's backup, which goes, unless it took the place of one
+/// that was there before this start. After any other failure it stays.
 async fn failed(own: Own, upgrade: PendingUpgrade, source: UpgradeError) -> ServeError {
     let mut kept = Some(own.backup);
     if source.unchanged()
+        && !own.replaced
         && let Some(backup) = &kept
     {
         // The task writes into the backup's folder.
@@ -183,14 +196,27 @@ async fn failed(own: Own, upgrade: PendingUpgrade, source: UpgradeError) -> Serv
 }
 
 /// Once the database at `path` is open and up to date: its backups are like
-/// any others, and after an upgrade the oldest past `prune_to` go.
-fn keep_backups(path: &Path, folder: &Path, prune_to: Option<usize>) -> Result<(), BackupError> {
-    BACKUPS.unmark_all(folder, &named(path)?)?;
-    if let Some(keep) = prune_to {
-        let removed = BACKUPS.prune(folder, keep)?;
-        log_removed("old backup", &removed);
+/// any others. After an upgrade, which made `own`, the oldest past `keep`
+/// go first, while the marks of earlier starts still protect theirs: such a
+/// backup may hold what the database no longer does.
+fn keep_backups(
+    path: &Path,
+    folder: &Path,
+    own: Option<&Path>,
+    keep: usize,
+) -> Result<(), BackupError> {
+    let pruned = match own {
+        Some(own) => BACKUPS
+            .unmark(own)
+            .and_then(|()| BACKUPS.prune(folder, keep))
+            .map(|removed| log_removed("removed the old backup", &removed)),
+        None => Ok(()),
+    };
+    let unmarked = BACKUPS.unmark_all(folder, &named(path)?)?;
+    for e in unmarked.failed {
+        log_failed(&e);
     }
-    Ok(())
+    pruned
 }
 
 /// Records the highest message ID in a finished backup. Only metadata: the
@@ -257,13 +283,24 @@ fn space_short(held: u64, free: u64) -> Option<u64> {
     (free < needed).then_some(needed)
 }
 
-fn log_removed(what: &str, removed: &[PathBuf]) {
-    for path in removed {
-        log(
-            Level::Info,
-            format_args!("removed the {what} {}", path.display()),
-        );
+fn log_tidied(did: &str, tidied: Tidied) {
+    log_removed(did, &tidied.done);
+    for e in tidied.failed {
+        log_failed(&e);
     }
+}
+
+fn log_removed(did: &str, backups: &[PathBuf]) {
+    for path in backups {
+        log(Level::Info, format_args!("{did} {}", path.display()));
+    }
+}
+
+fn log_failed(e: &BackupError) {
+    log(
+        Level::Warn,
+        format_args!("could not tidy a backup of an unfinished upgrade: {e}"),
+    );
 }
 
 fn log(level: Level, said: Arguments<'_>) {
@@ -289,13 +326,14 @@ mod tests {
 
     /// The error a start ends with when its upgrade fails as `source`, and
     /// whether its backup is still there.
-    async fn after(test: &str, source: UpgradeError) -> (String, bool) {
+    async fn after(test: &str, replaced: bool, source: UpgradeError) -> (String, bool) {
         let dir = scratch::Dir::new(&format!("serve-upgrade-{test}"));
         let backup = dir.join("kkt-20261216T000000.000Z-v2.0.0");
         std::fs::create_dir(&backup).expect("a backup");
         std::fs::write(backup.join(backup::DATABASE_FILE), "pages").expect("its database");
         let own = Own {
             backup: backup.clone(),
+            replaced,
             recorded: tokio::task::spawn_blocking(|| ()),
         };
         let said = failed(own, pending(), source).await.to_string();
@@ -311,6 +349,7 @@ mod tests {
     async fn only_an_unchanged_database_loses_this_starts_backup() {
         let (said, kept) = after(
             "unchanged",
+            false,
             UpgradeError::NotChanged {
                 step: UpgradeStep::Upgrade,
                 source: step_failed(),
@@ -322,12 +361,20 @@ mod tests {
         assert!(said.contains("a check failed"), "{said}");
         assert!(said.ends_with("the previous version of kkt still opens the database"));
 
-        let (said, kept) = after("upgraded", UpgradeError::Upgraded(step_failed())).await;
+        let (said, kept) = after("upgraded", false, UpgradeError::Upgraded(step_failed())).await;
         assert!(kept);
         assert!(said.contains("the database was upgraded"), "{said}");
         assert!(!said.contains("previous version"), "{said}");
 
-        let (_, kept) = after("unfinished", UpgradeError::Unfinished(step_failed())).await;
+        let (_, kept) = after("unfinished", false, UpgradeError::Unfinished(step_failed())).await;
+        assert!(kept);
+
+        // It took the place of an earlier start's, which must not be lost.
+        let source = UpgradeError::NotChanged {
+            step: UpgradeStep::Upgrade,
+            source: step_failed(),
+        };
+        let (_, kept) = after("replaced", true, source).await;
         assert!(kept);
     }
 
