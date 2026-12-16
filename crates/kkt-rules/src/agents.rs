@@ -129,7 +129,7 @@ impl Rules {
                 };
                 store.insert_agent(swarm, &UserId::main(), &NewAgentRecord {
                     name: handle.clone(),
-                    token_hash: hash,
+                    token_hash: Some(hash),
                     recovery_hash: Some(recovery_hash),
                     created_at: now.clone(),
                     last_seen: Some(now.clone()),

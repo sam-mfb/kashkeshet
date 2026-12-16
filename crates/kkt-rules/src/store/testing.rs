@@ -271,7 +271,7 @@ fn seed(store: &Writer<'_>, swarm: &SwarmId, tag: &str, run_id: i64) -> StoreRes
             &UserId::main(),
             &NewAgentRecord {
                 name: name.clone(),
-                token_hash: format!("token of {name}").into_bytes(),
+                token_hash: Some(format!("token of {name}").into_bytes()),
                 recovery_hash: Some(format!("code of {name}").into_bytes()),
                 created_at: AT.into(),
                 last_seen: Some(AT.into()),
