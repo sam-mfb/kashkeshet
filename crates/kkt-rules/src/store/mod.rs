@@ -24,6 +24,7 @@
 //! together, or not at all. [`schema`] gives the core's tables as kkt-db
 //! migrations, to open a database with.
 
+mod by_org;
 mod queries;
 mod schema;
 
@@ -35,7 +36,7 @@ mod reads;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use schema::{CORE, legacy, schema};
+pub use schema::{CORE, legacy, plan, schema};
 
 use crate::ServerRunInfo;
 use kkt_api_agent::{ActivityRow, Message, SearchHit, ServerAnnouncement, SwarmId};

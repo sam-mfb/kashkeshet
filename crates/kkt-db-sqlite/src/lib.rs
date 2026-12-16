@@ -19,6 +19,8 @@ mod adopt;
 mod conn;
 mod ddl;
 mod open;
+mod partition;
+mod replacement;
 mod sql;
 
 #[cfg(test)]

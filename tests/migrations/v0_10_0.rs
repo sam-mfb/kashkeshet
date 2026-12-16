@@ -95,7 +95,7 @@ fn hash(secret: &str) -> String {
 /// pinned to an older version, the announcement's versions, messages from
 /// before runs were recorded and from the operator, and message IDs with
 /// gaps, as deleted rows and failed inserts leave them.
-fn make(path: &Path) {
+pub(super) fn make(path: &Path) {
     let conn = Connection::open(path).expect("open the 0.10.0 database");
     conn.pragma_update(None, "foreign_keys", "OFF")
         .expect("foreign keys off, as the upgrader runs migrations");
@@ -223,6 +223,10 @@ fn probes() -> Probes {
     Probes {
         agents: AGENTS.iter().map(|a| a.to_string()).collect(),
         channels: CHANNELS.iter().map(|c| c.to_string()).collect(),
+        general_channel: "ch_general".into(),
+        closed_channel: "ch_closed".into(),
+        hidden_channel: "ch_hidden".into(),
+        search_window: ("2026-10-01T00:00:00Z".into(), "2026-11-01T00:00:00Z".into()),
         message_ids: MESSAGE_IDS.to_vec(),
         tokens: owned(&TOKENS),
         recovery: owned(&RECOVERY),

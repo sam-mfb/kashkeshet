@@ -37,12 +37,13 @@ fn sql_type(ty: ColumnType) -> &'static str {
 }
 
 /// A trigger body that refuses the change as a `kind` of constraint.
-fn raise(kind: &str, table: &str, column: Option<&str>) -> String {
+pub(crate) fn raise(kind: &str, table: &str, column: Option<&str>) -> String {
     let at = match column {
         Some(c) => format!("{table}.{c}"),
         None => table.to_string(),
     };
-    format!("BEGIN SELECT RAISE(ABORT, 'kkt-db: {kind} {at}'); END")
+    let message = literal(&format!("kkt-db: {kind} {at}").into());
+    format!("BEGIN SELECT RAISE(ABORT, {message}); END")
 }
 
 /// A column's definition. `added` is for `ALTER TABLE … ADD COLUMN`, which
@@ -72,6 +73,10 @@ fn column_definition(column: &Column, added: bool) -> String {
     text
 }
 
+pub(crate) fn reference_trigger_name(table: &str, column: &str, event: &str) -> String {
+    q(&format!("kkt_{table}_{column}_reference_{event}"))
+}
+
 /// The triggers that keep a reference with an exception value, which
 /// SQLite's `REFERENCES` cannot express.
 fn reference_triggers(table: &str, column: &Column) -> Vec<String> {
@@ -85,7 +90,7 @@ fn reference_triggers(table: &str, column: &Column) -> Vec<String> {
     };
     let (c, t, p, k) = (q(column.name), q(table), q(parent), q(key));
     let except = literal(except);
-    let name = |what: &str| q(&format!("kkt_{table}_{}_reference_{what}", column.name));
+    let name = |what: &str| reference_trigger_name(table, column.name, what);
     let names_no_row = |new: &str| {
         format!(
             "{new}.{c} IS NOT NULL AND {new}.{c} IS NOT {except} AND NOT EXISTS (SELECT 1 FROM {p} WHERE {k} = {new}.{c})"
@@ -228,6 +233,10 @@ pub(crate) fn add_column(table: &str, column: &Column) -> Vec<String> {
     statements
 }
 
+pub(crate) fn unique_index(table: &str, name: &str, columns: &[&str]) -> String {
+    index(table, name, columns, true)
+}
+
 pub(crate) fn add_index(table: &str, name: &str, columns: &[&str]) -> String {
     index(table, name, columns, false)
 }
@@ -253,8 +262,12 @@ pub(crate) fn breaking(table: &str, constraint: &Constraint) -> Option<String> {
 /// whole (the `ascii` tokenizer splits only at ASCII punctuation and
 /// spaces, which words never hold), keeping no copy of the text.
 pub(crate) fn add_search(table: &str) -> String {
+    fts_index(&search_table(table))
+}
+
+pub(crate) fn fts_index(index: &str) -> String {
     format!(
         "CREATE VIRTUAL TABLE {} USING fts5(words, tokenize = 'ascii', content = '', contentless_delete = 1)",
-        q(&search_table(table))
+        q(index)
     )
 }
