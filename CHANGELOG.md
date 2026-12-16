@@ -18,13 +18,14 @@ the section for `X.Y.Z`.
   Keep them stopped until the upgrade finishes. On the first start, kkt
   backs up the database and upgrades a copy. It checks the copy before
   replacing the database. The server starts answering once the upgrade is done.
-- **Allow time and disk space for the upgrade.** On generated 1.1.0 databases,
-  migrating the copy took about 4 seconds for 100,000 messages, 12 seconds
-  for 300,000, and 39 seconds for a million. A server with a million messages
-  can take a minute or more to start, including the backup and file copies.
-  Allow about 2.4 times the combined size of the database file and its WAL
-  in free space. Use a filesystem that supports `flock` and leave the
-  database's `.guard` file in place. [Backup and upgrade guide](docs/backup.md#before-an-upgrade)
+- **Allow time and disk space for the upgrade.** On Linux ARM64 with
+  generated 1.1.0 databases, the server was ready in about 4 seconds for
+  100,000 messages, 12 seconds for 300,000, and 40 seconds for a million.
+  These times include the backup and the migration. A million-message
+  upgrade can take a minute or more on other systems. Allow about 2.4
+  times the combined size of the database file and its WAL in free space.
+  Use a filesystem that supports `flock` and leave the database's
+  `.guard` file in place. [Backup and upgrade guide](docs/backup.md#before-an-upgrade)
 - **Going back to 1.1.0.** If startup reports that it left the database
   unchanged, stop the server and start 1.1.0 with the existing database.
   If the database was upgraded, or you cannot tell whether it changed,

@@ -169,7 +169,7 @@ latest message instead (see [Waiting](waiting.md)).
 ## Returning to 1.1.0
 
 Stop the server before switching versions. If the upgrade log says the
-database was unchanged, reinstall the [1.1.0 binary](releases.md#installing)
+database was unchanged, reinstall the [1.1.0 binary](releases.md#installing-110)
 and start it with the existing database. If the failed attempt made a
 migration backup, the server removes it unless it replaced an identical
 earlier backup.

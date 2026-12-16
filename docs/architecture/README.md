@@ -4,9 +4,9 @@
 ([sharsheret](https://github.com/sam-mfb/sharsheret)). sst reads one build of
 the four programs, `kkt` (package `kashkeshet`), `kkt-keymode`,
 `kkt-fake-product` and `kkt-webapp-preview`. It records what each crate
-exposes, who uses it, and the routes values take between crates. Claude Code
-then judges what each crate is for and what each connection means, citing
-the code for every answer. Open the map in a browser and follow an arrow down
+exposes, who uses it, and the routes values take between crates. The map
+records judgments about the crates and their connections with source
+evidence. Open the map in a browser and follow an arrow down
 to the evidence behind it. Each piece of evidence says what it shows. When it
 has a place in the source, the page also gives the file, relative to the
 repository root, and a range of byte offsets in it
@@ -69,8 +69,15 @@ records kkt's commit, but not sst's.
 
 | kkt-map.toml made at | sharsheret commit |
 |---|---|
+| e8014cd1 (2.0.0-rc.1) | d40c610 |
 | 0ed5653d (`next`, after 1.1.0) | d40c610 |
 | 8bc805dc (`next`) | ce20f5d |
+
+The 2.0.0 candidate map uses `concerns.json` for crate judgments and
+carries earlier route judgments forward where the source evidence still
+matches. The refresh reviews new direct uses and implementations. It
+keeps the remaining value flows visible for review. Declaration locations
+for generated files outside the checkout are omitted.
 
 ## Layers and kinds
 
