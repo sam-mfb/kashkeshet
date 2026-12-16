@@ -20,6 +20,13 @@ set -eu
 printf '%s\\n' "$*" >> "$CALLS"
 case "$1 $2" in
   'pull --platform')
+    if [[ "$4" == public.ecr.aws/* ]]; then
+      if (( MIRROR_FAILS )); then
+        echo 'Public ECR pull refused' >&2
+        exit 1
+      fi
+      exit 0
+    fi
     count=$(grep -Fxc "pull --platform $3 $4" "$CALLS")
     if (( count <= REFUSALS )); then
       echo '429 Too Many Requests' >&2
@@ -28,6 +35,8 @@ case "$1 $2" in
     ;;
   'image save')
     cat "$LAYOUT"
+    ;;
+  'image tag')
     ;;
   *)
     exit 99
@@ -40,7 +49,7 @@ printf 'sleep %s\\n' "$1" >> "$CALLS"
 """
 
 
-def fetch(refusals):
+def fetch(refusals, *, mirror_fails=False):
     SCRATCH.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="docker-bases-", dir=SCRATCH) as directory:
         work = Path(directory)
@@ -63,6 +72,7 @@ def fetch(refusals):
             "CALLS": str(calls),
             "LAYOUT": str(archive),
             "REFUSALS": str(refusals),
+            "MIRROR_FAILS": str(int(mirror_fails)),
         }
         result = subprocess.run(
             ["bash", str(SCRIPT), PLATFORM, str(work / "bases")],
@@ -79,6 +89,20 @@ def save(image):
     return ["image", "save", "--platform", PLATFORM, image]
 
 
+def mirror(image):
+    return f"public.ecr.aws/docker/library/{image}"
+
+
+DEBIAN_PIN = mirror(
+    "debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
+)
+
+
+def retries(image):
+    first = pull(image)
+    return [first, ["sleep", "15"], first, ["sleep", "30"], first, ["sleep", "60"], first]
+
+
 class PrepareDockerBases(unittest.TestCase):
     def test_recovers_after_two_refusals(self):
         result, calls = fetch(refusals=2)
@@ -88,20 +112,36 @@ class PrepareDockerBases(unittest.TestCase):
             first, ["sleep", "15"], first, ["sleep", "30"], first, save(BASES[0]),
         ])
         self.assertEqual(result.stderr.count("429 Too Many Requests"), 2 * len(BASES))
+        self.assertIn(f"Using Docker Hub for {BASES[0]}.", result.stderr)
 
-    def test_fails_after_four_refusals(self):
+    def test_uses_the_pinned_public_mirror_after_four_refusals(self):
         result, calls = fetch(refusals=4)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for i, image in enumerate(BASES):
+            batch = calls[10 * i:10 * (i + 1)]
+            self.assertEqual(batch[:7], retries(image))
+            pinned = batch[7][-1]
+            self.assertRegex(pinned, rf"^{mirror(image.split(':')[0])}@sha256:[0-9a-f]{{64}}$")
+            self.assertEqual(batch[7:], [
+                pull(pinned), ["image", "tag", pinned, mirror(image)], save(mirror(image)),
+            ])
+            self.assertIn(f"Using {pinned} for {image}.", result.stderr)
+        self.assertEqual(calls[7], pull(DEBIAN_PIN))
+        self.assertEqual(len(calls), 10 * len(BASES))
+        contexts = result.stdout.splitlines()
+        self.assertEqual([line.split("=", 1)[0] for line in contexts], BASES)
+
+    def test_fails_when_both_sources_refuse(self):
+        result, calls = fetch(refusals=4, mirror_fails=True)
         self.assertEqual(result.returncode, 1)
-        first = pull(BASES[0])
-        self.assertEqual(calls, [
-            first, ["sleep", "15"], first, ["sleep", "30"], first, ["sleep", "60"], first,
-        ])
+        self.assertEqual(calls, [*retries(BASES[0]), pull(DEBIAN_PIN)])
         self.assertEqual(result.stdout, "")
+        self.assertIn(f"The fallback at {DEBIAN_PIN} also failed.", result.stderr)
         self.assertIn(
-            f"Docker Hub did not provide {BASES[0]} ({PLATFORM}) after four attempts.",
+            f"Could not fetch {BASES[0]} ({PLATFORM}). Docker Hub failed after four attempts.",
             result.stderr,
         )
-        self.assertIn("The registry or network failed before the code was built.", result.stderr)
+        self.assertIn("The base image fetch failed before the code was built.", result.stderr)
         self.assertIn("Rerun this job later.", result.stderr)
 
     def test_fetches_and_exports_the_bases_from_the_dockerfile(self):
