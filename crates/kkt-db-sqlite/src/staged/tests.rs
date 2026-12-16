@@ -9,7 +9,9 @@ mod fixtures;
 use super::{Point, SETTLE_TRIES, StepError, UpgradeError, UpgradeStep, staging_path, upgrade_at};
 use crate::guard::{Guard, Locking, guard_path};
 use crate::{SqlitePlace, copy_database};
-use fixtures::{Backup, Database, IN_LOG, IN_MAIN, WRITERS, injected, move_notes, sets};
+use fixtures::{
+    Backup, Database, IN_LOG, IN_MAIN, WRITERS, injected, move_notes, plans_moving, plans_now, sets,
+};
 use kkt_db::DbError;
 use rusqlite::Connection;
 use std::fs::TryLockError;
@@ -375,10 +377,11 @@ fn a_database_named_by_a_symlink_is_upgraded_where_it_is() {
 #[test]
 fn every_open_keeps_an_upgrade_out_until_it_is_closed() {
     type Open = fn(&SqlitePlace) -> Result<std::sync::Arc<dyn kkt_db::Backend>, DbError>;
-    let opens: [(&str, Open); 3] = [
+    let opens: [(&str, Open); 4] = [
         ("open", |place| place.open(&sets())),
         ("read-only", |place| place.open_read_only(&sets())),
         ("snapshot", |place| place.open_snapshot(&sets())),
+        ("plans", |place| place.open_plans(&plans_now())),
     ];
     for (name, open) in opens {
         let db = Database::new(&format!("holds-{name}"));
@@ -420,6 +423,7 @@ fn a_read_makes_no_guard() {
     let copy = db.path.with_file_name("copy.db");
     copy_database(&db.path, &copy, Duration::ZERO).expect("a backup");
     db.place().pending(&sets()).expect("pending");
+    db.place().pending_plans(&plans_now()).expect("pending");
     db.place().adoption().expect("adoption");
     assert!(!guard_path(&db.path).exists(), "a guard beside the source");
 
@@ -910,6 +914,82 @@ fn a_place_upgrades_itself_through_its_copy() {
         .expect("upgrade");
 
     drop(db.place().open(&sets()).expect("open the upgraded file"));
+    db.assert_upgraded();
+}
+
+/// A checked migration on the copy: the original moves to the new tables
+/// whole, or keeps the old ones when a check fails.
+#[test]
+fn checked_migrations_run_on_the_copy() {
+    let db = Database::new("plans");
+    let plans = plans_moving(|_| Ok(()));
+    let failing = plans_moving(|_| Err(DbError::Backend("a note was not moved".into())));
+
+    let err = db
+        .place()
+        .upgrade_staged(|copy| copy.migrate_plans(&failing).map(drop))
+        .expect_err("the check fails");
+    assert!(
+        matches!(&err, UpgradeError::NotChanged { step, .. } if *step == UpgradeStep::Upgrade),
+        "{err}"
+    );
+    assert!(err.to_string().contains("a note was not moved"), "{err}");
+    db.assert_whole_and_old();
+    assert_eq!(db.place().pending_plans(&plans).expect("pending").len(), 1);
+
+    db.place()
+        .upgrade_staged(|copy| copy.migrate_plans(&plans).map(drop))
+        .expect("upgrade");
+    drop(db.place().open_plans(&plans).expect("open"));
+    db.assert_upgraded();
+}
+
+/// Asking what is pending clears away what the kill left, and then the
+/// upgrade can be made again.
+#[test]
+fn checked_migrations_killed_on_the_copy_can_be_run_again() {
+    let plans = plans_moving(|_| Ok(()));
+    let points = STAGE.into_iter().chain(PUBLISH).map(|p| format!("{p:?}"));
+    for point in points.chain([fixtures::IN_TRANSACTION.to_string()]) {
+        let db = Database::new(&format!("plans-kill-{point}"));
+        let status = db.plans_killed_at(&point);
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{point}");
+        assert!(staging_path(&db.path).exists(), "{point}");
+
+        let pending = db.place().pending_plans(&plans).expect("pending");
+
+        assert!(!staging_path(&db.path).exists(), "{point}");
+        let published = PUBLISH.iter().any(|p| format!("{p:?}") == point);
+        assert_eq!(pending.is_empty(), published, "{point}");
+        if !published {
+            db.assert_old();
+            db.place()
+                .upgrade_staged(|copy| copy.migrate_plans(&plans).map(drop))
+                .expect("upgrade");
+        }
+        drop(db.place().open_plans(&plans).expect("open"));
+        db.assert_upgraded();
+    }
+}
+
+#[test]
+fn plans_are_kept_out_during_an_upgrade() {
+    let db = Database::new("plans-during");
+    let upgrading = db.upgrade_paused_at(Point::Copied);
+    let place = db.place();
+
+    for refused in [
+        place.pending_plans(&plans_now()).map(drop),
+        place.migrate_plans(&plans_now()).map(drop),
+        place.open_plans(&plans_now()).map(drop),
+    ] {
+        assert!(
+            matches!(&refused, Err(DbError::Backend(m)) if m.contains("is upgrading this database")),
+            "{refused:?}"
+        );
+    }
+
+    assert_eq!(upgrading.resume(), "upgraded");
     db.assert_upgraded();
 }
 

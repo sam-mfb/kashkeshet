@@ -4,7 +4,9 @@
 use super::super::{Point, StepError, beside, staging_path, upgrade_at};
 use crate::guard::{Guard, IfMissing, Locking};
 use crate::{Options, SqlitePlace};
-use kkt_db::{Column, DbError, Set, Step, Table};
+use kkt_db::{
+    CheckedMigration, Column, DbError, Insert, Migration, Pair, Plan, Select, Set, Step, Table,
+};
 use rusqlite::Connection;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -43,15 +45,54 @@ pub fn options() -> Options {
     }
 }
 
+fn notes_table(name: &'static str) -> Step {
+    Step::AddTable(Table::new(
+        name,
+        vec![Column::key("id"), Column::text("text")],
+        vec!["id"],
+    ))
+}
+
 pub fn sets() -> [Set; 1] {
     [Set {
         name: "notes",
-        migrations: vec![vec![Step::AddTable(Table::new(
-            "notes",
-            vec![Column::key("id"), Column::text("text")],
-            vec!["id"],
-        ))]],
+        migrations: vec![vec![notes_table("notes")]],
     }]
+}
+
+/// `sets` as a plan: a database at its version needs nothing.
+pub fn plans_now() -> [Plan; 1] {
+    [Plan {
+        name: "notes",
+        migrations: vec![Migration::Ordinary(vec![notes_table("notes")])],
+    }]
+}
+
+/// What [`move_notes`] does, as a checked migration. `check` is called
+/// with the transaction open, before the old table goes.
+pub fn plans_moving(check: fn(&kkt_db::ReadOnly<'_>) -> Result<(), DbError>) -> [Plan; 1] {
+    let [mut plan] = plans_now();
+    plan.migrations.push(Migration::Checked(CheckedMigration {
+        steps: vec![notes_table("notes_v2")],
+        checked: vec![],
+        pairs: vec![Pair {
+            old: "notes",
+            new: "notes_v2",
+            carry_key: true,
+            copy: |c| {
+                for row in c.select(&Select::columns("notes", &["id", "text"]))? {
+                    c.insert(
+                        &Insert::new("notes_v2")
+                            .value("id", row.get::<i64>(0)?)
+                            .value("text", row.get::<String>(1)?),
+                    )?;
+                }
+                Ok(())
+            },
+            check,
+        }],
+    }));
+    [plan]
 }
 
 pub fn injected() -> StepError {
@@ -361,7 +402,16 @@ impl Database {
 
     /// Runs an upgrade in a child that is killed at the point of this name.
     pub fn upgrade_killed_at(&self, point: &str) -> ExitStatus {
-        let mut child = self.child("upgrade");
+        self.killed_at("upgrade", point)
+    }
+
+    /// The same, with `migrate_plans` as the upgrade.
+    pub fn plans_killed_at(&self, point: &str) -> ExitStatus {
+        self.killed_at("upgrade-plans", point)
+    }
+
+    fn killed_at(&self, role: &str, point: &str) -> ExitStatus {
+        let mut child = self.child(role);
         child.env(KILL, point);
         ended(child)
     }
@@ -525,6 +575,22 @@ pub fn run_child() {
         Ok(())
     };
     match role.as_str() {
+        "upgrade-plans" => {
+            // The check is a plain function, so it cannot be told when.
+            let plans = if kill.as_deref() == Some(IN_TRANSACTION) {
+                plans_moving(|_| die())
+            } else {
+                plans_moving(|_| Ok(()))
+            };
+            let place = SqlitePlace::new(&db, options());
+            upgrade_at(
+                &db,
+                Locking::SYSTEM,
+                |copy| place.at(copy).migrate_plans(&plans).map(drop),
+                &mut at,
+            )
+            .expect("upgrade");
+        }
         "upgrade" => {
             let inside = || {
                 if kill.as_deref() == Some(IN_TRANSACTION) {

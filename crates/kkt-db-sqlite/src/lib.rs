@@ -27,6 +27,8 @@ mod ddl;
 mod guard;
 mod locks;
 mod open;
+mod partition;
+mod replacement;
 mod sql;
 mod staged;
 
