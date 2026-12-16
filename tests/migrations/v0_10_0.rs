@@ -404,6 +404,85 @@ async fn a_next_database_with_swarms_is_adopted_too() {
     assert_eq!(shape(&path), new_shape("next-22-new"));
 }
 
+/// Upgraded on a copy, the 0.10.0 database ends as it does when it is
+/// opened, with what was committed only in its log; and an upgrade that
+/// fails after the copy was adopted leaves the 0.10.0 database as SQLite
+/// alone leaves it when a program opens and closes it: nothing is adopted
+/// or migrated in place.
+#[tokio::test]
+async fn a_v0_10_0_database_upgrades_on_a_copy() {
+    use kkt_db_sqlite::{Options, SqlitePlace, UpgradeError};
+    let dir = temp_dir("v0_10_0-staged");
+    let (made, path) = (dir.join("made.db"), dir.join("v0_10_0.db"));
+    make(&made);
+    let files = |of: &Path| ["", "-wal"].map(|s| PathBuf::from(format!("{}{s}", of.display())));
+    {
+        // Copied while its program has it open, so the last commit is only
+        // in the log, as it is when a server is killed.
+        let conn = Connection::open(&made).expect("open");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             UPDATE agents SET description = 'only in the log' WHERE name = 'amber-falcon';",
+        )
+        .expect("a commit in the log");
+        for (from, to) in files(&made).iter().zip(files(&path)) {
+            std::fs::copy(from, to).expect("copy");
+        }
+    }
+    let before = files(&path).map(|f| std::fs::read(f).expect("read"));
+    let again = |name: &str| {
+        let file = dir.join(name);
+        for (to, bytes) in files(&file).iter().zip(&before) {
+            std::fs::write(to, bytes).expect("the 0.10.0 database again");
+        }
+        file
+    };
+    let closed = again("closed.db");
+    Connection::open(&closed)
+        .and_then(|c| c.query_row("SELECT count(*) FROM agents", [], |_| Ok(())))
+        .expect("open and close");
+    let place =
+        SqlitePlace::new(&path, Options::DEFAULT).adopting(kkt_rules::legacy("too old".into()));
+
+    let failed = place
+        .upgrade_staged(|copy| {
+            copy.open(&[kkt_rules::schema()]).map(drop)?;
+            Err(kkt_db::DbError::Backend("a check failed".into()))
+        })
+        .expect_err("the check fails");
+    assert!(
+        matches!(failed, UpgradeError::NotChanged { .. }),
+        "{failed}"
+    );
+    let [main, log] = files(&path);
+    assert!(
+        std::fs::read(main).expect("read") == std::fs::read(&closed).expect("read"),
+        "the 0.10.0 database changed"
+    );
+    assert!(!log.exists(), "its log is in it");
+
+    place
+        .upgrade_staged(|copy| copy.open(&[kkt_rules::schema()]).map(drop))
+        .expect("upgrade");
+
+    assert_eq!(shape(&path), new_shape("v0_10_0-staged-new"));
+    let opened = again("opened.db");
+    let mut reads = Vec::new();
+    for path in [&path, &opened] {
+        let db = kashkeshet::machine::database::open(path).expect("open");
+        let answers = testing::every_store_read(&db, &probes())
+            .await
+            .expect("every read");
+        assert!(answers.contains("only in the log"), "{}", path.display());
+        reads.push(answers);
+    }
+    assert!(
+        reads[0] == reads[1],
+        "{}",
+        where_they_differ(&reads[0], &reads[1])
+    );
+}
+
 /// Message IDs only go up, across adopting too; and a key whose counter
 /// had run past its largest row goes on from the counter.
 #[tokio::test]

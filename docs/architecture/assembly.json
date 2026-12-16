@@ -3034,6 +3034,27 @@
  "not_filled": [
   {
    "crate": "kashkeshet",
+   "to": "kkt-db-sqlite",
+   "at": "SqlitePlace::upgrade_staged",
+   "param": "upgrade",
+   "why": "no migration needs a copy yet: kkt serve opens the database in place"
+  },
+  {
+   "crate": "kkt-fake-product",
+   "to": "kkt-db-sqlite",
+   "at": "SqlitePlace::upgrade_staged",
+   "param": "upgrade",
+   "why": "it opens only a new database file, which has nothing to upgrade"
+  },
+  {
+   "crate": "kkt-keymode",
+   "to": "kkt-db-sqlite",
+   "at": "SqlitePlace::upgrade_staged",
+   "param": "upgrade",
+   "why": "no migration needs a copy yet: it opens the database in place"
+  },
+  {
+   "crate": "kashkeshet",
    "to": "kkt-llm-agent-config",
    "at": "Client::connected",
    "param": "env",
