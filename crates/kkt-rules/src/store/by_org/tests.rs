@@ -630,15 +630,17 @@ async fn the_new_tables_refuse_rows_that_mix_orgs() {
         .await
         .expect("another org");
 
-        let channel = row!(
-            "channels_v2",
-            id = "ch_c",
-            org = "org_main",
-            swarm = "sw_other",
-            name = "room",
-            is_open = true,
-            created_at = T,
-        );
+        let channel = |org: &str| {
+            row!(
+                "channels_v2",
+                id = "ch_c",
+                org = org,
+                swarm = "sw_other",
+                name = "room",
+                is_open = true,
+                created_at = T,
+            )
+        };
         for (what, row, kind) in [
             (
                 "an avatar outside its swarm's org",
@@ -657,7 +659,27 @@ async fn the_new_tables_refuse_rows_that_mix_orgs() {
             ),
             (
                 "a channel outside its swarm's org",
-                channel,
+                channel("org_main"),
+                ConstraintKind::Reference,
+            ),
+            (
+                "a channel made by another org's avatar",
+                channel("org_other").value("created_by", 1),
+                ConstraintKind::Reference,
+            ),
+            (
+                "a note edited by another org's avatar",
+                channel("org_other").value("note_edited_by", 1),
+                ConstraintKind::Reference,
+            ),
+            (
+                "a channel owned by another org's avatar",
+                channel("org_other").value("owner", 1),
+                ConstraintKind::Reference,
+            ),
+            (
+                "a message from another org's avatar",
+                message("sw_main", "org_main", 7).value("agent_id", 4),
                 ConstraintKind::Reference,
             ),
             (
@@ -684,6 +706,20 @@ async fn the_new_tables_refuse_rows_that_mix_orgs() {
             }
             assert_eq!(read(&*db, table, &["id"]).await, before, "{what}");
         }
+        // The same rows are taken when all they name is in their own org.
+        let channel = channel("org_other").value("created_by", 4);
+        let agent = agent("new", 5, "org_other", "user_other").value("lane_id", 3);
+        let message = message("sw_main", "org_main", 7).value("agent_id", 1);
+        write(
+            &*db,
+            vec![
+                channel.value("note_edited_by", 4).value("owner", 4),
+                agent,
+                message,
+            ],
+        )
+        .await
+        .expect("rows within one org");
     }
 }
 

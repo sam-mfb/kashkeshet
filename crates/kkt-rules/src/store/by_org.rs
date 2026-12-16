@@ -331,8 +331,8 @@ fn records() -> Vec<Step> {
     ]
 }
 
-/// What the database itself holds rows to: an org and swarm that are those
-/// of the rows they refer to, and one message per number in a swarm. Each
+/// What the database itself holds rows to: an org that is that of every row
+/// they refer to, a message's swarm that is its channel's, and one message per number in a swarm. Each
 /// org's messages are searched apart from every other's.
 fn agreements() -> Vec<CheckedStep> {
     let matching = |table, reference, columns: &[&'static str]| CheckedStep::AddMatching {
@@ -343,10 +343,14 @@ fn agreements() -> Vec<CheckedStep> {
     vec![
         matching("agents_v2", "swarm", &["org"]),
         matching("agents_v2", "owner", &["org"]),
-        // Not checked for an avatar that has taken no lane.
+        // A null reference, to no lane or to the operator, is not checked.
         matching("agents_v2", "lane_id", &["org"]),
         matching("channels_v2", "swarm", &["org"]),
+        matching("channels_v2", "created_by", &["org"]),
+        matching("channels_v2", "note_edited_by", &["org"]),
+        matching("channels_v2", "owner", &["org"]),
         matching("messages_v2", "channel_id", &["swarm", "org"]),
+        matching("messages_v2", "agent_id", &["org"]),
         CheckedStep::AddUnique {
             table: "messages_v2",
             columns: vec!["swarm", "number"],
