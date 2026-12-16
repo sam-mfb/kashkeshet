@@ -2,7 +2,7 @@
 //! constraints. A store declares its tables through migrations
 //! ([`crate::Step`]); [`Schema`] is what they add up to.
 
-use crate::{DbError, Value};
+use crate::{CheckedStep, DbError, Value};
 
 /// What a column holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,6 +284,8 @@ impl Table {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Schema {
     tables: Vec<Table>,
+    checked: Vec<CheckedStep>,
+    copying: Option<(&'static str, i64)>,
 }
 
 impl Schema {
@@ -318,6 +320,56 @@ impl Schema {
         table.check()?;
         self.tables.push(table);
         Ok(())
+    }
+
+    /// Checked additions for this table, in declaration order.
+    pub fn checked_steps(&self, table: &str) -> impl Iterator<Item = &CheckedStep> {
+        self.checked
+            .iter()
+            .filter(move |step| step.table() == table)
+    }
+
+    /// Whether both schemas describe the same tables, regardless of the
+    /// order the plans introduced them in.
+    pub fn same_definition(&self, other: &Self) -> bool {
+        self.tables.len() == other.tables.len()
+            && self.tables.iter().all(|table| {
+                other.table(table.name) == Some(table)
+                    && self
+                        .checked_steps(table.name)
+                        .eq(other.checked_steps(table.name))
+            })
+    }
+
+    pub(crate) fn add_checked_step(&mut self, step: CheckedStep) -> Result<(), DbError> {
+        if self.checked.contains(&step) {
+            return Err(DbError::Schema(format!(
+                "checked step declared twice: {step:?}"
+            )));
+        }
+        self.checked.push(step);
+        Ok(())
+    }
+
+    pub(crate) fn remove_tables(&mut self, names: &[&str]) {
+        self.tables.retain(|table| !names.contains(&table.name));
+        self.checked.retain(|step| !names.contains(&step.table()));
+    }
+
+    pub(crate) fn for_copy(&self, table: &'static str, last_key: i64) -> Self {
+        let mut schema = self.clone();
+        schema.copying = Some((table, last_key));
+        schema
+    }
+
+    pub(crate) fn copy_limit(&self, table: &str) -> Option<i64> {
+        self.copying
+            .filter(|(name, _)| *name == table)
+            .map(|(_, limit)| limit)
+    }
+
+    pub(crate) fn old_counter(&self) -> Option<i64> {
+        self.copying.map(|(_, counter)| counter)
     }
 
     /// Checks what one table cannot check alone: each reference names a
