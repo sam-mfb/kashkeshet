@@ -356,15 +356,6 @@ fn clean_description(text: &str, max_chars: usize) -> Result<Option<String>> {
     Ok(Some(text.to_string()))
 }
 
-/// Refuses a change from an operator without [`Permission::Change`].
-/// Each rule that makes a change calls this before anything else.
-pub(super) fn may_change(actor: &Actor) -> Result<()> {
-    match actor {
-        Actor::Avatar(_) => Ok(()),
-        Actor::Operator(operator) => operator.may(Permission::Change),
-    }
-}
-
 // Agents see revoked avatars like any other: their handles and messages stay.
 impl From<AgentRecord> for AgentInfo {
     fn from(a: AgentRecord) -> AgentInfo {

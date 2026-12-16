@@ -5866,3 +5866,187 @@ async fn lanes_to_take_are_the_one_orgs_and_no_others() {
         .expect_err("no such org");
     assert_eq!(refused.code, Code::NotFound);
 }
+
+/// An operator with every permission, reaching as far as `scope`, bound to
+/// `swarm` if given.
+fn reaching(scope: Scope, swarm: Option<SwarmId>) -> Operator {
+    Operator::new(
+        Permissions::of(
+            &[
+                Permission::Read,
+                Permission::Change,
+                Permission::IssueRecoveryCodes,
+            ],
+            scope,
+            UserId::main(),
+            swarm,
+        ),
+        Audit::WebPage,
+    )
+}
+
+/// What every operation an operator may ask for answers `operator`, with
+/// its name and level. The changes are asked for things that do not exist
+/// or with bad input where they can be, so one that is allowed changes as
+/// little as it can.
+async fn every_operation(
+    w: &World,
+    operator: &Operator,
+    room: &str,
+    handle: &str,
+) -> Vec<(&'static str, Scope, Result<()>)> {
+    let (r, o) = (&w.rules, operator);
+    let actor = || Actor::Operator(operator.clone());
+    let day = Duration::from_secs(86_400);
+    let read = ReadQuery {
+        channel_id: room.to_string(),
+        position: Position::Latest,
+        from_agent: None,
+        limit: 10,
+    };
+    let new = NewChannel {
+        name: "made".into(),
+        open: true,
+        purpose: None,
+        members: Vec::new(),
+    };
+    macro_rules! asked {
+        ($($level:ident $name:literal $call:expr;)*) => {
+            vec![$(($name, Scope::$level, $call.await.map(drop))),*]
+        };
+    }
+    asked! {
+        Swarm "overview" r.overview(o, ACTIVITY_WINDOW, ACTIVITY_BUCKET);
+        Swarm "hidden_channels" r.hidden_channels(o, ACTIVITY_WINDOW, ACTIVITY_BUCKET);
+        Swarm "channel_view" r.channel_view(o, room.into(), None, PAGE_MESSAGES);
+        Swarm "agent_view" r.agent_view(o, handle.into());
+        Swarm "subscribe" Views::subscribe(r, o);
+        Swarm "stale_agents" r.stale_agents(o, day);
+        Swarm "new_recovery_code" r.new_recovery_code(o, handle.into());
+        Swarm "admin_list_channels" r.admin_list_channels(o, None, 10, None);
+        Swarm "admin_channel" r.admin_channel(o, room.into());
+        Swarm "admin_list_members" r.admin_list_members(o, room.into(), 10, None);
+        Swarm "admin_note" r.admin_note(o, room.into());
+        Swarm "admin_read" r.admin_read(o, read);
+        Swarm "admin_message" r.admin_message(o, 1);
+        Swarm "admin_activity" r.admin_activity(o, 0);
+        Swarm "admin_new_messages" r.admin_new_messages(o, 0, None, 10);
+        Swarm "admin_list_agents" r.admin_list_agents(o, None, None, 10, None);
+        Swarm "admin_agent" r.admin_agent(o, handle.into());
+        Swarm "admin_list_memories" r.admin_list_memories(o, handle.into(), 10, None);
+        Swarm "admin_recall" r.admin_recall(o, handle.into(), "kept".into());
+        Swarm "create_channel_as_operator" r.create_channel_as_operator(actor(), new);
+        Swarm "set_purpose" r.set_purpose(actor(), room.into(), "set".into());
+        Swarm "change_channel" r.change_channel(actor(), room.into(), ChannelChange::SetOpen(true));
+        Swarm "hide_stale_agents" r.hide_stale_agents(actor(), day, Vec::new());
+        Swarm "direct agents" w.operator.agents(o);
+        Org "lanes" r.lanes(o);
+        Org "lanes_page" r.lanes_page(o, 10, None);
+        Org "lane" r.lane(o, "reviewer".into());
+        Org "lane_history" r.lane_history(o, "reviewer".into());
+        Org "save_lane" r.save_lane(actor(), lane("saved", "d", "t"));
+        Org "create_lane" r.create_lane(actor(), lane("created", "d", "t"));
+        Org "update_lane" r.update_lane(actor(), lane("reviewer", "d", "new"));
+        Org "retire_lane" r.retire_lane(actor(), "reviewer".into());
+        Org "direct current_lanes" w.operator.current_lanes(o);
+        Org "direct import_lanes" w.operator.import_lanes(o, import(Vec::new(), false));
+        Server "server_announcement_history" r.server_announcement_history(o);
+        Server "save_server_announcement" r.save_server_announcement(actor(), "said".into());
+        Server "server_runs" r.server_runs(o);
+        Server "direct highest_message_id" w.operator.highest_message_id(o);
+        Swarm "direct revoke" w.operator.revoke(o, handle.into());
+        Swarm "hide_agent" r.hide_agent(actor(), handle.into());
+    }
+}
+
+/// A world with a channel and its message, a lane, and an avatar that owns
+/// nothing and keeps a memory entry: what [`every_operation`] asks about.
+async fn world_to_operate() -> (World, String, String) {
+    let w = world().await;
+    let owner = w.agent().await;
+    let other = w.agent().await;
+    let room = w.channel(&owner, "room", true, &[]).await;
+    w.rules
+        .send(&owner, room.clone(), "hello".into())
+        .await
+        .unwrap();
+    w.rules
+        .remember(&other, "kept".into(), "text".into())
+        .await
+        .unwrap();
+    w.rules
+        .save_lane(Actor::Operator(web_page()), lane("reviewer", "d", "t"))
+        .await
+        .unwrap();
+    (w, room, other.handle)
+}
+
+#[tokio::test]
+async fn an_operator_is_refused_what_is_beyond_its_scope_and_nothing_else() {
+    for scope in [Scope::Swarm, Scope::Org, Scope::Server] {
+        for swarm in [None, Some(SwarmId::main())] {
+            let (w, room, handle) = world_to_operate().await;
+            let operator = reaching(scope, swarm);
+            for (name, level, answer) in every_operation(&w, &operator, &room, &handle).await {
+                if level <= scope {
+                    assert_eq!(answer, Ok(()), "{name} with {scope:?}");
+                    continue;
+                }
+                let refused = answer.expect_err(name);
+                assert_eq!(refused.code, Code::Unauthenticated, "{name}: {refused}");
+                assert!(
+                    matches!(refused.refusal, Some(Refusal::LacksPermission(_))),
+                    "{name}: {refused}"
+                );
+            }
+            if scope == Scope::Swarm {
+                let lanes = w.rules.lanes(&web_page()).await.unwrap();
+                assert_eq!(lanes.len(), 1, "a refused lane change changes nothing");
+                assert_eq!(lanes[0].current.version, 1);
+                assert!(lanes[0].retired.is_none());
+            }
+            if scope < Scope::Server {
+                assert_eq!(w.rules.current_server_announcement().await.unwrap(), None);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_operator_bound_to_another_swarm_finds_nothing_and_changes_nothing() {
+    let (w, room, handle) = world_to_operate().await;
+    let seen = |w: &World| {
+        let rules = w.rules.clone();
+        let (room, handle) = (room.clone(), handle.clone());
+        async move {
+            let o = web_page();
+            format!(
+                "{:?} {:?} {:?} {:?} {:?}",
+                rules.channel_view(&o, room, None, 10).await,
+                rules.agent_view(&o, handle).await,
+                rules.admin_list_channels(&o, None, 10, None).await,
+                rules.lanes(&o).await,
+                rules.server_announcement_history(&o).await,
+            )
+        }
+    };
+    let before = seen(&w).await;
+    let elsewhere = reaching(Scope::Server, Some(SwarmId::new("sw_other")));
+    for (name, _, answer) in every_operation(&w, &elsewhere, &room, &handle).await {
+        let refused = answer.expect_err(name);
+        assert_eq!(refused.code, Code::NotFound, "{name}: {refused}");
+        assert_eq!(refused.message, "no such swarm", "{name}");
+    }
+    assert_eq!(seen(&w).await, before);
+
+    // In the swarm it is bound to, the same operator is let in.
+    w.rules
+        .create_swarm(SwarmId::new("sw_other"))
+        .await
+        .unwrap();
+    w.rules
+        .in_swarm(SwarmId::new("sw_other"))
+        .admin_list_channels(&elsewhere, None, 10, None)
+        .await
+        .expect("its own swarm");
+}

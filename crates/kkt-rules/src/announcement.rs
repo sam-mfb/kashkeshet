@@ -13,7 +13,7 @@ impl Rules {
         &self,
         operator: &Operator,
     ) -> Result<Vec<ServerAnnouncement>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Server)?;
         self.db()
             .read(|s, _| Ok(s.server_announcement_history()?.into_iter().collect()))
             .await
@@ -26,7 +26,7 @@ impl Rules {
         actor: Actor,
         text: String,
     ) -> Result<ServerAnnouncement> {
-        may_change(&actor)?;
+        self.may_change(&actor, Scope::Server)?;
         let saved_by_admin = match actor {
             Actor::Operator(operator) => operator.audit.author(),
             Actor::Avatar(_) => {

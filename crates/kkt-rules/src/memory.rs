@@ -125,7 +125,7 @@ impl Rules {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<MemoryList> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let max_chars = self.settings().max_memory_chars;
         self.db()
             .read(move |store, swarm| {
@@ -145,7 +145,7 @@ impl Rules {
         handle: String,
         name: String,
     ) -> Result<MemoryEntry> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         names::check_memory_name(&name, MAX_MEMORY_NAME_CHARS)
             .map_err(|e| RuleError::invalid(e.to_string()))?;
         self.db()

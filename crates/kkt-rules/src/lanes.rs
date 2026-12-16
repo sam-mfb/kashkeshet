@@ -171,7 +171,7 @@ fn operator_name(actor: Actor, what: &str) -> Result<Option<String>> {
 impl Rules {
     /// Every lane, retired ones included, in name order.
     pub async fn lanes(&self, operator: &Operator) -> Result<Vec<Lane>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Org)?;
         self.db()
             .read(|s, _| Ok(s.lanes()?.into_iter().map(Lane::from).collect()))
             .await
@@ -186,7 +186,7 @@ impl Rules {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<Lane>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Org)?;
         if let Some(c) = &cursor {
             names::check_lane_name(c, MAX_LANE_NAME_CHARS)
                 .map_err(|_| RuleError::invalid("cursor is not one list_lanes gave"))?;
@@ -211,7 +211,7 @@ impl Rules {
 
     /// One lane, retired or not.
     pub async fn lane(&self, operator: &Operator, name: String) -> Result<Lane> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Org)?;
         self.db()
             .read(move |s, _| {
                 s.lane(&name)?
@@ -223,7 +223,7 @@ impl Rules {
 
     /// One lane, retired or not, with every version, newest first.
     pub async fn lane_history(&self, operator: &Operator, name: String) -> Result<LaneHistory> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Org)?;
         self.db()
             .read(move |s, _| {
                 let lane = s
@@ -267,7 +267,7 @@ impl Rules {
         save: LaneSave,
         must_be: Option<LaneMustBe>,
     ) -> Result<Lane> {
-        may_change(&actor)?;
+        self.may_change(&actor, Scope::Org)?;
         let saved_by_admin = operator_name(actor, "save a lane")?;
         let LaneSave {
             name,
@@ -317,7 +317,7 @@ impl Rules {
     /// Retires the lane: it stays, with its history, but can no longer be
     /// taken or changed. Retiring a retired lane changes nothing.
     pub async fn retire_lane(&self, actor: Actor, name: String) -> Result<Lane> {
-        may_change(&actor)?;
+        self.may_change(&actor, Scope::Org)?;
         let by_admin = operator_name(actor, "retire a lane")?;
         let at = self.now_text();
         let run_id = self.inner.deps.run_id;

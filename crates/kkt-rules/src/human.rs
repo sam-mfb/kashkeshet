@@ -17,7 +17,7 @@ impl Rules {
         window: Duration,
         bucket: Duration,
     ) -> Result<Overview> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let rules = self.clone();
         let run_id = self.inner.deps.run_id;
         let preview = self.settings().member_preview;
@@ -70,7 +70,7 @@ impl Rules {
         window: Duration,
         bucket: Duration,
     ) -> Result<Vec<ChannelActivity>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let preview = self.settings().member_preview;
         let (since, _) = self.activity_window(window)?;
         self.db()
@@ -89,7 +89,7 @@ impl Rules {
 
     /// Every server run, newest first: the server's upgrade history.
     pub async fn server_runs(&self, operator: &Operator) -> Result<Vec<ServerRunInfo>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Server)?;
         self.db()
             .read(|store, _| Ok(store.server_runs()?.into_iter().collect()))
             .await
@@ -113,7 +113,7 @@ impl Rules {
         before_id: Option<i64>,
         page_messages: usize,
     ) -> Result<ChannelView> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let rules = self.clone();
         let preview = self.settings().member_preview;
         self.db()
@@ -164,7 +164,7 @@ impl Rules {
     }
 
     pub async fn agent_view(&self, operator: &Operator, handle: String) -> Result<AgentView> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let rules = self.clone();
         let preview = self.settings().member_preview;
         self.db()
@@ -195,7 +195,7 @@ impl Rules {
     /// `reclaim`. Only a hash is stored, so the code is returned once and
     /// never again. A revoked agent cannot be reclaimed, so gets none.
     pub async fn new_recovery_code(&self, operator: &Operator, handle: String) -> Result<String> {
-        operator.may(Permission::IssueRecoveryCodes)?;
+        self.may(operator, Permission::IssueRecoveryCodes, Scope::Swarm)?;
         let code = auth::recovery_code(self.inner.deps.entropy.as_ref());
         let hash = auth::hash_token(&code);
         self.db()
