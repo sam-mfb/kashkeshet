@@ -67,7 +67,8 @@ The new file has the old one's owner, permissions and access list (ACL), so
 the same people can use it. If the list cannot be copied, the upgrade
 refuses, changes nothing and names the file: look at its list with `getfacl`
 (`ls -le` on macOS), remove what cannot be copied, then upgrade again. The
-backup does not have the list: only the user who runs kkt can read it.
+backup does not get the list: it is made for the user who runs kkt alone.
+On macOS, though, a backup takes on any access list its folder passes on.
 
 Once the upgrade has succeeded, the server keeps 5 of these backups, the one
 it has just made and the newest others, and removes the rest; set `upgrade_backups_kept` (or
