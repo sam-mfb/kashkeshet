@@ -11,3 +11,8 @@ publish = false
 kkt-api-operator = { path = "../kkt-api-operator" }
 kkt-records = { path = "../kkt-records" }
 serde.workspace = true
+
+[features]
+# `multi_org`: what only a product with several orgs uses, `Orgs`, `Users` and `Via`.
+# Never on in kkt's release (check-release-packages.sh).
+multi_org = []

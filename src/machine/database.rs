@@ -105,7 +105,12 @@ pub fn highest_message_id(path: &Path) -> Result<Option<i64>, HighestError> {
         std::sync::Arc::new(kkt_clock_system::SystemClock),
     );
     let operator = kkt_api_agent::Operator::new(
-        kkt_api_agent::Permissions::of(&[kkt_api_agent::Permission::Read]),
+        kkt_api_agent::Permissions::of(
+            &[kkt_api_agent::Permission::Read],
+            kkt_api_agent::Scope::Server,
+            kkt_api_agent::UserId::main(),
+            None,
+        ),
         kkt_api_agent::Audit::CommandLine,
     );
     tokio::task::block_in_place(|| {

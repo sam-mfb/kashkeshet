@@ -244,9 +244,14 @@ async fn rules_on(db: kkt_rules::Db) -> kkt_rules::Rules {
 
 /// The operator, who may change anything.
 fn operator() -> kkt_api_agent::Actor {
-    use kkt_api_agent::{Audit, Operator, Permission, Permissions};
+    use kkt_api_agent::{Audit, Operator, Permission, Permissions, Scope, UserId};
     kkt_api_agent::Actor::Operator(Operator::new(
-        Permissions::of(&[Permission::Read, Permission::Change]),
+        Permissions::of(
+            &[Permission::Read, Permission::Change],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::WebPage,
     ))
 }

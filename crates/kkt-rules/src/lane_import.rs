@@ -109,7 +109,7 @@ impl DirectAccess {
     /// Every lane that is not retired, in name order: what `kkt lanes export`
     /// writes. Needs Read.
     pub async fn current_lanes(&self, operator: &Operator) -> Result<Vec<Lane>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Org)?;
         self.db
             .read(|s, _| {
                 Ok(s.lanes()?
@@ -144,7 +144,7 @@ impl DirectAccess {
         operator: &Operator,
         import: LaneImport,
     ) -> Result<Vec<ImportedLane>> {
-        operator.may(Permission::Change)?;
+        self.may(operator, Permission::Change, Scope::Org)?;
         let author = operator.audit.author();
         if import.retire_missing {
             check_retire_missing(

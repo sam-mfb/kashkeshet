@@ -10,8 +10,9 @@ use kkt_api_agent::{
     Actor, Agent, AgentInfo, AgentView, Agents, Answer, Api, ChannelInfo, ChannelNote,
     ChannelQuery, ChannelRef, Channels, ClientInfo, Code, HeldLane, Lane, LaneRetired, LaneSource,
     LaneTaking, LaneVersion, Limits, Members, Memory, MemoryEntry, MemoryList, MemorySaved,
-    Message, MessagePage, Messages, NewChannel, Operator, Page, ReadQuery, Reclaimed, Registration,
-    RuleError, SearchHit, SearchQuery, ServerAnnouncement, SwarmId, WaitQuery, WaitResult,
+    Message, MessagePage, Messages, NewChannel, Operator, OrgId, Page, ReadQuery, Reclaimed,
+    Registration, ReplyAnnouncements, RuleError, SearchHit, SearchQuery, ServerAnnouncement,
+    SwarmId, UserId, WaitQuery, WaitResult,
 };
 use kkt_api_operator::{
     ActivityCount, AgentActivity, Changes, ChannelActivity, ChannelChange, ChannelView, Kept,
@@ -26,6 +27,14 @@ fn refused<'a, T: Send + 'a>() -> Answer<'a, T> {
     Box::pin(std::future::ready(Err(RuleError::new(
         Code::Internal,
         "the preview does not do this",
+    ))))
+}
+
+/// The answer about a user or an org the preview does not have.
+fn missing<'a, T: Send + 'a>(what: &str) -> Answer<'a, T> {
+    Box::pin(std::future::ready(Err(RuleError::new(
+        Code::NotFound,
+        format!("the preview has no such {what}"),
     ))))
 }
 
@@ -192,6 +201,14 @@ impl Api for Preview {
 
     fn current_server_announcement(&self) -> Answer<'_, Option<ServerAnnouncement>> {
         refused()
+    }
+
+    fn reply_announcements<'a>(
+        &'a self,
+        _handle: Option<&'a str>,
+        _owner: &'a UserId,
+    ) -> Answer<'a, ReplyAnnouncements> {
+        Box::pin(async { Ok(ReplyAnnouncements::default()) })
     }
 }
 
@@ -620,6 +637,21 @@ impl Agents for Preview {
         refused()
     }
 
+    /// For the preview's one user, as `register_with_client`; it has no
+    /// other.
+    fn register_owned(
+        &self,
+        owner: UserId,
+        client: Option<ClientInfo>,
+        proposed: Option<String>,
+        lane: Option<String>,
+    ) -> Answer<'_, Registration> {
+        if owner != UserId::main() {
+            return missing("user");
+        }
+        self.register_with_client(client, proposed, lane)
+    }
+
     fn reclaim_with_client(
         &self,
         _handle: String,
@@ -728,5 +760,18 @@ impl kkt_api_agent::Lanes for Preview {
         _cursor: Option<String>,
     ) -> Answer<'_, Page<Lane>> {
         refused()
+    }
+
+    /// For the preview's one org, as `takeable_lanes_page`; it has no other.
+    fn takeable_lanes_in(
+        &self,
+        org: OrgId,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Answer<'_, Page<Lane>> {
+        if org != OrgId::main() {
+            return missing("org");
+        }
+        kkt_api_agent::Lanes::takeable_lanes_page(self, limit, cursor)
     }
 }

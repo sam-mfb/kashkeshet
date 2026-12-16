@@ -131,7 +131,7 @@ impl Rules {
         actor: Actor,
         new: NewChannel,
     ) -> Result<ChannelInfo> {
-        may_change(&actor)?;
+        self.may_change(&actor, Scope::Swarm)?;
         let who = self.operator_words(&actor)?;
         let settings = self.settings().clone();
         let name = clean_name(&new.name, settings.max_channel_name_chars)?;
@@ -466,7 +466,7 @@ impl Rules {
         purpose: String,
     ) -> Result<ChannelInfo> {
         let actor = actor.into();
-        may_change(&actor)?;
+        self.may_change(&actor, Scope::Swarm)?;
         let settings = self.settings().clone();
         let purpose = clean_purpose(Some(&purpose), settings.max_purpose_chars)?;
         let rules = self.clone();

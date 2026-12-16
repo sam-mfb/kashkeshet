@@ -17,7 +17,7 @@ impl Rules {
         operator: &Operator,
         idle: Duration,
     ) -> Result<Vec<StaleAgent>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let cutoff = self.stale_cutoff(idle)?;
         let rules = self.clone();
         self.db()
@@ -44,7 +44,7 @@ impl Rules {
         idle: Duration,
         chosen: Vec<String>,
     ) -> Result<StaleHidden> {
-        may_change(&actor)?;
+        self.may_change(&actor, Scope::Swarm)?;
         let who = self.operator_words(&actor)?;
         let cutoff = self.stale_cutoff(idle)?;
         let rules = self.clone();
