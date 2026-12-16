@@ -8,8 +8,8 @@ use std::time::Duration;
 
 impl Rules {
     /// The front page: every channel with how much it is used, every agent
-    /// with the channels it is in, and this server run. Each channel's
-    /// recent activity covers the last `window`, counted in stretches of
+    /// with the channels it is in, and this server run, for an operator who
+    /// may read server runs. Each channel's recent activity covers the last `window`, counted in stretches of
     /// `bucket`: the caller gives the activity chart's shape.
     pub async fn overview(
         &self,
@@ -19,7 +19,9 @@ impl Rules {
     ) -> Result<Overview> {
         self.may(operator, Permission::Read, Scope::Swarm)?;
         let rules = self.clone();
-        let run_id = self.inner.deps.run_id;
+        // The run and its settings are the server's, not the swarm's.
+        let reads_runs = self.may(operator, Permission::Read, Scope::Server).is_ok();
+        let run_id = reads_runs.then_some(self.inner.deps.run_id);
         let preview = self.settings().member_preview;
         let (since, now) = self.activity_window(window)?;
         self.db()
@@ -49,7 +51,10 @@ impl Rules {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let current_run = store.server_runs()?.into_iter().find(|r| r.id == run_id);
+                let current_run = match run_id {
+                    Some(id) => store.server_runs()?.into_iter().find(|r| r.id == id),
+                    None => None,
+                };
                 Ok(Overview {
                     channels,
                     agents,
