@@ -66,7 +66,7 @@
   },
   "kkt-fake-product": {
    "layer": "programs",
-   "concern": "The shared crates assembled as a different product, with two swarms and made-up bearers mapped to a swarm and a role. It shows that each swarm sees only its own data. For development only.",
+   "concern": "The shared crates assembled as a different product, with two orgs, three swarms and made-up bearers mapped to a swarm and a role. It shows that each swarm and org sees only its own data. For development only.",
    "kind": "composition"
   },
   "kkt-webapp-preview": {
