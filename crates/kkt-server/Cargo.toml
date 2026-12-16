@@ -25,6 +25,9 @@ kkt-provenance = { path = "../kkt-provenance" }
 kkt-shutdown = { path = "../kkt-shutdown" }
 kkt-web = { path = "../kkt-web" }
 
+[features]
+multi_org = ["kkt-web/multi_org"]
+
 [dev-dependencies]
 kkt-log = { path = "../kkt-log", features = ["testing"] }
 # The simulated application and its gate, for the page served alone.
