@@ -14,12 +14,21 @@
 //! is set to [`MANAGED`] to say so. Search indexes are FTS5 tables over
 //! the words kkt-db hands with each write, kept in the same transaction as
 //! their rows.
+//!
+//! Every open of a file holds its guard, a lock on `<database>.guard`,
+//! until the database is closed. An upgrade that cannot be made in place
+//! ([`SqlitePlace::upgrade_staged`]) is made on a copy in
+//! `<database>.staging/`, which then takes the original's place; the next
+//! open finishes one that was interrupted.
 
 mod adopt;
 mod conn;
 mod ddl;
+mod guard;
+mod locks;
 mod open;
 mod sql;
+mod staged;
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +36,7 @@ mod tests;
 #[cfg(any(test, feature = "testing"))]
 pub use open::MemoryPlace;
 pub use open::{CreateError, SqlitePlace, copy_database};
+pub use staged::{StepError, UpgradeError, UpgradeStep};
 
 use std::time::Duration;
 

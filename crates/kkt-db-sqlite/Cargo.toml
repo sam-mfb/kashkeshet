@@ -11,6 +11,8 @@ publish = false
 kkt-db = { path = "../kkt-db" }
 thiserror.workspace = true
 rusqlite.workspace = true
+# SQLite's own file locks, which a staged upgrade takes.
+libc.workspace = true
 # SQLite blocks, so reads and writes run on tokio's blocking pool.
 tokio.workspace = true
 
