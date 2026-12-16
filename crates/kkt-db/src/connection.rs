@@ -57,7 +57,10 @@ pub trait BackendConnection {
     fn save(&self, insert: &Insert, index: &Reindex) -> Result<(), DbError>;
 
     /// Changes the rows that meet the filter, reindexing them as `index`
-    /// says. Returns how many rows met the filter.
+    /// says. Refuses an update that sets the row ID of a table with a
+    /// partitioned search index before anything is written, with a
+    /// [`DbError::Schema`] error naming the table ([`Schema::check_update`]).
+    /// Returns how many rows met the filter.
     fn update(&self, update: &Update, index: &Reindex) -> Result<u64, DbError>;
 
     /// Removes the rows, and their index entries. Returns how many it
@@ -179,7 +182,10 @@ impl<'a> Connection<'a> {
         self.backend.save(insert, &self.added(insert))
     }
 
-    /// Returns how many rows met the update's filter.
+    /// Changes the rows that meet the update's filter and returns how many
+    /// met it. Refuses an update that sets the row ID of a table with a
+    /// partitioned search index before anything is written, with a
+    /// [`DbError::Schema`] error naming the table.
     pub fn update(&self, update: &Update) -> Result<u64, DbError> {
         let index = match self.searched(update.table) {
             Some(column) => match update.set.iter().find(|(c, _)| *c == column) {

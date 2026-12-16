@@ -1162,6 +1162,404 @@ async fn a_copy_skips_savepoints_and_latches_any_write_failure_while_ordinary_wr
     .unwrap();
 }
 
+/// Every kind of write in a checked migration's `pair.copy` — `insert`,
+/// `insert_unless_present`, `save` on an ordinary table, `save` on a
+/// partitioned table, `update` and `delete` — latches a real failure (both
+/// constraint clashes and FTS5 index failures) so swallowing the error in
+/// `pair.copy` still aborts `migrate_plans` and leaves the old table intact.
+#[tokio::test]
+async fn every_kind_of_swallowed_write_failure_in_a_copy_aborts_the_migration() {
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        InsertClash,
+        InsertFtsDenied,
+        InsertUnlessPresentClash,
+        InsertUnlessPresentFtsDenied,
+        SaveOrdinaryClash,
+        SaveOrdinaryFtsDenied,
+        SavePartitionedClash,
+        SavePartitionedFtsDenied,
+        UpdateMultiRowClash,
+        UpdatePartitionedFtsDenied,
+        DeleteRefused,
+        DeletePartitionedFtsDenied,
+    }
+
+    async fn run_swallowed(kind: Kind, copy: fn(&kkt_db::Connection) -> Result<(), DbError>) {
+        let place = MemoryPlace::new().unwrap();
+        let old_table = Table::new(
+            "old_notes",
+            vec![
+                Column::int("id"),
+                Column::text("code"),
+                Column::text("partition"),
+                Column::text("body"),
+            ],
+            vec!["id"],
+        );
+        let initial = Set {
+            name: "notes",
+            migrations: vec![vec![Step::AddTable(old_table)]],
+        };
+        let db = place.open(std::slice::from_ref(&initial)).unwrap();
+        BackendExt::write(&*db, |c| {
+            c.insert(
+                &Insert::new("old_notes")
+                    .value("id", 1)
+                    .value("code", "c1")
+                    .value("partition", "p1")
+                    .value("body", "kept old row"),
+            )?;
+            Ok::<_, DbError>(())
+        })
+        .await
+        .unwrap();
+
+        let partitioned = matches!(
+            kind,
+            Kind::InsertFtsDenied
+                | Kind::InsertUnlessPresentFtsDenied
+                | Kind::SavePartitionedClash
+                | Kind::SavePartitionedFtsDenied
+                | Kind::UpdatePartitionedFtsDenied
+                | Kind::DeletePartitionedFtsDenied
+        );
+        let ordinary_search = matches!(kind, Kind::SaveOrdinaryFtsDenied);
+
+        let mut new_table = Table::new(
+            "notes",
+            vec![
+                Column::int("id"),
+                Column::text("code").unique(),
+                Column::text("partition"),
+                Column::text("body"),
+            ],
+            vec!["id"],
+        )
+        .constraint(Constraint::Fixed("partition"));
+        if matches!(kind, Kind::DeleteRefused) {
+            new_table = new_table.constraint(Constraint::NoDelete);
+        }
+        let mut steps = vec![Step::AddTable(new_table)];
+        if ordinary_search {
+            steps.push(Step::AddSearch {
+                table: "notes",
+                column: "body",
+            });
+        }
+        let checked = if partitioned {
+            vec![CheckedStep::AddSearch {
+                table: "notes",
+                column: "body",
+                partition: "partition",
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let fts_p1 = partition::name("notes", "p1");
+        let fts_ordinary = sql::search_table("notes");
+        {
+            let conn = place.conn.lock().unwrap();
+            let inserts_seen = std::sync::atomic::AtomicUsize::new(0);
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                match (kind, ctx.action) {
+                    (
+                        Kind::InsertFtsDenied | Kind::InsertUnlessPresentFtsDenied,
+                        AuthAction::Insert { table_name },
+                    ) if table_name == fts_p1 => Authorization::Deny,
+                    (Kind::SaveOrdinaryFtsDenied, AuthAction::Insert { table_name })
+                        if table_name == fts_ordinary =>
+                    {
+                        Authorization::Deny
+                    }
+                    (Kind::SavePartitionedFtsDenied, AuthAction::Insert { table_name })
+                        if table_name == fts_p1 =>
+                    {
+                        Authorization::Deny
+                    }
+                    (Kind::UpdatePartitionedFtsDenied, AuthAction::Delete { table_name })
+                        if table_name == fts_p1 =>
+                    {
+                        // Let the initial seed insert succeed, then deny the update's FTS delete.
+                        let _ = &inserts_seen;
+                        Authorization::Deny
+                    }
+                    (Kind::DeletePartitionedFtsDenied, AuthAction::Delete { table_name })
+                        if table_name == fts_p1 =>
+                    {
+                        Authorization::Deny
+                    }
+                    _ => Authorization::Allow,
+                }
+            }))
+            .unwrap();
+        }
+
+        let plan = Plan {
+            name: "notes",
+            migrations: vec![
+                Migration::Ordinary(initial.migrations[0].clone()),
+                Migration::Checked(CheckedMigration {
+                    steps,
+                    checked,
+                    pairs: vec![Pair {
+                        old: "old_notes",
+                        new: "notes",
+                        carry_key: false,
+                        copy,
+                        check: |_| Ok(()),
+                    }],
+                }),
+            ],
+        };
+
+        let result = Evolver { conn: &place.conn }.migrate_plans(&[plan]);
+        place
+            .conn
+            .lock()
+            .unwrap()
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "swallowed {kind:?} in pair.copy should have aborted migrate_plans"
+        );
+        assert_eq!(
+            Evolver { conn: &place.conn }.version("notes").unwrap(),
+            1,
+            "{kind:?}"
+        );
+        let kept = BackendExt::read(&*db, |c| {
+            c.select(&Select::columns("old_notes", &["id", "body"]))
+        })
+        .await
+        .unwrap();
+        assert_eq!(kept.len(), 1, "{kind:?}");
+        assert_eq!(
+            kept[0].get::<String>(1).unwrap(),
+            "kept old row",
+            "{kind:?}"
+        );
+    }
+
+    fn row(id: i64, code: &str, body: &str) -> Insert {
+        Insert::new("notes")
+            .value("id", id)
+            .value("code", code)
+            .value("partition", "p1")
+            .value("body", body)
+    }
+
+    fn check_latched(c: &kkt_db::Connection, err: DbError) -> Result<(), DbError> {
+        let later = c.insert(&row(99, "c99", "after failure"));
+        assert_eq!(later, Err(err));
+        Ok(())
+    }
+
+    run_swallowed(Kind::InsertClash, |c| {
+        c.insert(&row(1, "c1", "first"))?;
+        let err = c.insert(&row(1, "c2", "dup pk")).unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::InsertFtsDenied, |c| {
+        let err = c.insert(&row(1, "c1", "denied fts")).unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::InsertUnlessPresentClash, |c| {
+        c.insert(&row(1, "c1", "first"))?;
+        // Distinct PK (2), but clashes on unique `code` ("c1").
+        let err = c
+            .insert_unless_present(&row(2, "c1", "dup unique"))
+            .unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::InsertUnlessPresentFtsDenied, |c| {
+        let err = c
+            .insert_unless_present(&row(1, "c1", "denied fts"))
+            .unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::SaveOrdinaryClash, |c| {
+        c.insert(&row(1, "c1", "first"))?;
+        // Distinct PK (2), but `ON CONFLICT (id) DO UPDATE` does not mask unique `code` clash.
+        let err = c.save(&row(2, "c1", "dup unique")).unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::SaveOrdinaryFtsDenied, |c| {
+        let err = c.save(&row(1, "c1", "denied fts")).unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::SavePartitionedClash, |c| {
+        c.insert(&row(1, "c1", "first"))?;
+        let err = c.save(&row(2, "c1", "dup unique")).unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::SavePartitionedFtsDenied, |c| {
+        let err = c.save(&row(1, "c1", "denied fts")).unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::UpdateMultiRowClash, |c| {
+        c.insert(&row(1, "c1", "first"))?;
+        c.insert(&row(2, "c2", "second"))?;
+        let err = c
+            .update(&kkt_db::Update::new("notes", kkt_db::Condition::True).set("code", "same"))
+            .unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::UpdatePartitionedFtsDenied, |c| {
+        c.insert(&row(1, "c1", "first"))?;
+        let err = c
+            .update(
+                &kkt_db::Update::new("notes", kkt_db::Condition::Eq(kkt_db::col("id"), 1.into()))
+                    .set("body", "updated words"),
+            )
+            .unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::DeleteRefused, |c| {
+        c.insert(&row(1, "c1", "first"))?;
+        let err = c
+            .delete(&kkt_db::Delete::new("notes", kkt_db::Condition::True))
+            .unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+    run_swallowed(Kind::DeletePartitionedFtsDenied, |c| {
+        c.insert(&row(1, "c1", "first"))?;
+        let err = c
+            .delete(&kkt_db::Delete::new(
+                "notes",
+                kkt_db::Condition::Eq(kkt_db::col("id"), 1.into()),
+            ))
+            .unwrap_err();
+        check_latched(c, err)
+    })
+    .await;
+}
+
+/// On a file-backed SQLite database as well, attempting to update the row ID
+/// of a partitioned table is refused before any SQL write or savepoint runs.
+#[tokio::test]
+async fn updating_a_partitioned_tables_row_id_executes_no_sqlite_writes() {
+    let scratch = kkt_scratch::Dir::new("sqlite-partition-rowid-update");
+    let path = scratch.join("notes.db");
+    let plan = Plan {
+        name: "notes",
+        migrations: vec![Migration::Checked(CheckedMigration {
+            steps: vec![Step::AddTable(
+                Table::new(
+                    "notes",
+                    vec![
+                        Column::int("id"),
+                        Column::text("partition"),
+                        Column::text("body"),
+                    ],
+                    vec!["id"],
+                )
+                .constraint(Constraint::Fixed("partition")),
+            )],
+            checked: vec![CheckedStep::AddSearch {
+                table: "notes",
+                column: "body",
+                partition: "partition",
+            }],
+            pairs: Vec::new(),
+        })],
+    };
+
+    let mem = MemoryPlace::new().unwrap();
+    let mem_db = mem.open_plans(std::slice::from_ref(&plan)).unwrap();
+    BackendExt::write(&*mem_db, |c| {
+        c.insert(
+            &Insert::new("notes")
+                .value("id", 1)
+                .value("partition", "p1")
+                .value("body", "alpha bird"),
+        )
+    })
+    .await
+    .unwrap();
+
+    let writes_attempted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let writes_attempted = writes_attempted.clone();
+        mem.conn
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Insert { .. }
+                        | AuthAction::Update { .. }
+                        | AuthAction::Delete { .. }
+                        | AuthAction::Savepoint { .. }
+                ) {
+                    writes_attempted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+    }
+
+    BackendExt::write(&*mem_db, |c| {
+        let refused = c.update(
+            &kkt_db::Update::new("notes", kkt_db::Condition::Eq(kkt_db::col("id"), 1.into()))
+                .set("body", "mutated")
+                .set("id", 2),
+        );
+        assert_eq!(
+            refused,
+            Err(DbError::Schema(
+                "notes.id is the row ID of a partitioned table and cannot be updated".into()
+            ))
+        );
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        writes_attempted.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "refusal must happen before SQLite executes any write or savepoint"
+    );
+
+    let file_place = SqlitePlace::new(&path, Options::DEFAULT);
+    let file_db = file_place.create_plans(&[plan]).unwrap();
+    BackendExt::write(&*file_db, |c| {
+        c.insert(
+            &Insert::new("notes")
+                .value("id", 1)
+                .value("partition", "p1")
+                .value("body", "alpha bird"),
+        )?;
+        let refused = c.update(
+            &kkt_db::Update::new("notes", kkt_db::Condition::Eq(kkt_db::col("id"), 1.into()))
+                .set("body", "mutated")
+                .set("id", 2),
+        );
+        assert_eq!(
+            refused,
+            Err(DbError::Schema(
+                "notes.id is the row ID of a partitioned table and cannot be updated".into()
+            ))
+        );
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+}
+
 /// Streaming `partition::verify` compares rowids in step across interleaved
 /// partitions without loading them into memory, accepting an empty FTS5
 /// table and refusing every missing, extra or misplaced entry with the same
