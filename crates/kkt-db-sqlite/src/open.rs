@@ -569,6 +569,11 @@ impl UpgradeLock {
         self.place.pending_plans_guarded(plans)
     }
 
+    /// As [`SqlitePlace::adoption`].
+    pub fn adoption(&self) -> Result<Option<i64>, DbError> {
+        self.place.adoption_guarded()
+    }
+
     /// As [`copy_database`], to the new file `to`.
     pub fn copy_to(&self, to: &std::path::Path) -> Result<(), DbError> {
         copy_guarded(&self.place.path, to, self.place.options.busy_timeout)
@@ -634,6 +639,11 @@ impl SqlitePlace {
         }
         // Declared first, so dropped after the connection.
         let _guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
+        self.adoption_guarded()
+    }
+
+    /// The caller holds the guard.
+    fn adoption_guarded(&self) -> Result<Option<i64>, DbError> {
         let conn = read_only(&self.path)?;
         match found(&conn, self.legacy.as_ref())? {
             Found::Adopt(_) => conn

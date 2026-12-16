@@ -164,6 +164,21 @@ pub enum UpgradeError {
     Upgraded(#[source] StepError),
 }
 
+impl UpgradeError {
+    /// Whether the database is known to hold what it held before.
+    pub fn unchanged(&self) -> bool {
+        match self {
+            UpgradeError::GuardHeld
+            | UpgradeError::InUse(_)
+            | UpgradeError::NoFileLocks(_)
+            | UpgradeError::NotStarted(_)
+            | UpgradeError::NotChanged { .. }
+            | UpgradeError::NotCleared { .. } => true,
+            UpgradeError::Unfinished(_) | UpgradeError::Upgraded(_) => false,
+        }
+    }
+}
+
 /// A moment in an upgrade at which a test can fail it, stop it or kill it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {

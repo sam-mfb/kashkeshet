@@ -371,15 +371,23 @@ fn settings(args: &Args) -> Result<Settings, String> {
 }
 
 /// The database at `path`, made if it does not exist, at the core's latest
-/// schema.
+/// schema. An older one is upgraded on a copy, as `kkt serve` does, with no
+/// backup.
 fn open(path: &Path) -> Result<Db, String> {
     let place = SqlitePlace::new(path, Options::DEFAULT);
     let plans = [kkt_rules::plan()];
+    let unopened = |e| format!("could not open {}: {e}", path.display());
+    let pending = place.pending_plans(&plans).map_err(unopened)?;
+    if pending.iter().any(|upgrade| upgrade.from > 0) {
+        place
+            .upgrade_staged(|copy| copy.migrate_plans(&plans).map(drop))
+            .map_err(|e| format!("could not upgrade {}: {e}", path.display()))?;
+    }
     place
         .migrate_plans(&plans)
         .and_then(|_| place.open_plans(&plans))
         .map(Db::new)
-        .map_err(|e| format!("could not open {}: {e}", path.display()))
+        .map_err(unopened)
 }
 
 /// The message for a bad setting, whichever part's check refused it.

@@ -3,17 +3,28 @@
 //! the store sees only the database it opens.
 
 use kkt_db::{DbError, Upgrade};
-use kkt_db_sqlite::{Options, SqlitePlace, copy_database};
+use kkt_db_sqlite::{Options, SqlitePlace, UpgradeError, UpgradeLock, copy_database};
 use kkt_rules::Db;
 use std::path::{Path, PathBuf};
 
 /// Why the database file could not be opened.
 #[derive(Debug, thiserror::Error)]
-#[error("could not open {}: {source}", path.display())]
-pub struct OpenError {
-    pub path: PathBuf,
-    #[source]
-    pub source: DbError,
+pub enum OpenError {
+    #[error("could not open {}: {source}", path.display())]
+    Open {
+        path: PathBuf,
+        #[source]
+        source: DbError,
+    },
+    /// Its tables are an older version's, and were not brought up to date.
+    #[error("could not upgrade {}: {source}", path.display())]
+    Upgrade {
+        path: PathBuf,
+        #[source]
+        source: UpgradeError,
+    },
+    #[error(transparent)]
+    Pending(#[from] PendingError),
 }
 
 /// Why the upgrade opening the database file would make could not be read.
@@ -42,15 +53,24 @@ pub struct PendingUpgrade {
 }
 
 /// Opens the database file at `path`, creating it if needed, and brings its
-/// tables up to date.
+/// tables up to date: on a copy, if it has an older version's. `kkt serve`
+/// makes that upgrade itself first, after a backup.
 pub fn open(path: &Path) -> Result<Db, OpenError> {
+    if pending_upgrade(path)?.is_some() {
+        lock_for_upgrade(path)
+            .and_then(Locked::upgrade)
+            .map_err(|source| OpenError::Upgrade {
+                path: path.to_path_buf(),
+                source,
+            })?;
+    }
     let place = place(path);
     let plans = [kkt_rules::plan()];
     place
         .migrate_plans(&plans)
         .and_then(|_| place.open_plans(&plans))
         .map(Db::new)
-        .map_err(|source| OpenError {
+        .map_err(|source| OpenError::Open {
             path: path.to_path_buf(),
             source,
         })
@@ -62,30 +82,77 @@ pub fn open(path: &Path) -> Result<Db, OpenError> {
 /// Changes nothing.
 pub fn pending_upgrade(path: &Path) -> Result<Option<PendingUpgrade>, PendingError> {
     let place = place(path);
-    let plans = [kkt_rules::plan()];
-    let unreadable = |source| PendingError {
-        path: path.to_path_buf(),
-        source,
-    };
-    let upgrades = place.pending_plans(&plans).map_err(unreadable)?;
+    place
+        .pending_plans(&[kkt_rules::plan()])
+        .and_then(|upgrades| Ok(described(upgrades, place.adoption()?)))
+        .map_err(|source| PendingError {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+/// The upgrade to tables already there, if `upgrades` has one or an older
+/// file is adopted, from its version `adopted`.
+fn described(upgrades: Vec<Upgrade>, adopted: Option<i64>) -> Option<PendingUpgrade> {
     let core = |u: &Upgrade| format!("{} {}", u.set, u.to);
-    if let Some(old) = place.adoption().map_err(unreadable)? {
+    if let Some(old) = adopted {
         let to = match upgrades.first() {
             Some(u) => core(u),
-            None => format!("{} {}", kkt_rules::CORE, plans[0].migrations.len()),
+            None => format!("{} {}", kkt_rules::CORE, kkt_rules::plan().migrations.len()),
         };
-        return Ok(Some(PendingUpgrade {
+        return Some(PendingUpgrade {
             from: old.to_string(),
             to,
-        }));
+        });
     }
-    Ok(upgrades
+    upgrades
         .into_iter()
         .find(|u| u.from > 0)
         .map(|u| PendingUpgrade {
             from: format!("{} {}", u.set, u.from),
             to: core(&u),
-        }))
+        })
+}
+
+/// The database file at `path`, locked for an upgrade: no other kkt opens
+/// it until the upgrade ends or this is dropped. Clears away what an
+/// interrupted upgrade left.
+pub struct Locked {
+    path: PathBuf,
+    lock: UpgradeLock,
+}
+
+/// Locks the existing database file at `path` for an upgrade.
+pub fn lock_for_upgrade(path: &Path) -> Result<Locked, UpgradeError> {
+    Ok(Locked {
+        path: path.to_path_buf(),
+        lock: place(path).lock_for_upgrade()?,
+    })
+}
+
+impl Locked {
+    /// As [`pending_upgrade`].
+    pub fn pending_upgrade(&self) -> Result<Option<PendingUpgrade>, PendingError> {
+        self.lock
+            .pending_plans(&[kkt_rules::plan()])
+            .and_then(|upgrades| Ok(described(upgrades, self.lock.adoption()?)))
+            .map_err(|source| PendingError {
+                path: self.path.clone(),
+                source,
+            })
+    }
+
+    /// As [`copy`], to the new file `to`.
+    pub fn copy_to(&self, to: &Path) -> Result<(), kkt_backup_os::CopyError> {
+        Ok(self.lock.copy_to(to)?)
+    }
+
+    /// Brings the tables up to date on a copy, which then takes the file's
+    /// place, and lets the file go.
+    pub fn upgrade(self) -> Result<(), UpgradeError> {
+        self.lock
+            .upgrade(|copy| copy.migrate_plans(&[kkt_rules::plan()]).map(drop))
+    }
 }
 
 /// The highest message ID in the database at `path`, for a backup's

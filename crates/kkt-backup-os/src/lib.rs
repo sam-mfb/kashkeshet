@@ -106,7 +106,12 @@ where
 
     fn unmark(&self, backup: &Path) -> Result<(), BackupError> {
         let mark = backup.join(UNFINISHED_FILE);
-        std::fs::remove_file(&mark).map_err(|e| BackupError::file(FileAction::Remove, mark, e))
+        match std::fs::remove_file(&mark) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(BackupError::file(FileAction::Remove, mark, e))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// A finished backup takes its partial name first, so that it is never

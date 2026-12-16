@@ -12,6 +12,18 @@ the section for `X.Y.Z`.
 
 ## 2.0.0
 
+### Before you upgrade
+
+- **Stop every other program that uses the database, and keep it stopped until the upgrade ends.** The first start upgrades the database's tables. The server does not answer until that is done, which can take a minute or more for a million messages; its log has a line when the upgrade starts and one when it ends.
+- **The upgrade needs free disk space of about 2.4 times the database's size,** for a backup and for the copy it works on. The log has a warning if the disk looks too small.
+- **The database must be on a disk that supports file locks (`flock`).** On one that does not, the upgrade refuses and changes nothing; move the database to a local disk first.
+
+### Changes
+
+- **A failed or interrupted upgrade leaves the database as it was.** The server backs the database up, upgrades a copy, checks it and only then puts it in the original's place. If that fails, the server does not start and the log says why; the version you had before still opens the database.
+- **A server that keeps failing to upgrade no longer loses older backups or fills the disk.** Older backups in `upgrade-backups` are pruned only once an upgrade has succeeded, and a start whose upgrade failed and changed nothing removes the backup it had just made. See [backups](docs/backup.md#before-an-upgrade).
+- **A small file named like the database with `.guard` added now stays beside it.** It is how one kkt knows another has the database open.
+
 ### For crates that depend on kkt's crates by git
 
 - **`kkt-db`** adds `Connection::search_in` for a checked migration's
