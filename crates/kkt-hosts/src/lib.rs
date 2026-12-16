@@ -193,8 +193,12 @@ pub fn public_address(setting: &'static str, text: &str) -> Result<PublicAddress
     }
     // The host must be one a URL names, in the form a URL writes it.
     // `url` parses the text privately — no `url` type or error leaves
-    // this crate — and the configured host, lowercased (and without
-    // its IPv6 brackets), must equal the host the parser gives back.
+    // this crate — and the configured host, with ASCII letters folded
+    // to lower case (and without its IPv6 brackets), must equal the
+    // host the parser gives back. ASCII-only folding, never Unicode:
+    // a letter such as `K`, which Unicode folds to `k`, must not be
+    // made equal to the ASCII host it resembles, so the refusal can
+    // name that host as the form to write.
     // So an IPv4 address in another spelling (`0x7f.1`, `127.1`), a
     // name the parser would write differently, and a name with
     // non-ASCII letters are all refused, and the refusal says the form
@@ -205,7 +209,7 @@ pub fn public_address(setting: &'static str, text: &str) -> Result<PublicAddress
     } else {
         rest.split(':').next().unwrap_or(rest)
     }
-    .to_lowercase();
+    .to_ascii_lowercase();
     let parsed = url::Url::parse(text).map_err(|_| {
         refused(format!(
             "must be a host name or IP address with an optional port \
@@ -623,6 +627,13 @@ mod tests {
             .expect_err("a non-ASCII host name");
         assert_eq!(err.name, "mcp_public_address");
         assert!(err.rule.contains("xn--mnchen-3ya.example"), "{}", err.rule);
+        // A letter Unicode would fold to an ASCII one is not folded
+        // here: the Kelvin sign is refused, and the refusal names the
+        // ASCII host it resembles as the form to write.
+        let err = public_address("mcp_public_address", "https://Kkt.example")
+            .expect_err("the Kelvin sign is no ASCII letter");
+        assert_eq!(err.name, "mcp_public_address");
+        assert!(err.rule.contains("\"kkt.example\""), "{}", err.rule);
         // The `xn--` form itself is a good host.
         let valid = public_address("mcp_public_address", "https://xn--mnchen-3ya.example")
             .expect("the ASCII form");
