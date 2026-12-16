@@ -46,21 +46,23 @@ use std::sync::Arc;
 pub struct AppConfig {
     /// Who may call `/mcp` at all. The web page is not covered.
     pub admission: Admission,
-    /// Who may sign in to the operator web page.
+    /// Who may sign in to the operator web page assembled by [`build`].
     pub web_admission: Admission,
     /// Who may call `/mcp-admin`: kkt's admin key, or another mode that asks
     /// for a credential (there is no open one). `None` turns `/mcp-admin`
     /// off: it is not served at all.
     pub admin_admission: Option<AdminAdmission>,
-    /// The text of the server's instructions file, if it has one, even when
-    /// it is empty. `None`: agents get kkt-mcp's built-in instructions. See
-    /// [`AppConfig::agent_instructions`].
+    /// The text of the server's instructions file, if supplied.
+    /// [`build`] uses it in place of the built-in instructions, even when
+    /// it is empty. `build_product` appends any nonblank text to the shared
+    /// product instructions.
     pub instructions: Option<String>,
 }
 
 impl AppConfig {
-    /// The instructions every agent that connects is sent: those configured,
-    /// or the built-in ones. The record of the server run hashes this text.
+    /// The base agent instructions sent by [`build`], using the configured
+    /// text if present and the built-in instructions otherwise. The kkt and
+    /// kkt-keymode programs hash this text in their server run records.
     pub fn agent_instructions(&self) -> &str {
         mcp::agent_instructions(self.instructions.as_deref())
     }

@@ -222,6 +222,51 @@ async fn the_two_mounted_endpoints_check_bearers_and_run_the_right_tools() {
 }
 
 #[tokio::test]
+async fn each_mcp_endpoint_challenges_a_credential_for_the_other() {
+    let product = Fixture::start().await;
+    for (path, bearer, metadata, tool) in [
+        (MCP, ADMIN, AGENT_METADATA, "echo_as_avatar"),
+        (MCP_ADMIN, AGENT, ADMIN_METADATA, "named_swarm"),
+    ] {
+        let response = product
+            .rpc(path, Some(bearer), "tools/list", json!({}))
+            .await;
+        challenged(response, metadata, tool).await;
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_server_ends_pending_requests_at_both_mcp_endpoints() {
+    for (path, bearer, read, tool) in [
+        (MCP, AGENT, "avatar", "whoami"),
+        (MCP_ADMIN, ADMIN, "operator_in", "list_channels"),
+    ] {
+        let product = Fixture::start().await;
+        let (token, _) = seed(&product, main(), "main room", "local message").await;
+        let (entered, resume) = product.access.pause_after(read, 0);
+        let arguments = if path == MCP {
+            json!({"token": token})
+        } else {
+            json!({"swarm": main()})
+        };
+        // Hold the identity read until the HTTP request returns. The stopped
+        // listener lets requests already in progress finish, so the MCP
+        // transport must cancel this request for it to return.
+        let stop = async {
+            wait_for_signal(entered).await;
+            product.stop();
+        };
+        let (response, ()) = tokio::join!(product.call(path, bearer, tool, arguments), stop);
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{path}"
+        );
+        drop(resume);
+    }
+}
+
+#[tokio::test]
 async fn a_list_of_swarms_requires_one_consistent_authorization_read() {
     let product = Fixture::start().await;
     let listed = result(product.call(MCP_ADMIN, ADMIN, "my_swarms", json!({})).await).await;

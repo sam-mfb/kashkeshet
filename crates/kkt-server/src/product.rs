@@ -31,9 +31,18 @@ pub enum ProductRefused {
     Page(#[from] web::OpenAccess),
 }
 
-/// Mounts the redirect page and the product MCP endpoints. The product
-/// supplies its own page gate. `config.admin_admission` controls whether
+/// Mounts the redirect page and the product MCP endpoints.
+///
+/// The redirect page uses `product.gate` and ignores `config.web_admission`.
+/// The agent endpoint appends any nonblank `config.instructions` to the
+/// shared product instructions. `config.admin_admission` controls whether
 /// `/mcp-admin` is mounted.
+///
+/// With [`Admission::Open`](kkt_admission::Admission::Open), the product's
+/// [`Identify`](kkt_identity::Identify) is the only credential check on
+/// `/mcp` and must refuse callers without a credential.
+/// The product must supply valid protected resource metadata URLs. The
+/// builder uses them in the challenges without validating them.
 pub fn build_product<S: web::Held>(
     parts: Parts,
     config: AppConfig,

@@ -550,10 +550,14 @@ impl Fixture {
         )
         .await
     }
+
+    pub fn stop(&self) {
+        self.shutdown.stop();
+    }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        self.shutdown.stop();
+        self.stop();
     }
 }
