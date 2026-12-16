@@ -3015,6 +3015,20 @@
    "at": "Client::configured_url",
    "param": "host",
    "why": "agent commands configure clients but do not read their configured addresses"
+  },
+  {
+   "crate": "kkt-web",
+   "to": "kkt-web",
+   "at": "router_with_redirect",
+   "param": "api",
+   "why": "router_with_redirect is an entry point of its own behind multi_org, for a product built on the shared crates; router does not call it, and no program in this workspace mounts it"
+  },
+  {
+   "crate": "kkt-web",
+   "to": "kkt-web",
+   "at": "router_with_redirect",
+   "param": "log",
+   "why": "router_with_redirect is an entry point of its own behind multi_org, for a product built on the shared crates; router does not call it, and no program in this workspace mounts it"
   }
  ],
  "not_filled": [
