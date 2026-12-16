@@ -231,12 +231,12 @@
   },
   "kkt-backup": {
    "layer": "operations",
-   "concern": "Backups, as a contract: each backup's name, contents, file modes and retention, which server a backup acts on, which key files it holds, and where it goes. `Backups` writes a backup into a folder and prunes old ones, and an operating-system crate implements it.",
+   "concern": "Backups, as a contract: each backup's name, contents, file modes and retention, which server a backup acts on, which key files it holds, and where it goes. `Backups` writes a backup into a folder and prunes old ones, `UnfinishedBackups` settles those of interrupted upgrades, and an operating-system crate implements both.",
    "kind": "contract"
   },
   "kkt-backup-os": {
    "layer": "operations",
-   "concern": "Implements kkt-backup's `Backups` on disk: it writes each backup folder and removes the old ones, with the database copy it is given.",
+   "concern": "Implements kkt-backup's `Backups` and `UnfinishedBackups` on disk: it writes each backup folder and removes the old ones, with the database copy it is given.",
    "kind": "effect"
   },
   "kkt-lane-files": {
@@ -327,7 +327,7 @@
   "kkt-files": {
    "layer": "platform",
    "kind": "effect",
-   "concern": "General file access: reading and writing whole files, listing folders, making, renaming and removing files and folders, private files, absolute and canonical paths, and the folder the process works in."
+   "concern": "General file access: reading and writing whole files, listing folders, making, renaming and removing files and folders, private files, a file's size and a disk's free space, absolute and canonical paths, and the folder the process works in."
   },
   "kkt-listen": {
    "layer": "platform",

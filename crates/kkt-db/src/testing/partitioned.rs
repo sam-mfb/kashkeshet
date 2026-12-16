@@ -11,6 +11,7 @@ use crate::{
 /// Runs partitioned search and integrity checks on fresh databases.
 pub async fn conformance_partitioned(make: impl Fn() -> Box<dyn CheckedPlace>) {
     partition_search(make()).await;
+    row_id_update_refused(make()).await;
     write_failure(make()).await;
     for corruption in [IndexCorruption::MissingRow, IndexCorruption::WrongPartition] {
         index_failure(make(), corruption).await;
@@ -260,6 +261,149 @@ async fn partition_search(place: Box<dyn CheckedPlace>) {
         .await
         .unwrap();
     assert_eq!(found, [5, 6]);
+}
+
+async fn row_id_update_refused(place: Box<dyn CheckedPlace>) {
+    let extra = Plan {
+        name: "rowids",
+        migrations: vec![Migration::Checked(CheckedMigration {
+            steps: vec![
+                Step::AddTable(
+                    Table::new(
+                        "flags",
+                        vec![
+                            Column::bool("id"),
+                            Column::text("partition"),
+                            Column::text("body"),
+                        ],
+                        vec!["id"],
+                    )
+                    .constraint(Constraint::Fixed("partition")),
+                ),
+                Step::AddTable(
+                    Table::new(
+                        "keyed",
+                        vec![
+                            Column::key("id"),
+                            Column::text("partition"),
+                            Column::text("body"),
+                        ],
+                        vec!["id"],
+                    )
+                    .constraint(Constraint::Fixed("partition")),
+                ),
+                Step::AddTable(
+                    Table::new(
+                        "docs",
+                        vec![
+                            Column::text("slug"),
+                            Column::text("partition"),
+                            Column::text("body"),
+                        ],
+                        vec!["slug"],
+                    )
+                    .constraint(Constraint::Fixed("partition")),
+                ),
+            ],
+            checked: vec![add_index("flags"), add_index("keyed"), add_index("docs")],
+            pairs: Vec::new(),
+        })],
+    };
+    let db = FaultyBackend::new(place.open_plans(&[plan(), extra]).unwrap());
+    let expected = Err(DbError::Schema(
+        "new_notes.id is the row ID of a partitioned table and cannot be updated".into(),
+    ));
+    BackendExt::write(&db, move |c| {
+        c.insert(&note("new_notes", 1, "East", "alpha bird"))?;
+        c.insert(
+            &Insert::new("flags")
+                .value("id", false)
+                .value("partition", "East")
+                .value("body", "flag bird"),
+        )?;
+        c.insert(
+            &Insert::new("keyed")
+                .value("partition", "East")
+                .value("body", "keyed bird"),
+        )?;
+        c.insert(
+            &Insert::new("docs")
+                .value("slug", "first")
+                .value("partition", "East")
+                .value("body", "doc bird"),
+        )?;
+
+        for attempted in [
+            Update::new("new_notes", Condition::Eq(col("id"), 1.into())).set("id", 99),
+            Update::new("new_notes", Condition::Eq(col("id"), 1.into()))
+                .set("body", "mutated word")
+                .set("id", 99),
+            Update::new("new_notes", Condition::Eq(col("id"), 1.into())).set_if_null("id", 99),
+            Update::new("new_notes", Condition::Eq(col("id"), 1.into())).set("id", 1),
+        ] {
+            assert_eq!(c.update(&attempted), expected);
+        }
+        assert_eq!(
+            c.update(&Update::new("flags", Condition::Eq(col("id"), false.into())).set("id", true)),
+            Err(DbError::Schema(
+                "flags.id is the row ID of a partitioned table and cannot be updated".into()
+            )),
+        );
+        assert_eq!(
+            c.update(&Update::new("keyed", Condition::Eq(col("id"), 1.into())).set("id", 2)),
+            Err(DbError::Schema(
+                "keyed.id is assigned by the database".into()
+            )),
+        );
+
+        // Text primary keys are not the row ID, so updating them stays allowed.
+        assert_eq!(
+            c.update(
+                &Update::new("docs", Condition::Eq(col("slug"), "first".into()))
+                    .set("slug", "renamed")
+            )?,
+            1
+        );
+
+        // Nothing from the refused `new_notes` updates was written, and a
+        // subsequent insert at ID 99 sees no stale words from row 1.
+        c.insert(&note("new_notes", 99, "East", "fresh owl"))?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    BackendExt::read(&db, |c| {
+        let rows =
+            c.select(&Select::columns("new_notes", &["id", "body"]).order(Sort::asc(col("id"))))?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get::<i64>(0)?, 1);
+        assert_eq!(rows[0].get::<Option<String>>(1)?, Some("alpha bird".into()));
+        assert_eq!(rows[1].get::<i64>(0)?, 99);
+        assert_eq!(rows[1].get::<Option<String>>(1)?, Some("fresh owl".into()));
+        assert_eq!(found(c, "new_notes", "alpha", "East")?, [1]);
+        assert_eq!(found(c, "new_notes", "fresh", "East")?, [99]);
+        assert!(found(c, "new_notes", "mutated", "East")?.is_empty());
+
+        let doc_hits = c.search_in(
+            &Search {
+                select: Select::columns("docs", &["slug"]),
+                terms: vec!["doc".into()],
+                excerpt: Excerpt {
+                    open: "[",
+                    close: "]",
+                    ellipsis: "...",
+                    words: 5,
+                },
+            },
+            &"East".into(),
+        )?;
+        assert_eq!(doc_hits.len(), 1);
+        assert_eq!(doc_hits[0].row.get::<String>(0)?, "renamed");
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
 }
 
 async fn write_failure(place: Box<dyn CheckedPlace>) {

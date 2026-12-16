@@ -7,5 +7,8 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 kkt-scratch = { path = "../kkt-scratch" }

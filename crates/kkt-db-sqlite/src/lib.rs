@@ -37,7 +37,7 @@ mod tests;
 
 #[cfg(any(test, feature = "testing"))]
 pub use open::MemoryPlace;
-pub use open::{CreateError, SqlitePlace, copy_database};
+pub use open::{CreateError, SqlitePlace, UpgradeLock, copy_database};
 pub use staged::{StepError, UpgradeError, UpgradeStep};
 
 use std::time::Duration;

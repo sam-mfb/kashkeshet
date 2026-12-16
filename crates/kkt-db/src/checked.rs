@@ -45,6 +45,10 @@ pub enum CheckedStep {
         reference: &'static str,
         columns: Vec<(&'static str, &'static str)>,
     },
+    /// Indexes `column` separately for each value of `partition` (which must
+    /// be fixed, non-null text with no default). An update that would change
+    /// the row ID of `table` is refused before anything is written, with a
+    /// [`DbError::Schema`] error naming `table`.
     AddSearch {
         table: &'static str,
         column: &'static str,
