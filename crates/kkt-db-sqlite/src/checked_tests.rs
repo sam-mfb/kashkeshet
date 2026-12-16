@@ -1,0 +1,425 @@
+//! Exercise the checked contract using SQLite itself.
+
+use super::{Evolver, MemoryPlace, Options, SqlitePlace};
+use crate::{partition, sql};
+use kkt_db::search::{Excerpt, Search};
+use kkt_db::testing::{
+    CheckedPlace, IndexCorruption, Place, conformance_checked, conformance_partitioned,
+};
+use kkt_db::{
+    Backend, BackendExt, CheckedMigration, CheckedStep, Column, Constraint, DbError, Evolve,
+    EvolveChecked, Insert, Legacy, Migration, Pair, Plan, Schema, Select, Set, Step, Table,
+    Upgrade,
+};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::{Connection, ffi};
+use std::cell::Cell;
+use std::sync::Arc;
+
+struct CheckedMemory {
+    db: MemoryPlace,
+    damage: Cell<Option<(&'static str, IndexCorruption)>>,
+}
+
+impl CheckedMemory {
+    fn new() -> Self {
+        Self {
+            db: MemoryPlace::new().unwrap(),
+            damage: Cell::new(None),
+        }
+    }
+
+    fn evolver(&self) -> Evolver<'_> {
+        Evolver {
+            conn: &self.db.conn,
+        }
+    }
+}
+
+impl Place for CheckedMemory {
+    fn open(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
+        self.db.open(sets)
+    }
+
+    fn pending(&self, sets: &[Set]) -> Result<Vec<Upgrade>, DbError> {
+        self.db.pending(sets)
+    }
+}
+
+impl Evolve for CheckedMemory {
+    fn version(&self, set: &'static str) -> Result<u32, DbError> {
+        self.evolver().version(set)
+    }
+
+    fn apply(
+        &self,
+        set: &'static str,
+        version: u32,
+        before: &Schema,
+        after: &Schema,
+        steps: &[Step],
+    ) -> Result<(), DbError> {
+        self.evolver().apply(set, version, before, after, steps)
+    }
+}
+
+impl EvolveChecked for CheckedMemory {
+    fn apply_checked(
+        &self,
+        set: &'static str,
+        version: u32,
+        before: &Schema,
+        after: &Schema,
+        migration: &CheckedMigration,
+    ) -> Result<(), DbError> {
+        self.evolver()
+            .apply_checked(set, version, before, after, migration)
+    }
+
+    fn pending_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        self.evolver().pending_plans(plans)
+    }
+
+    fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        let Some((table, corruption)) = self.damage.take() else {
+            return self.evolver().migrate_plans(plans);
+        };
+        let mut plans = plans.to_vec();
+        let pair = plans
+            .iter_mut()
+            .flat_map(|plan| &mut plan.migrations)
+            .find_map(|migration| {
+                let Migration::Checked(migration) = migration else {
+                    return None;
+                };
+                migration.pairs.iter_mut().find(|pair| pair.new == table)
+            })
+            .expect("fixture has a copy to corrupt");
+        // SAFETY: the place owns this handle until the synchronous migration
+        // and its callbacks finish. The test uses it only inside the callback,
+        // while the production evolver holds the lock.
+        let handle = unsafe { self.db.conn.lock().unwrap().handle() };
+        let copy = std::mem::replace(&mut pair.copy, damage_after_copy);
+        DAMAGE.with(|slot| {
+            assert!(
+                slot.replace(Some(Damage {
+                    table,
+                    corruption,
+                    copy,
+                    handle
+                }))
+                .is_none()
+            )
+        });
+        let result = self.evolver().migrate_plans(&plans);
+        DAMAGE.with(|slot| assert!(slot.take().is_none(), "the index was never damaged"));
+        result
+    }
+}
+
+impl CheckedPlace for CheckedMemory {
+    fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        self.db.open_plans(plans)
+    }
+
+    fn fail_next_drop(&self, table: &'static str) -> DbError {
+        let mut armed = true;
+        self.db.conn.lock().unwrap().authorizer(Some(move |context: AuthContext<'_>| {
+            if armed && matches!(context.action, AuthAction::DropTable { table_name } if table_name == table) {
+                armed = false;
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        })).unwrap();
+        DbError::Backend("not authorized".into())
+    }
+
+    fn corrupt_next_index(&self, table: &'static str, corruption: IndexCorruption) {
+        self.damage.set(Some((table, corruption)));
+    }
+}
+
+struct Damage {
+    table: &'static str,
+    corruption: IndexCorruption,
+    copy: fn(&kkt_db::Connection) -> Result<(), DbError>,
+    handle: *mut ffi::sqlite3,
+}
+
+thread_local! {
+    static DAMAGE: Cell<Option<Damage>> = const { Cell::new(None) };
+}
+
+fn damage_after_copy(connection: &kkt_db::Connection) -> Result<(), DbError> {
+    let damage = DAMAGE.with(|slot| slot.take().expect("index damage was scheduled"));
+    (damage.copy)(connection)?;
+    // SAFETY: this borrows the same handle for one synchronous callback,
+    // with no statement running on it. The temporary wrapper never closes
+    // the handle, and the evolver still owns its mutex guard.
+    let conn = unsafe { Connection::from_handle(damage.handle) }.unwrap();
+    let indexes = partition::indexes(&conn, damage.table).unwrap();
+    let from = &indexes[0];
+    let rowid: i64 = conn
+        .query_row(
+            &format!("SELECT rowid FROM {} ORDER BY rowid LIMIT 1", sql::q(from)),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    match damage.corruption {
+        IndexCorruption::MissingRow => partition::remove(&conn, from, rowid).unwrap(),
+        IndexCorruption::WrongPartition => partition::set(&conn, &indexes[1], rowid, None).unwrap(),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_keeps_the_checked_contract() {
+    conformance_checked(|| Box::new(CheckedMemory::new())).await;
+}
+
+#[tokio::test]
+async fn sqlite_keeps_the_partitioned_contract() {
+    conformance_partitioned(|| Box::new(CheckedMemory::new())).await;
+}
+
+fn table(name: &'static str) -> Table {
+    Table::new(
+        name,
+        vec![Column::key("id"), Column::text("body")],
+        vec!["id"],
+    )
+}
+
+fn legacy_plan() -> Plan {
+    Plan {
+        name: "notes",
+        migrations: vec![
+            Migration::Ordinary(vec![Step::AddTable(table("notes"))]),
+            Migration::Checked(CheckedMigration {
+                steps: vec![Step::AddTable(table("new_notes"))],
+                checked: vec![],
+                pairs: vec![Pair {
+                    old: "notes",
+                    new: "new_notes",
+                    carry_key: true,
+                    copy: |c| {
+                        assert_eq!(c.last_key()?, 9);
+                        for row in c.select(&Select::columns("notes", &["id", "body"]))? {
+                            c.insert(
+                                &Insert::new("new_notes")
+                                    .value("id", row.get::<i64>(0)?)
+                                    .value("body", row.get::<String>(1)?),
+                            )?;
+                        }
+                        Ok(())
+                    },
+                    check: |c| {
+                        assert_eq!(c.last_key()?, 9);
+                        let old = c.select(&Select::columns("notes", &["id", "body"]))?;
+                        assert_eq!(
+                            old,
+                            c.select(&Select::columns("new_notes", &["id", "body"]))?
+                        );
+                        Ok(())
+                    },
+                }],
+            }),
+        ],
+    }
+}
+
+#[tokio::test]
+async fn file_plan_adopts_and_migrates_in_one_transaction_and_preserves_journal_mode() {
+    for journal in ["delete", "wal"] {
+        let scratch = kkt_scratch::Dir::new(&format!("sqlite-plan-adoption-{journal}"));
+        let path = scratch.join("old.db");
+        let missing = SqlitePlace::new(&path, Options::DEFAULT);
+        assert_eq!(
+            missing.pending_plans(&[legacy_plan()]).unwrap(),
+            [Upgrade {
+                set: "notes",
+                from: 0,
+                to: 2
+            }]
+        );
+        assert!(!path.exists());
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", journal).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
+             INSERT INTO notes VALUES (4, 'old'), (9, 'deleted');
+             DELETE FROM notes WHERE id = 9;
+             PRAGMA user_version = 42;",
+        )
+        .unwrap();
+        drop(conn);
+        let original = std::fs::read(&path).unwrap();
+        let place = SqlitePlace::new(&path, Options::DEFAULT).adopting(Legacy {
+            set: "notes",
+            adopted: vec![(42, 1)],
+            dropped: Vec::new(),
+            too_old: "unsupported legacy file".into(),
+        });
+        let expect_upgrade = vec![Upgrade {
+            set: "notes",
+            from: 1,
+            to: 2,
+        }];
+        assert_eq!(
+            place.pending_plans(&[legacy_plan()]).unwrap(),
+            expect_upgrade
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let mut plan = legacy_plan();
+        let Migration::Checked(migration) = &mut plan.migrations[1] else {
+            unreachable!("the fixture has a checked replacement");
+        };
+        let check = std::mem::replace(&mut migration.pairs[0].check, |_| {
+            Err(DbError::Backend("notes replacement check refused".into()))
+        });
+        assert_eq!(
+            place.migrate_plans(std::slice::from_ref(&plan)),
+            Err(DbError::Backend("notes replacement check refused".into()))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(
+            place.pending_plans(std::slice::from_ref(&plan)).unwrap(),
+            expect_upgrade
+        );
+
+        let Migration::Checked(migration) = &mut plan.migrations[1] else {
+            unreachable!("the fixture has a checked replacement");
+        };
+        migration.pairs[0].check = check;
+        let plans = [plan];
+        assert_eq!(place.migrate_plans(&plans).unwrap(), expect_upgrade);
+        assert!(place.pending_plans(&plans).unwrap().is_empty());
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            conn.pragma_query_value::<String, _>(None, "journal_mode", |row| row.get(0))
+                .unwrap(),
+            journal
+        );
+        drop(conn);
+
+        let db = place.open_plans(&plans).unwrap();
+        let next = BackendExt::write(&*db, |c| {
+            c.insert(&Insert::new("new_notes").value("body", "new"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(next, Some(10));
+    }
+}
+
+fn partition_plan() -> Plan {
+    Plan {
+        name: "notes",
+        migrations: vec![Migration::Checked(CheckedMigration {
+            steps: vec![Step::AddTable(
+                Table::new(
+                    "notes",
+                    vec![
+                        Column::key("id"),
+                        Column::text("partition"),
+                        Column::text("body"),
+                    ],
+                    vec!["id"],
+                )
+                .constraint(Constraint::Fixed("partition")),
+            )],
+            checked: vec![CheckedStep::AddSearch {
+                table: "notes",
+                column: "body",
+                partition: "partition",
+            }],
+            pairs: Vec::new(),
+        })],
+    }
+}
+
+#[tokio::test]
+async fn rollback_removes_a_new_partitions_physical_index() {
+    let place = MemoryPlace::new().unwrap();
+    let db = place.open_plans(&[partition_plan()]).unwrap();
+    let failed = BackendExt::write(&*db, |c| {
+        c.insert(
+            &Insert::new("notes")
+                .value("partition", "rollback")
+                .value("body", "green bird"),
+        )?;
+        Err::<(), _>(DbError::Backend("abort the write".into()))
+    })
+    .await;
+    assert_eq!(failed, Err(DbError::Backend("abort the write".into())));
+    let conn = place.conn.lock().unwrap();
+    assert!(!partition::exists(&conn, &partition::name("notes", "rollback")).unwrap());
+}
+
+#[tokio::test]
+async fn a_partition_search_reads_only_its_fts_table() {
+    let place = MemoryPlace::new().unwrap();
+    let db = place.open_plans(&[partition_plan()]).unwrap();
+    BackendExt::write(&*db, |c| {
+        for partition in ["East", "east", ""] {
+            c.insert(
+                &Insert::new("notes")
+                    .value("partition", partition)
+                    .value("body", "green bird"),
+            )?;
+        }
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reads = observed.clone();
+    place
+        .conn
+        .lock()
+        .unwrap()
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read { table_name, .. } = ctx.action {
+                reads.lock().unwrap().push(table_name.to_string());
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+    BackendExt::read(&*db, |c| {
+        let search = Search {
+            select: Select::columns("notes", &["id"]),
+            terms: vec!["green".into()],
+            excerpt: Excerpt {
+                open: "[",
+                close: "]",
+                ellipsis: "...",
+                words: 5,
+            },
+        };
+        let hits = c.search_in(&search, &"East".into())?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].row.get::<i64>(0)?, 1);
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    let target = partition::name("notes", "East");
+    let sqlite_reads = observed.lock().unwrap();
+    assert!(sqlite_reads.contains(&target));
+    for table in sqlite_reads
+        .iter()
+        .filter(|table| table.starts_with("kkt_fts_"))
+    {
+        assert!(
+            table == &target || table.starts_with(&format!("{target}_")),
+            "{table}"
+        );
+    }
+    assert!(!sqlite_reads.contains(&sql::search_table("notes")));
+    assert_eq!(target, "kkt_fts_notes_p45617374");
+    assert_eq!(partition::name("notes", ""), "kkt_fts_notes_p");
+}
