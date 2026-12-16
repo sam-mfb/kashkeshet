@@ -79,8 +79,9 @@ upgrade, the server backs it up inside the volume and migrates a separate
 copy before answering requests. For the default database, the backup goes
 under `/data/.local/share/kashkeshet/upgrade-backups`. Follow progress with
 `docker compose logs kkt`, or read the `log_file` named in the kkt config.
-A managed `kkt upgrade` also reports the migration backup location. Making
-your own backup first, as above, also puts one on the host.
+For a managed upgrade, `kkt upgrade` names the backup directory for the
+default database and points to the container log for the completed path.
+Making your own backup first, as above, also puts one on the host.
 
 The filesystem backing the volume must support `flock` and have room for
 both the backup and the staged copy. See [upgrade timing and disk space](backup.md#before-an-upgrade).
@@ -147,10 +148,14 @@ you also need to restore them.
 ## Rolling back a `kkt backup` copy
 
 To return to 1.1.0, set `KKT_VERSION=1.1.0` in `.env` or select the
-1.1.0 image in your Compose file. Use the database-only backup made just
-before the upgrade or a full backup taken on 1.1.0. Keep any other
-containers or commands using the volume stopped during the restore.
-Replace the example backup folder below with yours.
+1.1.0 image in your Compose file. If the upgrade log says the database
+was unchanged, run `docker compose up -d` with the existing database.
+If it says the database was upgraded, or you cannot tell whether it
+changed, restore a backup before starting the old image. Use the
+database-only backup made just before the upgrade or a full backup
+taken on 1.1.0. Keep any other containers or commands using the volume
+stopped during the restore. Replace the example backup folder below with
+yours.
 
 ```
 docker compose stop kkt &&

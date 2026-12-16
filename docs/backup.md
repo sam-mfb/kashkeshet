@@ -67,7 +67,7 @@ warns if available space on the database disk is below about 2.4 times the
 combined size of the database file and its WAL. If `upgrade-backups` is on a
 separate disk, check the available space there as well. A backup or upgrade
 failure stops startup. If the backup fails, the old schema stays in place.
-If the migration fails, the log says whether the database was replaced.
+If the migration fails, check the log before deciding whether to restore.
 
 These measurements are for the migration on a copy of a generated 1.1.0
 database, using a release build with SQLite in rollback journal mode. Total
@@ -83,18 +83,21 @@ to start. See [the migration benchmark](https://github.com/sam-mfb/kashkeshet/pu
 
 After a successful upgrade, the server normally keeps the newest five
 migration backups. To set a different number, use `upgrade_backups_kept` or
-`--upgrade-backups-kept`. After an interrupted upgrade, the next start
-cleans up the staging area and retries if the database still needs an
-upgrade. Backups from interrupted upgrades can stay longer so a retry keeps
-a copy of the original. Backups you make with `kkt backup` are kept separately.
+`--upgrade-backups-kept`. Pruning always keeps the backup from the upgrade
+that just succeeded, even if other backups have later timestamps. After an
+interrupted upgrade, the next start cleans up the staging area and retries
+if the database still needs an upgrade. Backups from interrupted upgrades
+can stay longer so a retry keeps a copy of the original. Backups you make
+with `kkt backup` are kept separately.
 
 A service upgrade makes a full backup before restarting the service. The
 running server may accept more messages after that copy. The new server
 therefore also takes the database-only copy immediately before migrating.
-The upgrade prints each newly completed migration backup path. If startup
-is still copying, the upgrade names the directory and `kkt service logs`
-shows the exact path when it finishes. Recording the optional highest ID
-on the migration copy runs independently of the migration.
+`kkt upgrade` reports the path of a new migration backup only once the
+upgrade has finished and the backup is kept. If the service is still
+upgrading when the command checks, it names the directory and points to
+`kkt service logs` for the completed path. Recording the optional highest
+ID on the migration copy runs independently of the migration.
 
 A managed Docker upgrade runs the backup command inside the old image.
 Images older than rc.3 omit the ID. Their private backup directory
@@ -152,13 +155,22 @@ latest message instead (see [Waiting](waiting.md)).
 
 ## Returning to 1.1.0
 
-Use the database-only backup in `upgrade-backups` made just before the
-upgrade, or a full backup taken on 1.1.0. The database-only backup is named
-for the version that made the copy and still holds the 1.1.0 schema. Keep
-the server stopped while [restoring the database](#restoring) and
-reinstalling the [1.1.0 binary](releases.md#installing). Then start the server
-using that binary. The restored database contains the messages and other
-changes recorded up to the backup.
+Stop the server before switching versions. If the upgrade log says the
+database was unchanged, reinstall the [1.1.0 binary](releases.md#installing)
+and start it with the existing database. If the failed attempt made a
+migration backup, the server removes it unless it replaced an identical
+earlier backup.
+
+An upgraded database requires the newer version of kkt. If 1.1.0 opens
+the upgraded file, startup stops with
+`the database's core tables are at version 3, newer than this version knows (2)`.
+If the log says the database was upgraded, or you cannot tell whether it
+changed, keep the server stopped and [restore the database](#restoring)
+before starting 1.1.0. Use the database-only backup in `upgrade-backups`
+made just before the upgrade, or a full backup taken on 1.1.0. The
+database-only backup is named for the version that made the copy and
+still holds the 1.1.0 schema. The restored database contains the messages
+and other changes recorded up to the backup.
 
 For containers, follow [the Docker restore steps](docker.md#rolling-back-a-kkt-backup-copy)
 with `KKT_VERSION=1.1.0`.
