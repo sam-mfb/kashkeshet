@@ -311,11 +311,25 @@ jobs:
       "packages": "write"
     env:
       IMAGE: ghcr.io/${{ github.repository }}
+      BUILDKIT_IMAGE: moby/buildkit:buildx-stable-1
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Fetch Docker base images
+        id: bases
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          contexts="$(bash .github/scripts/prepare-docker-bases.sh "$PLATFORM" "$RUNNER_TEMP/docker-bases" "$BUILDKIT_IMAGE")"
+          {
+            echo 'contexts<<EOF'
+            printf '%s\n' "$contexts"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
@@ -326,6 +340,7 @@ jobs:
         with:
           # The local checkout, so the build sees .git and records the commit.
           context: .
+          build-contexts: ${{ steps.bases.outputs.contexts }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Keep the digest
@@ -355,7 +370,6 @@ jobs:
           pattern: image-digest-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io

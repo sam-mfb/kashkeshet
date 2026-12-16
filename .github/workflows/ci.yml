@@ -177,8 +177,16 @@ jobs:
         run: |
           bash .github/scripts/build-release-artifacts.sh --artifacts=local --target=x86_64-unknown-linux-gnu --print=linkage --output-format=json > "$RUNNER_TEMP/dist-manifest.json"
           python3 .github/scripts/check-release.py x86_64-unknown-linux-gnu
+      - name: Fetch Docker base images
+        run: |
+          bash .github/scripts/prepare-docker-bases.sh linux/amd64 "$RUNNER_TEMP/docker-bases" > "$RUNNER_TEMP/docker-contexts"
       - name: Build and check the Docker image
-        run: docker build --tag kkt-release-check .
+        run: |
+          args=()
+          while IFS= read -r context; do
+            args+=(--build-context "$context")
+          done < "$RUNNER_TEMP/docker-contexts"
+          docker build "${args[@]}" --tag kkt-release-check .
 
   # kkt-pro will depend on the shared crates by git. A crate outside the
   # workspace, depending that way on kkt-api-agent, kkt-rules, kkt-server and
