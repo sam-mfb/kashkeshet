@@ -3,7 +3,11 @@
 //! the store sees only the database it opens.
 
 use kkt_db::{DbError, Upgrade};
-use kkt_db_sqlite::{Options, SqlitePlace, UpgradeError, UpgradeLock, copy_database};
+use kkt_db_sqlite::{
+    AttributeNotKept, Options, SqlitePlace, UpgradeError, UpgradeLock, copy_database,
+};
+use kkt_log::{Level, Log};
+use kkt_log_tracing::TracingLog;
 use kkt_rules::Db;
 use std::path::{Path, PathBuf};
 
@@ -69,12 +73,20 @@ pub fn open(path: &Path) -> Result<Db, OpenError> {
     let pending = pending_upgrade(path)
         .map_err(|PendingError { path, source }| OpenError::Open { path, source })?;
     if pending.is_some() {
-        lock_for_upgrade(path)
+        let not_kept = lock_for_upgrade(path)
             .and_then(|locked| locked.upgrade())
             .map_err(|source| OpenError::Upgrade {
                 path: path.to_path_buf(),
                 source: Box::new(source),
             })?;
+        for attribute in not_kept {
+            TracingLog.record(
+                Level::Warn,
+                module_path!(),
+                format_args!("{attribute}"),
+                &[],
+            );
+        }
     }
     let place = place(path);
     let plans = [kkt_rules::plan()];
@@ -160,8 +172,8 @@ impl Locked {
     }
 
     /// Brings the tables up to date on a copy, which then takes the file's
-    /// place.
-    pub fn upgrade(&self) -> Result<(), UpgradeError> {
+    /// place. Returns the extended attributes the new file does not have.
+    pub fn upgrade(&self) -> Result<Vec<AttributeNotKept>, UpgradeError> {
         self.lock
             .upgrade(|copy| copy.migrate_plans(&[kkt_rules::plan()]).map(drop))
     }

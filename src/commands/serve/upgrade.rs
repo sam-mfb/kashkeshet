@@ -101,8 +101,13 @@ async fn upgrade(
             pending.from, pending.to
         ),
     );
-    if let Err(source) = locked.upgrade() {
-        return Err(failed(own, pending, source).await);
+    match locked.upgrade() {
+        Ok(not_kept) => {
+            for attribute in not_kept {
+                log(Level::Warn, format_args!("{attribute}"));
+            }
+        }
+        Err(source) => return Err(failed(own, pending, source).await),
     }
     log(
         Level::Info,
