@@ -2,12 +2,12 @@
 //! would upgrade, and copying it. The file is SQLite's (`kkt-db-sqlite`);
 //! the store sees only the database it opens.
 
+pub mod upgrade;
+
 use kkt_db::{DbError, Upgrade};
 use kkt_db_sqlite::{
     AttributeNotKept, Options, SqlitePlace, UpgradeError, UpgradeLock, copy_database,
 };
-use kkt_log::{Level, Log};
-use kkt_log_tracing::TracingLog;
 use kkt_rules::Db;
 use std::path::{Path, PathBuf};
 
@@ -20,25 +20,6 @@ pub enum OpenError {
         #[source]
         source: DbError,
     },
-    /// Its tables are an older version's, and were not brought up to date.
-    #[error("could not upgrade {}: {source}", path.display())]
-    Upgrade {
-        path: PathBuf,
-        #[source]
-        source: Box<UpgradeError>,
-    },
-}
-
-impl OpenError {
-    /// Whether the upgrade was refused because another program has the
-    /// database open.
-    pub fn in_use(&self) -> bool {
-        matches!(
-            self,
-            OpenError::Upgrade { source, .. }
-                if matches!(**source, UpgradeError::GuardHeld | UpgradeError::InUse(_))
-        )
-    }
 }
 
 /// Why the upgrade opening the database file would make could not be read.
@@ -66,32 +47,13 @@ pub struct PendingUpgrade {
     pub to: String,
 }
 
-/// Opens the database file at `path`, creating it if needed, and brings its
-/// tables up to date: on a copy, if it has an older version's. `kkt serve`
-/// makes that upgrade itself first, after a backup.
+/// Opens a current database, creating its tables if it is new. Existing
+/// tables can be upgraded only through the backed-up opening path.
 pub fn open(path: &Path) -> Result<Db, OpenError> {
-    let pending = pending_upgrade(path)
-        .map_err(|PendingError { path, source }| OpenError::Open { path, source })?;
-    if pending.is_some() {
-        let not_kept = lock_for_upgrade(path)
-            .and_then(|locked| locked.upgrade())
-            .map_err(|source| OpenError::Upgrade {
-                path: path.to_path_buf(),
-                source: Box::new(source),
-            })?;
-        for attribute in not_kept {
-            TracingLog.record(
-                Level::Warn,
-                module_path!(),
-                format_args!("{attribute}"),
-                &[],
-            );
-        }
-    }
     let place = place(path);
     let plans = [kkt_rules::plan()];
     place
-        .migrate_plans(&plans)
+        .initialize_plans(&plans)
         .and_then(|_| place.open_plans(&plans))
         .map(Db::new)
         .map_err(|source| OpenError::Open {

@@ -836,7 +836,7 @@
      ]
     },
     {
-     "own": "NativeDatabases, opening this program's database",
+     "own": "NativeDatabases, checking database paths and reading the highest message ID from a backup",
      "suppliers": [
       {
        "crate": "kkt-db-sqlite",
@@ -852,7 +852,7 @@
      ]
     },
     {
-     "own": "NativeDatabases, opening this program's database",
+     "own": "ServeReads, opening the local database through the same backup and upgrade path as kkt serve",
      "suppliers": [
       {
        "crate": "kkt-db-sqlite",

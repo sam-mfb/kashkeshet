@@ -1,9 +1,7 @@
 //! `kkt serve`: resolves the server's settings, starts its log, and runs
 //! the server, through `kkt-server`, until it is told to stop.
 
-mod upgrade;
-
-use crate::machine::database::{OpenError, PendingError, PendingUpgrade};
+use crate::machine::database::upgrade;
 use crate::machine::keys::make_default_key;
 use crate::machine::server_run::{RecordedSettings, new_server_run};
 use crate::machine::settings::{
@@ -27,7 +25,7 @@ use kkt_shutdown::Signals;
 use kkt_shutdown_os::StopSignals;
 use kkt_terminal::Terminal;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const CHANGE_LOG_RETENTION: kkt_rules::ChangeLogRetention = kkt_rules::ChangeLogRetention {
@@ -44,9 +42,7 @@ pub enum ServeError {
     #[error(transparent)]
     Key(#[from] kkt_keys::KeyFileError),
     #[error(transparent)]
-    Database(#[from] OpenError),
-    #[error(transparent)]
-    Pending(#[from] PendingError),
+    Database(#[from] upgrade::OpenError),
     #[error(transparent)]
     Log(#[from] LogFileError),
     #[error(transparent)]
@@ -65,51 +61,6 @@ pub enum ServeError {
     Address(#[source] std::io::Error),
     #[error("server error: {0}")]
     Server(#[source] std::io::Error),
-    /// Where the backups before an upgrade go could not be worked out.
-    #[error(transparent)]
-    BackupFolder(#[from] kkt_backup::FolderError),
-    /// The backup before an upgrade failed, so nothing was changed.
-    #[error(
-        "the database needs upgrading (schema {from} to {to}), and kkt backs it up first, but \
-         the backup failed, so the server did not start and the database is unchanged: {source}"
-    )]
-    BackupFirst {
-        from: String,
-        to: String,
-        #[source]
-        source: kkt_backup::BackupError,
-    },
-    /// The database needed upgrading, and that failed. `backup` is the one
-    /// made before it, if it was kept.
-    #[error("{}", upgrade_failed(upgrade, source, backup.as_deref()))]
-    Upgrade {
-        upgrade: PendingUpgrade,
-        #[source]
-        source: Box<kkt_db_sqlite::UpgradeError>,
-        backup: Option<PathBuf>,
-    },
-}
-
-/// What a person is told of an upgrade that failed.
-fn upgrade_failed(
-    upgrade: &PendingUpgrade,
-    source: &kkt_db_sqlite::UpgradeError,
-    backup: Option<&Path>,
-) -> String {
-    let mut said = format!(
-        "the database needs upgrading (schema {} to {}), and that failed, so the server did not start: {source}",
-        upgrade.from, upgrade.to
-    );
-    if source.unchanged() {
-        said.push_str("; the previous version of kkt still opens the database");
-    }
-    if let Some(backup) = backup {
-        said.push_str(&format!(
-            "; the backup made before the upgrade is {}",
-            backup.display()
-        ));
-    }
-    said
 }
 
 /// `kkt serve`: flags over the config file over the defaults, with the
@@ -184,7 +135,13 @@ async fn serve(
         dependency_log_level,
     } = check_settings(settings, sources)?;
     let clock = Arc::new(SystemClock);
-    let db = upgrade::open(&db_path, backups.upgrade_backups_kept, clock.as_ref()).await?;
+    let db = upgrade::open(
+        &db_path,
+        || Ok(backups.upgrade_backups_kept),
+        clock.as_ref(),
+        upgrade::Report::Server,
+    )
+    .await?;
     let run = ServerRun::new(
         Build::CURRENT,
         &RunSettings {
@@ -416,13 +373,14 @@ mod tests {
             "server error: refused"
         );
         assert_eq!(
-            ServeError::BackupFirst {
+            ServeError::Database(upgrade::OpenError::BackupFirst {
+                report: upgrade::Report::Server,
                 from: "core 7".into(),
                 to: "core 8".into(),
                 source: kkt_backup::BackupError::Exists {
                     path: PathBuf::from("/b/kkt-backup"),
                 },
-            }
+            })
             .to_string(),
             "the database needs upgrading (schema core 7 to core 8), and kkt backs it up first, \
              but the backup failed, so the server did not start and the database is unchanged: \

@@ -218,7 +218,7 @@ async fn tied_orders(test: &str, wren: &str) -> (Vec<String>, Vec<String>) {
     drop(conn);
 
     let access = kkt_rules::DirectAccess::new(
-        kashkeshet::machine::database::open(&path).expect("upgrade"),
+        common::open_upgrading(&path).await.expect("upgrade"),
         kkt_api_agent::SwarmId::main(),
         std::sync::Arc::new(kkt_clock_system::SystemClock),
     );
@@ -323,7 +323,9 @@ fn the_v1_1_0_fixture_is_clean_and_has_counters_above_its_rows() {
 async fn a_v1_1_0_database_answers_every_read_as_1_1_0_did() {
     let dir = temp_dir("v1_1_0-reads");
     let path = copy_fixture(dir.path(), "v1_1_0.sqlite");
-    let db = kashkeshet::machine::database::open(&path).expect("open the 1.1.0 database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open the 1.1.0 database");
     let actual = testing::every_store_read(&db, &probes())
         .await
         .expect("every store read");
@@ -441,7 +443,9 @@ async fn read_all_sse_events(feed: reqwest::Response) -> Vec<(String, String)> {
 async fn mcp_and_notice_transcript(test: &str) -> String {
     let dir = temp_dir(test);
     let path = copy_fixture(dir.path(), "v1_1_0.sqlite");
-    let db = kashkeshet::machine::database::open(&path).expect("open the 1.1.0 database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open the 1.1.0 database");
 
     let clock = Arc::new(FixedClock::new(
         Time::from_parts(2026, 12, 20, 12, 0, 0).expect("fixed replay time"),
@@ -1266,7 +1270,9 @@ async fn counters_above_the_largest_remaining_rows_carry_over() {
     assert_eq!(old_messages_seq, MESSAGES_COUNTER);
     assert_eq!(old_memberships_seq, MEMBERSHIPS_COUNTER);
 
-    let db = kashkeshet::machine::database::open(&path).expect("open the 1.1.0 database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open the 1.1.0 database");
     let rules = testing::rules_on(
         db,
         Memory::new(Arc::new(SystemClock), Arc::new(kkt_entropy_os::OsEntropy)),
@@ -1329,7 +1335,7 @@ async fn highest_message_id_reads_a_v1_1_0_file_and_an_opened_file_unchanged() {
     assert!(!PathBuf::from(format!("{}-shm", unopened.display())).exists());
 
     let opened = copy_fixture(dir.path(), "opened.sqlite");
-    drop(kashkeshet::machine::database::open(&opened).expect("open"));
+    drop(common::open_upgrading(&opened).await.expect("open"));
     let opened_before = std::fs::read(&opened).expect("read opened bytes");
     assert_eq!(
         kashkeshet::machine::database::highest_message_id(&opened).expect("highest after open"),
@@ -1623,8 +1629,8 @@ fn dump_v1_1_0_rows(conn: &Connection) -> Vec<String> {
     rows
 }
 
-#[test]
-fn every_row_and_column_of_the_v1_1_0_fixture_survives_opening() {
+#[tokio::test]
+async fn every_row_and_column_of_the_v1_1_0_fixture_survives_opening() {
     let dir = temp_dir("v1_1_0-rows");
     let path = copy_fixture(dir.path(), "v1_1_0.sqlite");
 
@@ -1658,7 +1664,11 @@ fn every_row_and_column_of_the_v1_1_0_fixture_survives_opening() {
         dump_v1_1_0_rows(&conn)
     };
 
-    drop(kashkeshet::machine::database::open(&path).expect("open the 1.1.0 database"));
+    drop(
+        common::open_upgrading(&path)
+            .await
+            .expect("open the 1.1.0 database"),
+    );
 
     let conn = Connection::open(&path).expect("reopen after opening");
     let broken_fks = query_strings(&conn, "SELECT \"table\" FROM pragma_foreign_key_check");

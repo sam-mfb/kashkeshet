@@ -316,6 +316,27 @@ impl Loaded {
     }
 }
 
+/// The upgrade backup policy for a command using this serve config.
+pub(super) fn upgrade_backups_kept(
+    env: &Env,
+    config: Option<PathBuf>,
+) -> Result<usize, SettingsError> {
+    let loaded = load_serve_options(env, config, ServeOptions::NONE)?;
+    let backups = kkt_backup::Settings {
+        upgrade_backups_kept: loaded
+            .from_file
+            .upgrade_backups_kept
+            .unwrap_or(kkt_backup::Settings::DEFAULT.upgrade_backups_kept),
+    };
+    if let Some(problem) = backups.problems().into_iter().next() {
+        return Err(loaded
+            .sources()
+            .invalid(BadValue::new(problem.name, problem.rule))
+            .into());
+    }
+    Ok(backups.upgrade_backups_kept)
+}
+
 /// Reads the config file `kkt serve` would read, and puts it with `flags`.
 pub fn load_serve_options(
     env: &Env,

@@ -582,3 +582,17 @@ pub async fn connect_new_at(base: &str) -> Client {
     )
     .await
 }
+
+/// Run the server's backed-up opening path on a migration fixture.
+pub async fn open_upgrading(
+    path: &Path,
+) -> Result<Db, kashkeshet::machine::database::upgrade::OpenError> {
+    use kashkeshet::machine::database::upgrade::{self, Report};
+    upgrade::open(
+        path,
+        || Ok(kkt_backup::Settings::DEFAULT.upgrade_backups_kept),
+        &SystemClock,
+        Report::Server,
+    )
+    .await
+}
