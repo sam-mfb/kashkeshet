@@ -6,13 +6,20 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 # The whole tree, .git included, so build.rs can record the commit.
 COPY . .
-RUN cargo build --release --locked --bin kkt
+RUN cargo build --release --locked --package kashkeshet --bin kkt \
+        --message-format=json-render-diagnostics > /tmp/kkt-cargo.jsonl
+
+FROM python:3.12-alpine AS checked
+COPY .github/scripts/check-release-features.py /check-release-features.py
+COPY --from=build /tmp/kkt-cargo.jsonl /kkt-cargo.jsonl
+COPY --from=build /src/target/release/kkt /kkt
+RUN python3 /check-release-features.py /kkt-cargo.jsonl
 
 FROM debian:bookworm-slim
 RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin kkt \
     && mkdir /data \
     && chown kkt:kkt /data
-COPY --from=build /src/target/release/kkt /usr/local/bin/kkt
+COPY --from=checked /kkt /usr/local/bin/kkt
 USER kkt
 # kkt finds its database, key and config file under $HOME.
 ENV HOME=/data

@@ -189,7 +189,7 @@ mod tests {
         fn exists(&self, _: &Path) -> bool {
             unreachable!()
         }
-        fn open(&self, _: &Path) -> Result<kkt_rules::Db, crate::PartError> {
+        fn open(&self, _: &Path) -> Result<kkt_rules::Db, crate::OpenFailure> {
             unreachable!()
         }
     }

@@ -3,7 +3,8 @@
 //! the new text is whole), listing a folder's file names, making folders,
 //! renaming and removing, whether a path exists or is a file, creating a file only its owner can read,
 //! restricting one to its owner, telling and setting a file's permission
-//! bits, and absolute and canonical paths. A caller
+//! bits, a file's size and the space free on a disk, and absolute and
+//! canonical paths. A caller
 //! adapts [`Files`] to the file contract it needs.
 
 use std::fs::{self, OpenOptions};
@@ -230,6 +231,37 @@ impl Files {
         Ok(())
     }
 
+    /// How many bytes the file at `path` holds.
+    pub fn size(&self, path: &Path) -> io::Result<u64> {
+        fs::metadata(path).map(|facts| facts.len())
+    }
+
+    /// How many bytes this user may still write on the disk that holds
+    /// `path`, which must exist; `None` where that cannot be told.
+    #[cfg(unix)]
+    pub fn free_space(&self, path: &Path) -> io::Result<Option<u64>> {
+        use std::os::unix::ffi::OsStrExt;
+        // The fields' types differ between systems.
+        fn wide(n: impl Into<u64>) -> u64 {
+            n.into()
+        }
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: a statvfs is plain numbers, for which zero is a value.
+        let mut facts: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: the path ends in a zero byte, and `facts` outlives the call.
+        if unsafe { libc::statvfs(path.as_ptr(), &mut facts) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(wide(facts.f_bavail).checked_mul(wide(facts.f_frsize)))
+    }
+
+    /// How many bytes this user may still write on the disk that holds
+    /// `path`: not told on this system.
+    #[cfg(not(unix))]
+    pub fn free_space(&self, _path: &Path) -> io::Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// `path` made absolute against the working folder, without touching
     /// the file system.
     pub fn absolute(&self, path: &Path) -> io::Result<PathBuf> {
@@ -256,6 +288,20 @@ mod tests {
         assert_eq!(Files.read(&path).expect("read"), "first text");
         Files.write(&path, "").expect("replaced");
         assert_eq!(Files.read(&path).expect("read"), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_files_size_and_its_disks_free_space_are_told() {
+        let dir = scratch::Dir::new("files-space");
+        let path = dir.join("a.txt");
+        Files.write(&path, "twelve bytes").expect("written");
+        assert_eq!(Files.size(&path).expect("its size"), 12);
+        let free = Files.free_space(&path).expect("asked").expect("told");
+        assert!(free > 0);
+        let missing = dir.join("missing");
+        assert!(Files.size(&missing).is_err());
+        assert!(Files.free_space(&missing).is_err());
     }
 
     #[test]

@@ -33,8 +33,8 @@ kkt-entropy = { path = "../kkt-entropy", features = ["testing"] }
 tokio = { workspace = true, features = ["time"] }
 
 [features]
-# `testing`: `testing::swarms_stay_apart` and `swarms_stay_apart_in`, the
-# check that a store keeps swarms apart, on any backend; `testing::scenarios`,
+# `testing`: `testing::swarms_stay_apart_in`, the check that a store keeps
+# swarms and orgs apart, on any backend; `testing::scenarios`,
 # the rules' scenarios that run on the real backend too; `testing::memory`,
 # the rules over kkt-db's fast stand-in (`FastPlace`), and
 # `testing::database`, the database alone; and `testing::fail_next_write`.

@@ -67,6 +67,19 @@ impl Client {
         self.call("/mcp-admin", bearer, tool, arguments).await
     }
 
+    /// The names of the tools `path` offers `bearer`.
+    pub async fn tools(&self, path: &str, bearer: &str) -> Vec<String> {
+        let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let (status, raw) = self.rpc(path, bearer, message).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {raw}");
+        rpc_message(&raw)["result"]["tools"]
+            .as_array()
+            .expect("a list of tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a name").to_string())
+            .collect()
+    }
+
     /// The HTTP status of a `tools/call` to `path` that presents `bearer`,
     /// or no `Authorization` header with `None`.
     pub async fn mcp_status(&self, path: &str, bearer: Option<&str>) -> StatusCode {
@@ -91,11 +104,8 @@ impl Client {
         http_status(&response)
     }
 
-    async fn call(&self, path: &str, bearer: &str, tool: &str, arguments: Value) -> Answer {
-        let message = json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments }
-        });
+    /// Sends `message` to `path` as `bearer`: the answer's status and body.
+    async fn rpc(&self, path: &str, bearer: &str, message: Value) -> (StatusCode, String) {
         let response = self
             .http
             .post(
@@ -111,7 +121,15 @@ impl Client {
             .await
             .expect("an answer");
         let status = http_status(&response);
-        let raw = response.text().await.expect("a body");
+        (status, response.text().await.expect("a body"))
+    }
+
+    async fn call(&self, path: &str, bearer: &str, tool: &str, arguments: Value) -> Answer {
+        let message = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        });
+        let (status, raw) = self.rpc(path, bearer, message).await;
         assert_eq!(status, StatusCode::OK, "{tool} at {path}: {raw}");
         let envelope = rpc_message(&raw);
         let result = &envelope["result"];

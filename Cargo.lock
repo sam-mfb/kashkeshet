@@ -1371,9 +1371,11 @@ version = "1.1.0"
 dependencies = [
  "futures",
  "kkt-admission",
+ "kkt-agent-client",
  "kkt-agent-client-mcp",
  "kkt-api-admin",
  "kkt-api-agent",
+ "kkt-api-operator",
  "kkt-clock",
  "kkt-clock-system",
  "kkt-db-sqlite",
@@ -1391,6 +1393,7 @@ dependencies = [
  "kkt-shutdown",
  "kkt-shutdown-os",
  "kkt-terminal",
+ "kkt-watch",
  "kkt-web",
  "reqwest",
  "serde_json",
@@ -1402,6 +1405,7 @@ name = "kkt-files"
 version = "1.1.0"
 dependencies = [
  "kkt-scratch",
+ "libc",
 ]
 
 [[package]]
@@ -1492,6 +1496,7 @@ dependencies = [
  "kkt-names",
  "kkt-provenance",
  "kkt-rules",
+ "kkt-scratch",
  "kkt-server",
  "kkt-shutdown",
  "kkt-shutdown-os",
