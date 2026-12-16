@@ -4,13 +4,13 @@
 
 use super::held::Held;
 use super::{
-    Capability, CredentialRefused, ProductTool, ProductTools, ToolCaller, ToolRefused, challenging,
-    protocol_error, refusal_format, run, set_property, someone_else, take_format,
+    Caller, Capability, CredentialCheck, Decides, ProductTool, ProductTools, ToolCaller,
+    ToolRefused, challenging, refusal_format, run, set_property, someone_else, take_format,
 };
 use crate::mcp_admin::{self, AdminServer, MCP_ADMIN_PATH};
 use crate::mcp_transport::Transport;
 use crate::result_format::{Format, Formatter};
-use crate::{principal, tool_text};
+use crate::tool_text;
 use axum::Router;
 use kkt_admission::Principal;
 use kkt_api_admin::AdminApi;
@@ -50,17 +50,23 @@ pub fn admin_endpoint_for_product(
     swarm_parameter: Arc<str>,
     tools: Vec<ProductTool>,
 ) -> Result<Router, ToolRefused> {
+    let check = Arc::new(CredentialCheck {
+        identify: identify.clone(),
+        log: log.clone(),
+        decides: Decides::Operator,
+    });
     let server = AdminForProduct::new(
         rules,
         identify,
-        log.clone(),
+        check.clone(),
+        log,
         fmt,
         server_version,
         &swarm_parameter,
         tools,
     )?;
     let router = transport.serve_json(MCP_ADMIN_PATH, server);
-    Ok(challenging(router, &admin_resource_metadata, log.as_ref()))
+    Ok(challenging(router, &admin_resource_metadata, check))
 }
 
 /// What kkt's admin tool `name` needs, at the level its rule asks for; or
@@ -102,6 +108,7 @@ fn name_swarm(schema: &mut JsonObject, text: &str) {
 #[derive(Clone)]
 struct AdminForProduct {
     identify: Arc<dyn Identify>,
+    check: Arc<CredentialCheck>,
     log: Arc<dyn Log>,
     fmt: Formatter,
     /// kkt's server, for everything but its tools, which are in `kkt`.
@@ -112,9 +119,14 @@ struct AdminForProduct {
 }
 
 impl AdminForProduct {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the endpoint's parts, as it is given them"
+    )]
     fn new(
         rules: Arc<dyn AdminApi>,
         identify: Arc<dyn Identify>,
+        check: Arc<CredentialCheck>,
         log: Arc<dyn Log>,
         fmt: Formatter,
         server_version: &'static str,
@@ -153,6 +165,7 @@ impl AdminForProduct {
         );
         Ok(AdminForProduct {
             identify,
+            check,
             log,
             fmt,
             server,
@@ -163,57 +176,50 @@ impl AdminForProduct {
     }
 
     /// The operator the caller is now: in `swarm`, for a call that names
-    /// one.
+    /// one. A refusal marks the request if the credential is to blame.
     async fn authority(
         &self,
         swarm: Option<&SwarmId>,
-        principal: &Principal,
+        caller: &Caller,
     ) -> kkt_api_agent::Result<Identified<Operator>> {
-        match swarm {
+        let principal = &caller.principal;
+        let answer = match swarm {
             Some(swarm) => self.identify.operator_in(principal, swarm.clone()).await,
             None => self.identify.operator(principal).await,
+        };
+        let me = self.check.settled(caller, answer).await?;
+        // The call acts in the swarm of the answer, so it must be the one
+        // named.
+        if swarm.is_some_and(|swarm| *swarm != me.swarm) {
+            return Err(no_swarm());
         }
+        Ok(me)
     }
 
     /// Refuses unless `then`, the operator a call was made as, may still be
     /// given its result: the same question has an answer for the same user,
-    /// in the same swarm if the call named one, with what the tool `needs`;
-    /// and so has each of `swarms`, the swarms the result lists, all in one
-    /// read. `refused` is marked if the credential itself is refused, and not
-    /// if it is good, only not for this result any more.
+    /// with what the tool `needs`; and so has each of `swarms`, the swarms
+    /// the result lists, all in one read.
     async fn check_still(
         &self,
         then: &Identified<Operator>,
         swarm: Option<&SwarmId>,
         swarms: &[SwarmId],
         needs: Capability,
-        principal: &Principal,
-        refused: &CredentialRefused,
+        caller: &Caller,
     ) -> kkt_api_agent::Result<()> {
-        let no_swarm = || RuleError::new(Code::NotFound, "no such swarm");
         let holds = |now: &Identified<Operator>| {
             if now.actor.user() != then.actor.user() {
                 return Err(someone_else());
             }
             now.actor.may_at(needs.permission, needs.level)
         };
-        let noted = |e: RuleError| {
-            refused.note(&e);
-            e
-        };
-        let now = self.authority(swarm, principal).await.map_err(noted)?;
-        if swarm.is_some() && now.swarm != then.swarm {
-            return Err(no_swarm());
-        }
-        holds(&now)?;
+        holds(&self.authority(swarm, caller).await?)?;
         if swarms.is_empty() {
             return Ok(());
         }
-        let listed = self
-            .identify
-            .operators_in(principal, swarms)
-            .await
-            .map_err(noted)?;
+        let listed = self.identify.operators_in(&caller.principal, swarms).await;
+        let listed = self.check.settled(caller, listed).await?;
         if !listed.iter().map(|now| &now.swarm).eq(swarms) {
             return Err(no_swarm());
         }
@@ -256,24 +262,10 @@ impl AdminForProduct {
         .await;
         (Ok(self.server.refuse_or(format, out).into()), swarms)
     }
+}
 
-    /// Refuses a request that is not a tool call from a caller who is no
-    /// operator.
-    async fn check_caller(
-        &self,
-        context: &RequestContext<RoleServer>,
-    ) -> Result<(), rmcp::ErrorData> {
-        let refused = CredentialRefused::of(context);
-        let known = async {
-            let principal = principal(context, self.log.as_ref())?;
-            self.authority(None, &principal).await
-        }
-        .await;
-        known.map(drop).map_err(|e| {
-            refused.note(&e);
-            protocol_error(&e)
-        })
-    }
+fn no_swarm() -> RuleError {
+    RuleError::new(Code::NotFound, "no such swarm")
 }
 
 /// The swarm a call of a tool that `needs` this names, or `None` for a tool
@@ -312,30 +304,26 @@ impl ServerHandler for AdminForProduct {
         let empty = Map::new();
         let arguments = request.arguments.as_ref().unwrap_or(&empty);
         let format = refusal_format(arguments);
-        let refused = CredentialRefused::of(&context);
-        let refuse = |e: RuleError| {
-            refused.note(&e);
-            Ok(self.server.refuse_or(format, Err(e)).into())
-        };
+        let refuse = |e: RuleError| Ok(self.server.refuse_or(format, Err(e)).into());
         let swarm = match swarm_named(needs, arguments) {
             Ok(swarm) => swarm,
             Err(e) => return refuse(e),
         };
-        let principal = match principal(&context, self.log.as_ref()) {
-            Ok(principal) => principal,
+        let caller = match Caller::of(&context, self.log.as_ref()) {
+            Ok(caller) => caller,
             Err(e) => return refuse(e),
         };
-        let me = match self.authority(swarm.as_ref(), &principal).await {
+        let me = match self.authority(swarm.as_ref(), &caller).await {
             Ok(me) => me,
             Err(e) => return refuse(e),
         };
-        let (response, swarms) = self.call(request, context, &principal, &me).await;
+        let (response, swarms) = self.call(request, context, &caller.principal, &me).await;
         match self
-            .check_still(&me, swarm.as_ref(), &swarms, needs, &principal, &refused)
+            .check_still(&me, swarm.as_ref(), &swarms, needs, &caller)
             .await
         {
             Ok(()) => response,
-            Err(e) => Ok(self.server.refuse_or(format, Err(e)).into()),
+            Err(e) => refuse(e),
         }
     }
 
@@ -344,9 +332,9 @@ impl ServerHandler for AdminForProduct {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        self.check_caller(&context).await?;
-        let mut list = self.server.list_tools(request, context).await?;
+        let mut list = self.server.list_tools(request, context.clone()).await?;
         list.tools = self.listed.as_ref().clone();
+        self.check.before_reply(&context).await?;
         Ok(list)
     }
 
@@ -360,7 +348,7 @@ impl ServerHandler for AdminForProduct {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, rmcp::ErrorData> {
         let reply = self.server.initialize(request, context.clone()).await?;
-        self.check_caller(&context).await?;
+        self.check.before_reply(&context).await?;
         Ok(reply)
     }
 
@@ -369,7 +357,7 @@ impl ServerHandler for AdminForProduct {
         context: RequestContext<RoleServer>,
     ) -> Result<DiscoverResult, rmcp::ErrorData> {
         let reply = self.server.discover(context.clone()).await?;
-        self.check_caller(&context).await?;
+        self.check.before_reply(&context).await?;
         Ok(reply)
     }
 

@@ -20,3 +20,11 @@ This single-item reply can exceed the response cap.
 
 [register.parameters]
 handle = "A handle of your own, such as `api-reviewer-2`, instead of a server-chosen one: letters, digits and underscores in words joined by single hyphens, at most {max_handle_chars} characters. `operator` and handles starting `admin-` are reserved, in any case. Refused with `handle_taken` if any avatar in your org has it, ignoring case, including ones that have ended; nothing is registered then, and the handle is never changed to fit."
+
+[whoami]
+description = """
+Your avatar's handle, the server's kkt version, and in full the current server announcement,
+your org's and your avatar's owner's, each with its version, when there is one.
+This single-item reply can exceed the response cap; new
+announcement versions have at most {max_server_announcement_chars} characters.
+"""

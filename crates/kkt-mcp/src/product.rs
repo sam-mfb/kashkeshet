@@ -2,12 +2,19 @@
 //! kkt's tools with the product's own after them, for callers who come with
 //! a credential of their own and may act in several swarms.
 //!
-//! Each call starts from one authority, what `Identify` says of the caller.
-//! It is asked again once the result is made, and the result is sent only
-//! if the answer still holds; otherwise the refusal is sent in its place.
-//! A call whose credential itself is refused is answered with HTTP 401 and a
-//! challenge ([`bearer_challenge`]), so that a client signs in again. Every
-//! answer is one JSON body, so no status goes out before that last check.
+//! Each endpoint has one question that decides whether a credential is good
+//! there ([`Decides`]): `Identify::org` on `/mcp` and `Identify::operator`
+//! on `/mcp-admin`. It is asked for every HTTP request before anything of
+//! the request is read. A bare `unauthenticated` is answered with HTTP 401
+//! and a challenge ([`bearer_challenge`]), so that a client signs in again,
+//! and nothing else is. Any other refusal as `unauthenticated` is settled by
+//! asking that question again.
+//!
+//! Each tool call starts from one authority, what `Identify` says of the
+//! caller. It is asked again once the result is made, and the result is sent
+//! only if the answer still holds; otherwise the refusal is sent in its
+//! place. Every answer is one JSON body, so no status goes out before that
+//! last check.
 //!
 //! `agents` is `/mcp` and `admin` is `/mcp-admin`.
 
@@ -21,6 +28,7 @@ pub use admin::admin_endpoint_for_product;
 pub use agents::endpoint_for_product;
 
 use crate::format_choice::{FormatChoice, chosen};
+use crate::principal;
 use crate::result_format::{Format, Formatter};
 use axum::Router;
 use axum::extract::{Request, State};
@@ -28,8 +36,9 @@ use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use kkt_admission::Principal;
 use kkt_api_agent::{Agent, Answer, Code, Operator, Permission, RuleError, Scope, SwarmId};
-use kkt_identity::{CredentialId, Identified};
+use kkt_identity::{CredentialId, Identified, Identify};
 use kkt_log::{Field, Level, Log};
 use rmcp::model::{JsonObject, Tool};
 use rmcp::{RoleServer, service::RequestContext};
@@ -289,12 +298,6 @@ fn refusal_format(arguments: &Map<String, Value>) -> Format {
     take_format(&mut arguments.clone()).unwrap_or(Format::Text)
 }
 
-/// Whether `e`, from `Identify`, refuses the credential itself. A missing
-/// permission has the same code, with its reason.
-fn refuses_credential(e: &RuleError) -> bool {
-    e.code == Code::Unauthenticated && e.refusal.is_none()
-}
-
 /// Refuses a caller whose credential now names someone else.
 fn someone_else() -> RuleError {
     RuleError::new(
@@ -303,45 +306,130 @@ fn someone_else() -> RuleError {
     )
 }
 
-/// The mark a request carries through an endpoint, set when the call's
-/// credential was refused.
+/// The mark a request carries through an endpoint, set when its credential
+/// was found to be no good after the request was let in.
 #[derive(Clone, Default)]
 struct CredentialRefused(Arc<AtomicBool>);
 
-impl CredentialRefused {
-    /// The mark on this call's request.
-    fn of(context: &RequestContext<RoleServer>) -> CredentialRefused {
-        context
+/// Who sent a request, as admission let them in, and the request's mark.
+struct Caller {
+    principal: Principal,
+    refused: CredentialRefused,
+}
+
+impl Caller {
+    fn of(context: &RequestContext<RoleServer>, log: &dyn Log) -> kkt_api_agent::Result<Caller> {
+        let refused = context
             .extensions
             .get::<axum::http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<CredentialRefused>())
             .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Sets the mark if `e`, from `Identify`, refuses the credential.
-    fn note(&self, e: &RuleError) {
-        if refuses_credential(e) {
-            self.0.store(true, Ordering::Release);
-        }
+            .unwrap_or_default();
+        Ok(Caller {
+            principal: principal(context, log)?,
+            refused,
+        })
     }
 }
+
+/// The question that decides whether a credential is good at an endpoint.
+#[derive(Clone, Copy)]
+enum Decides {
+    /// `Identify::org`, at `/mcp`.
+    Org,
+    /// `Identify::operator`, at `/mcp-admin`.
+    Operator,
+}
+
+/// What an endpoint finds out of a credential by its one question.
+struct CredentialCheck {
+    identify: Arc<dyn Identify>,
+    log: Arc<dyn Log>,
+    decides: Decides,
+}
+
+impl CredentialCheck {
+    /// Asks the question. A failure to answer it is logged.
+    async fn ask(&self, principal: &Principal) -> kkt_api_agent::Result<()> {
+        let answer = match self.decides {
+            Decides::Org => self.identify.org(principal).await.map(drop),
+            Decides::Operator => self.identify.operator(principal).await.map(drop),
+        };
+        answer.inspect_err(|e| {
+            if e.code == Code::Internal {
+                self.log.record(
+                    Level::Error,
+                    module_path!(),
+                    format_args!("could not check a caller's credential"),
+                    &[Field::display("error", e)],
+                );
+            }
+        })
+    }
+
+    /// Whether `e`, the answer to the question, refuses the credential
+    /// itself. A live user who lacks a permission is refused with the same
+    /// code, and with the reason.
+    fn refuses_credential(e: &RuleError) -> bool {
+        e.code == Code::Unauthenticated && e.refusal.is_none()
+    }
+
+    /// `answer`, which `Identify` gave of `caller`. If it is a refusal as
+    /// `unauthenticated`, the question decides whether the credential is to
+    /// blame, and the request is marked if so.
+    async fn settled<T>(
+        &self,
+        caller: &Caller,
+        answer: kkt_api_agent::Result<T>,
+    ) -> kkt_api_agent::Result<T> {
+        if matches!(&answer, Err(e) if e.code == Code::Unauthenticated)
+            && let Err(e) = self.ask(&caller.principal).await
+        {
+            CredentialCheck::note(caller, &e);
+        }
+        answer
+    }
+
+    /// Marks the request if `e`, the answer to the question, refuses the
+    /// credential.
+    fn note(caller: &Caller, e: &RuleError) {
+        if CredentialCheck::refuses_credential(e) {
+            caller.refused.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Asks again before a reply that is not a tool's result is sent: it is
+    /// not, if the caller is refused.
+    async fn before_reply(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<(), rmcp::ErrorData> {
+        let caller = Caller::of(context, self.log.as_ref()).map_err(|e| protocol_error(&e))?;
+        self.ask(&caller.principal).await.map_err(|e| {
+            CredentialCheck::note(&caller, &e);
+            protocol_error(&e)
+        })
+    }
+}
+
+const UNCHECKED: &str = "could not check who is calling";
 
 /// `e`, from `Identify`, as the answer to a request that is not a tool call.
 fn protocol_error(e: &RuleError) -> rmcp::ErrorData {
     if e.code == Code::Internal {
-        rmcp::ErrorData::internal_error("could not check who is calling", None)
+        rmcp::ErrorData::internal_error(UNCHECKED, None)
     } else {
         rmcp::ErrorData::invalid_request(e.message.clone(), None)
     }
 }
 
-/// `router` with each answer marked as a refused credential turned into a
-/// 401 that names `resource_metadata`.
-fn challenging(router: Router, resource_metadata: &str, log: &dyn Log) -> Router {
+/// `router`, which answers a request only once `check` has been asked of its
+/// credential. A refused credential, then or later, is a 401 that names
+/// `resource_metadata`.
+fn challenging(router: Router, resource_metadata: &str, check: Arc<CredentialCheck>) -> Router {
     let challenge =
         HeaderValue::from_str(&bearer_challenge(resource_metadata)).unwrap_or_else(|e| {
-            log.record(
+            check.log.record(
                 Level::Error,
                 module_path!(),
                 format_args!("the sign-in challenge cannot name the resource metadata"),
@@ -349,24 +437,48 @@ fn challenging(router: Router, resource_metadata: &str, log: &dyn Log) -> Router
             );
             HeaderValue::from_static("Bearer")
         });
-    router.layer(axum::middleware::from_fn_with_state(challenge, answer))
+    // Only the endpoint's own path: no other is asked about.
+    router.route_layer(axum::middleware::from_fn_with_state(
+        (check, challenge),
+        answer,
+    ))
 }
 
 async fn answer(
-    State(challenge): State<HeaderValue>,
+    State((check, challenge)): State<(Arc<CredentialCheck>, HeaderValue)>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    let unchecked = || (StatusCode::INTERNAL_SERVER_ERROR, UNCHECKED).into_response();
+    let refuse = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(WWW_AUTHENTICATE, challenge.clone())],
+            "this credential is not valid; sign in again",
+        )
+            .into_response()
+    };
+    let Some(principal) = request.extensions().get::<Principal>().cloned() else {
+        check.log.record(
+            Level::Error,
+            module_path!(),
+            format_args!("a request reached the endpoint without admission's principal"),
+            &[],
+        );
+        return unchecked();
+    };
+    match check.ask(&principal).await {
+        Err(e) if CredentialCheck::refuses_credential(&e) => return refuse(),
+        Err(e) if e.code == Code::Internal => return unchecked(),
+        // Any other refusal is for what the request asks to answer.
+        Ok(()) | Err(_) => {}
+    }
     let refused = CredentialRefused::default();
     request.extensions_mut().insert(refused.clone());
     let response = next.run(request).await;
     if refused.0.load(Ordering::Acquire) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(WWW_AUTHENTICATE, challenge)],
-            "this credential is not valid; sign in again",
-        )
-            .into_response();
+        refuse()
+    } else {
+        response
     }
-    response
 }
