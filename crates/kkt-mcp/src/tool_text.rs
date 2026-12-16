@@ -13,7 +13,9 @@ pub(crate) struct Tool {
     pub parameters: &'static [(&'static str, &'static str)],
 }
 
-// Defines `AGENT` (from agent-tools.toml) and `ADMIN` (from admin-tools.toml).
+// Defines `AGENT` (from agent-tools.toml) and `ADMIN` (from admin-tools.toml),
+// and with `multi_org` `AGENT_PRODUCT` and `ADMIN_PRODUCT`, the texts that
+// take the place of some of theirs on a product's endpoints.
 include!(concat!(env!("OUT_DIR"), "/tool_text.rs"));
 
 impl Tool {

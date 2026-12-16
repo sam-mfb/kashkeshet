@@ -10,7 +10,7 @@ use kkt_db::search::{Found, Reindex, Terms};
 use kkt_db::{
     BackendConnection, Count, DbError, Delete, Group, Insert, Row, Select, Update, Value,
 };
-use kkt_identity::{Identified, Identify, Identifying, Tokens};
+use kkt_identity::{CredentialId, Identified, Identify, Identifying, Tokens};
 use std::result::Result;
 use std::sync::Arc;
 
@@ -163,6 +163,32 @@ impl Identify for Outside {
     }
 
     fn operator<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, Identified<Operator>> {
+        refused()
+    }
+
+    /// New.
+    fn operator_in<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>> {
+        refused()
+    }
+
+    /// New.
+    fn operators_in<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>> {
+        refused()
+    }
+
+    /// New.
+    fn credential<'a>(
+        &'a self,
+        _principal: &'a Principal,
+    ) -> Identifying<'a, Option<CredentialId>> {
         refused()
     }
 }

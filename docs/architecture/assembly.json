@@ -3051,6 +3051,48 @@
    "why": "agent commands configure clients but do not read their configured addresses"
   },
   {
+   "crate": "kkt-mcp",
+   "to": "kkt-mcp",
+   "at": "endpoint_for_product",
+   "param": "api",
+   "why": "endpoint_for_product is an entry point of its own behind multi_org, for a product built on the shared crates; nothing in kkt-mcp calls it, and no program in this workspace mounts it"
+  },
+  {
+   "crate": "kkt-mcp",
+   "to": "kkt-mcp",
+   "at": "endpoint_for_product",
+   "param": "identify",
+   "why": "endpoint_for_product is an entry point of its own behind multi_org, for a product built on the shared crates; nothing in kkt-mcp calls it, and no program in this workspace mounts it"
+  },
+  {
+   "crate": "kkt-mcp",
+   "to": "kkt-mcp",
+   "at": "endpoint_for_product",
+   "param": "log",
+   "why": "endpoint_for_product is an entry point of its own behind multi_org, for a product built on the shared crates; nothing in kkt-mcp calls it, and no program in this workspace mounts it"
+  },
+  {
+   "crate": "kkt-mcp",
+   "to": "kkt-mcp",
+   "at": "admin_endpoint_for_product",
+   "param": "rules",
+   "why": "admin_endpoint_for_product is an entry point of its own behind multi_org, for a product built on the shared crates; nothing in kkt-mcp calls it, and no program in this workspace mounts it"
+  },
+  {
+   "crate": "kkt-mcp",
+   "to": "kkt-mcp",
+   "at": "admin_endpoint_for_product",
+   "param": "identify",
+   "why": "admin_endpoint_for_product is an entry point of its own behind multi_org, for a product built on the shared crates; nothing in kkt-mcp calls it, and no program in this workspace mounts it"
+  },
+  {
+   "crate": "kkt-mcp",
+   "to": "kkt-mcp",
+   "at": "admin_endpoint_for_product",
+   "param": "log",
+   "why": "admin_endpoint_for_product is an entry point of its own behind multi_org, for a product built on the shared crates; nothing in kkt-mcp calls it, and no program in this workspace mounts it"
+  },
+  {
    "crate": "kkt-web",
    "to": "kkt-web",
    "at": "router_with_redirect",

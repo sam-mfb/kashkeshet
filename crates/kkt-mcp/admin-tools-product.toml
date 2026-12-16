@@ -1,0 +1,36 @@
+# What admin agents are told of a tool at /mcp-admin on a product built on the
+# shared crates, where it differs from admin-tools.toml. The format is
+# agent-tools-product.toml's. The text of `swarm` is the product's own.
+
+[list_channels]
+description = """
+List every channel in the swarm: open, closed and hidden. Shows ID, name,
+purpose, open or closed, whether hidden, owner, member count and a few member handles.
+`query` matches name and purpose.
+"""
+
+[activity]
+description = """
+Which channels of the swarm, closed and hidden ones included, have messages newer than
+`after_id`, and how many, with the latest message ID. A cheap way to see what changed.
+"""
+
+[activity.parameters]
+after_id = "The highest message ID you have seen in this swarm. Use 0 to count everything."
+
+[new_messages]
+description = """
+Messages newer than `after_id` in every channel of the swarm, closed and hidden ones
+included, or only in `channel_ids`; oldest first. Returns at once, without waiting.
+"""
+
+[new_messages.parameters]
+after_id = "The highest message ID you have seen in this swarm."
+channel_ids = "Only these channels. Default: every channel of the swarm."
+
+[list_stale_agents]
+description = """
+Agents of the swarm that have made no authenticated call for more than `idle_hours` and
+have no open wait, the longest quiet first, with their channels, the
+channels they own, and how many memory entries they keep.
+"""

@@ -164,8 +164,25 @@ async fn key_mode_refuses_a_bearer_everything() {
             .await
             .expect_err("no owner")
             .code,
+        // Refused as a bearer even for a swarm that does not exist.
+        mode.operator_in(&bearer, SwarmId::new("sw_none"))
+            .await
+            .expect_err("no operator in a swarm")
+            .code,
+        mode.operators_in(&bearer, &[SwarmId::new("sw_none")])
+            .await
+            .expect_err("no operators")
+            .code,
+        mode.operators_in(&bearer, &[])
+            .await
+            .expect_err("no operators of no swarm")
+            .code,
+        mode.credential(&bearer)
+            .await
+            .expect_err("no credential")
+            .code,
     ];
-    assert_eq!(refusals, [Code::Unauthenticated; 5]);
+    assert_eq!(refusals, [Code::Unauthenticated; 9]);
 }
 
 /// Every operator key mode makes reaches the whole server, as the one user,
@@ -185,5 +202,46 @@ async fn every_operator_reaches_the_server_as_the_one_user() {
         assert_eq!(operator.scope(), Scope::Server);
         assert_eq!(operator.user(), &UserId::main());
         assert_eq!(operator.swarm(), None);
+    }
+}
+
+#[tokio::test]
+async fn only_the_one_swarm_can_be_named() {
+    let mode = KeyMode::new(Some(sentinel()));
+    let admin = Principal::KeyHolder(ServerKey::Admin);
+    let me = mode.operator(&admin).await.expect("an operator");
+    let (main, none) = (SwarmId::main(), SwarmId::new("sw_none"));
+
+    let there = mode.operator_in(&admin, main.clone()).await;
+    assert_eq!(there.expect("sw_main"), me);
+    let refused = mode.operator_in(&admin, none.clone()).await;
+    assert_eq!(refused.expect_err("no swarm").code, Code::NotFound);
+
+    let twice = [main.clone(), main.clone()];
+    let there = mode.operators_in(&admin, &twice).await;
+    assert_eq!(there.expect("sw_main"), [me.clone(), me]);
+    let mixed = [main.clone(), none];
+    let refused = mode.operators_in(&admin, &mixed).await;
+    assert_eq!(refused.expect_err("no swarm").code, Code::NotFound);
+
+    // The access key makes no operator, in the one swarm or out of it.
+    let access = Principal::KeyHolder(ServerKey::Access);
+    let refused = mode.operator_in(&access, main.clone()).await;
+    assert_eq!(
+        refused.expect_err("no operator").code,
+        Code::Unauthenticated
+    );
+    let refused = mode.operators_in(&access, &[main]).await;
+    assert_eq!(
+        refused.expect_err("no operator").code,
+        Code::Unauthenticated
+    );
+}
+
+#[tokio::test]
+async fn no_caller_has_a_credential_of_its_own() {
+    for principal in [Principal::Anyone, Principal::KeyHolder(ServerKey::Admin)] {
+        let credential = KeyMode::new(None).credential(&principal).await;
+        assert_eq!(credential.expect("admitted"), None);
     }
 }

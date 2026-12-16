@@ -59,13 +59,21 @@ the section for `X.Y.Z`.
   a user and the swarm the operator is bound to; for what it did before,
   pass `Scope::Server`, `UserId::main()` and `None`.
 - **New required methods**: `Agents::register_owned`,
-  `Lanes::takeable_lanes_in`, `Api::reply_announcements`, `Identify::org`
-  and `Identify::newcomer_owner`.
+  `Lanes::takeable_lanes_in`, `Api::reply_announcements`, `Identify::org`,
+  `Identify::newcomer_owner`, `Identify::operator_in`,
+  `Identify::operators_in` and `Identify::credential`.
 - **`kkt-rules::start`** now requires a `ChangeLogRetention` with the
   number of days to retain the change log. The kkt program uses 90 days.
 - **The feature `multi_org`** of `kkt-api-operator`, `kkt-api-admin` and
   `kkt-rules`, off by default, adds what only a product with several orgs
   uses.
+- **`kkt-mcp`'s feature `multi_org`**, also off by default, adds both MCP
+  endpoints for such a product, `endpoint_for_product` and
+  `admin_endpoint_for_product`. They serve kkt's tools and then the
+  product's own (`ProductTool`), check who is calling again before each
+  result is sent, and answer a refused credential with HTTP 401 and a
+  challenge. On `/mcp-admin` each tool that acts in a swarm takes a required
+  `swarm`. kkt's own endpoints and tools are unchanged.
 
 ## 1.1.0
 

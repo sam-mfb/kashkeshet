@@ -22,7 +22,7 @@ use kkt_api_agent::{
 };
 use kkt_clock::Clock;
 use kkt_entropy::Entropy;
-use kkt_identity::{Identified, Identify, Identifying};
+use kkt_identity::{CredentialId, Identified, Identify, Identifying};
 use kkt_names::AdminName;
 use kkt_rules::{ChangeLogRetention, Db, NewServerRun, ProductRules, Startup};
 use kkt_server::{AppConfig, Parts};
@@ -197,6 +197,15 @@ impl FakeIdentify {
             .ok_or_else(|| RuleError::new(Code::Unauthenticated, "not a bearer the fake knows"))
     }
 
+    /// Refuses `swarm` unless it is the one `me` is bound to.
+    fn check_swarm(me: &Identified<Operator>, swarm: &SwarmId) -> kkt_api_agent::Result<()> {
+        if me.swarm == *swarm {
+            Ok(())
+        } else {
+            Err(RuleError::new(Code::NotFound, "no such swarm"))
+        }
+    }
+
     fn agents_swarm(principal: &Principal) -> kkt_api_agent::Result<SwarmId> {
         match FakeIdentify::bearer(principal)? {
             (swarm, Role::Agents) => Ok(swarm),
@@ -264,6 +273,42 @@ impl Identify for FakeIdentify {
                     "an agents' bearer does not make an operator",
                 )),
             }
+        })
+    }
+
+    fn operator_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>> {
+        Box::pin(async move {
+            let me = self.operator(principal).await?;
+            FakeIdentify::check_swarm(&me, &swarm)?;
+            Ok(me)
+        })
+    }
+
+    fn operators_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>> {
+        Box::pin(async move {
+            let me = self.operator(principal).await?;
+            for swarm in swarms {
+                FakeIdentify::check_swarm(&me, swarm)?;
+            }
+            Ok(swarms.iter().map(|_| me.clone()).collect())
+        })
+    }
+
+    fn credential<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, Option<CredentialId>> {
+        Box::pin(async move {
+            FakeIdentify::bearer(principal)?;
+            Ok(match principal {
+                Principal::Bearer(token) => Some(CredentialId(format!("cred-{}", token.expose()))),
+                Principal::Anyone | Principal::KeyHolder(_) => None,
+            })
         })
     }
 }
