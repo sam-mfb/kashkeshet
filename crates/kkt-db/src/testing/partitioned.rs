@@ -11,6 +11,7 @@ use crate::{
 /// Runs partitioned search and integrity checks on fresh databases.
 pub async fn conformance_partitioned(make: impl Fn() -> Box<dyn CheckedPlace>) {
     partition_search(make()).await;
+    write_failure(make()).await;
     for corruption in [IndexCorruption::MissingRow, IndexCorruption::WrongPartition] {
         index_failure(make(), corruption).await;
     }
@@ -259,6 +260,116 @@ async fn partition_search(place: Box<dyn CheckedPlace>) {
         .await
         .unwrap();
     assert_eq!(found, [5, 6]);
+}
+
+async fn write_failure(place: Box<dyn CheckedPlace>) {
+    let db = place.open(&[old()]).unwrap();
+    seed(&*db).await;
+    let db = place.open_plans(&[plan()]).unwrap();
+    let error = DbError::Backend("roll back the partitioned write".into());
+    let result = BackendExt::write(&*db, |c| {
+        c.insert(&note("new_notes", 9, "East", "new bird"))?;
+        c.insert(&note("new_notes", 10, "new partition", "new bird"))?;
+        let row = |id| Condition::Eq(col("id"), crate::Value::Int(id));
+        c.delete(&Delete::new("new_notes", row(1)))?;
+        c.update(&Update::new("new_notes", row(5)).set("body", "new bird"))?;
+        assert_eq!(found(c, "new_notes", "new", "East")?, [5, 9]);
+        assert_eq!(found(c, "new_notes", "new", "new partition")?, [10]);
+        Err::<(), _>(DbError::Backend("roll back the partitioned write".into()))
+    })
+    .await;
+    assert_eq!(result, Err(error));
+
+    BackendExt::write(&*db, |c| {
+        assert!(found(c, "new_notes", "new", "East")?.is_empty());
+        assert!(found(c, "new_notes", "new", "new partition")?.is_empty());
+        assert_eq!(found(c, "new_notes", "green", "East")?, [1, 5]);
+        assert!(matches!(
+            c.insert(&note(
+                "new_notes",
+                1,
+                "duplicate partition",
+                "duplicate bird"
+            )),
+            Err(DbError::Constraint {
+                kind: ConstraintKind::PrimaryKey,
+                ..
+            })
+        ));
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    BackendExt::read(&*db, |c| {
+        assert!(found(c, "new_notes", "duplicate", "duplicate partition")?.is_empty());
+        assert_eq!(found(c, "new_notes", "green", "East")?, [1, 5]);
+        assert_eq!(c.count(&count("new_notes"))?, 6);
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(test)]
+pub(super) async fn visits_own_postings<F: std::future::Future<Output = ()>>(
+    place: &dyn CheckedPlace,
+    postings_visited: impl Fn() -> usize,
+    load_other_partition: impl FnOnce(std::sync::Arc<dyn Backend>) -> F,
+) {
+    let db = place.open_plans(&[plan()]).unwrap();
+    BackendExt::write(&*db, |c| {
+        c.insert(&note("new_notes", 1, "East", "green bird"))
+            .map(drop)
+    })
+    .await
+    .unwrap();
+    let own = |c: &Connection| found(c, "new_notes", "green", "East");
+    let before = postings_visited();
+    assert_eq!(BackendExt::read(&*db, own).await.unwrap(), [1]);
+    let quiet_visits = postings_visited() - before;
+    assert_eq!(quiet_visits, 1);
+
+    load_other_partition(db.clone()).await;
+    let before = postings_visited();
+    assert_eq!(BackendExt::read(&*db, own).await.unwrap(), [1]);
+    assert_eq!(postings_visited() - before, quiet_visits);
+
+    BackendExt::write(&*db, |c| {
+        assert!(
+            c.insert(&note("new_notes", 1, "duplicate partition", "green bird"))
+                .is_err()
+        );
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    let before = postings_visited();
+    BackendExt::read(&*db, |c| {
+        assert!(found(c, "new_notes", "green", "duplicate partition")?.is_empty());
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(postings_visited() - before, 0);
+}
+
+#[cfg(test)]
+pub(super) const OTHER_IDS: std::ops::RangeInclusive<i64> = 2..=10_001;
+#[cfg(test)]
+pub(super) const OTHER_PARTITION: &str = "west";
+#[cfg(test)]
+pub(super) const OTHER_TEXT: &str = "green bird";
+
+#[cfg(test)]
+pub(super) async fn write_other_partition(db: std::sync::Arc<dyn Backend>) {
+    BackendExt::write(&*db, |c| {
+        for id in OTHER_IDS {
+            c.insert(&note("new_notes", id, OTHER_PARTITION, OTHER_TEXT))?;
+        }
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
 }
 
 async fn index_failure(place: Box<dyn CheckedPlace>, corruption: IndexCorruption) {
