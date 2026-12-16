@@ -12,7 +12,9 @@ pub mod keys;
 pub mod lanes;
 
 use std::fmt::Arguments;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 /// Why one of the program's parts could not answer: the implementation's
@@ -56,9 +58,13 @@ pub trait Paths {
 /// The local database chosen by the program, opened only after its path is checked.
 pub trait Databases {
     fn exists(&self, path: &Path) -> bool;
-    /// Opens it, bringing an older version's tables up to date first.
-    fn open(&self, path: &Path) -> Result<kkt_rules::Db, OpenFailure>;
+    /// Opens it, backing up before an upgrade with the server's settings
+    /// from `config` or the default config file.
+    fn open<'a>(&'a self, path: &'a Path, config: Option<&'a Path>) -> OpeningDatabase<'a>;
 }
+
+pub type OpeningDatabase<'a> =
+    Pin<Box<dyn Future<Output = Result<kkt_rules::Db, OpenFailure>> + 'a>>;
 
 /// Why [`Databases::open`] did not open the database, with the program's own
 /// error.

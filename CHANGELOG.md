@@ -49,6 +49,11 @@ the section for `X.Y.Z`.
   Restart the server on the new version or stop it, then run the command
   again. To revoke an avatar immediately, hide it on the running server's
   web page. `kkt backup` and `kkt watch` never upgrade the database.
+- **An upgrade preserves who can use the database file.** The replacement
+  keeps the original's owner, group, permissions, and access control list
+  (ACL). If its access cannot be preserved and verified, the upgrade
+  stops before replacing the database. On Linux, kkt also copies other
+  extended attributes and warns about any it could not keep.
 - **A successful upgrade keeps its new backup.** It counts toward the backup
   limit and is kept even if the system clock puts its name before older
   backups. Older backups are pruned after a successful upgrade. For a
@@ -75,8 +80,10 @@ The new product-facing APIs use `multi_org`, off by default, where noted.
   `operator_in`, `operators_in`, and `credential`. `CredentialId`
   identifies the credential used for a call. `operators_in` must read
   authorization for all named swarms from one consistent view. For a product,
-  `avatar` checks the caller's credential before looking up an avatar token,
-  and `org` refuses a dead credential as `unauthenticated`.
+  the agent endpoint checks the HTTP credential with `org` and the admin
+  endpoint checks it with `operator`. A bare `unauthenticated` from that
+  check rejects the credential for the endpoint. `operator` returns
+  `LacksPermission` for a live user without a role.
 - **`kkt-db`.** `BackendConnection::search_partition` is required. A
   backend without partitioned search can return `DbError::Schema` from it.
   `Connection::search_in` reads one search partition, and
@@ -92,11 +99,13 @@ The new product-facing APIs use `multi_org`, off by default, where noted.
   `migrate_plans`, `open_plans`, `create_plans`, `open_snapshot_plans`,
   and `snapshot_has_table`. `initialize_plans` creates tables for a new
   database and refuses pending upgrades on an existing one. Use
-  `upgrade_staged` to upgrade on a copy,
-  or `lock_for_upgrade` and the new `UpgradeLock` to make the backup and
-  run the upgrade under one lock. Drop the lock before opening the database.
-  Failures report the stage and whether the original changed through
-  `UpgradeError`, `UpgradeStep`, and `StepError`.
+  `upgrade_staged` to upgrade on a copy, or `lock_for_upgrade` and the new
+  `UpgradeLock` to make the backup and run the upgrade under one lock.
+  `upgrade_staged` and `UpgradeLock::upgrade` return the extended
+  attributes the replacement could not keep as `AttributeNotKept`
+  warnings. Drop the lock before opening the database. Failures report
+  the stage and whether the original changed through `UpgradeError`,
+  `UpgradeStep`, and `StepError`.
   On filesystems with `flock`, each database open creates or reuses
   `<database>.guard` and holds a lock on it. The open is refused while an
   upgrade holds the exclusive lock.
@@ -112,6 +121,8 @@ The new product-facing APIs use `multi_org`, off by default, where noted.
   `Result<kkt_rules::Db, OpenFailure>`. Await `lanes::local_operator` too.
   Exhaustive matches must handle `lanes::DatabaseError::InUse` and
   `agent::AgentError::RevokeInUse`.
+- **`kkt-terminal`.** `Terminal::try_errors` writes to standard error
+  and returns any I/O error, including a closed pipe, to the caller.
 - **`kkt-rules`.** `start` now requires `ChangeLogRetention`. The kkt
   program sets it to 90 days. Open the rules' schema with `plan()` and the
   plan-aware database calls to reach core version 3. Message numbers are

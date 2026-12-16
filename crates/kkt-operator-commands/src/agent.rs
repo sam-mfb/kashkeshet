@@ -41,13 +41,23 @@ pub async fn run(
     db: Option<PathBuf>,
     config: Option<PathBuf>,
 ) -> Result<(), AgentError> {
-    // An explicit --db needs nothing from the config file, so it is not read.
+    // An explicit --db needs no config to resolve the path. The opener
+    // reads it for backup retention if an upgrade is needed.
     let config_db = match db {
         Some(_) => None,
-        None => parts.serve.config(config).map_err(AgentError::Config)?.db,
+        None => {
+            parts
+                .serve
+                .config(config.clone())
+                .map_err(AgentError::Config)?
+                .db
+        }
     };
     let path = existing_db(&parts.lane_parts(), db, config_db)?;
-    let db = match (parts.database.open(&path), &command) {
+    let db = match (
+        parts.database.open(&path, config.as_deref()).await,
+        &command,
+    ) {
         (Ok(db), _) => db,
         (Err(failure), command) => {
             let source = DatabaseError::from(failure);

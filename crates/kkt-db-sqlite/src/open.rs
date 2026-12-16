@@ -5,7 +5,7 @@ use crate::Options;
 use crate::adopt::{adopt, adopt_steps};
 use crate::conn::{SqliteConnection, db_error, index_words};
 use crate::guard::{Guard, IfMissing, Locking};
-use crate::staged::{self, UpgradeError};
+use crate::staged::{self, AttributeNotKept, UpgradeError};
 use crate::{MANAGED, ddl, replacement, sql};
 use kkt_db::Legacy;
 use kkt_db::{
@@ -306,11 +306,18 @@ fn migration_transaction<T>(
     result.and_then(|value| restored.map(|()| value))
 }
 
+#[derive(Clone, Copy)]
+enum PlanUpdate {
+    Migrate,
+    Initialize,
+}
+
 impl Evolver<'_> {
     fn apply_plans(
         &self,
         plans: &[Plan],
         legacy: Option<&Legacy>,
+        update: PlanUpdate,
     ) -> Result<Vec<Upgrade>, DbError> {
         migration_transaction(&mut *lock(self.conn)?, |conn| {
             let adoption = plan_adoption(conn, legacy)?;
@@ -318,6 +325,13 @@ impl Evolver<'_> {
             let (upgrades, migrations) = kkt_db::plan_migrations(&versions)?;
             if adoption.is_none() && migrations.is_empty() {
                 return Ok(upgrades);
+            }
+            if matches!(update, PlanUpdate::Initialize)
+                && (adoption.is_some() || versions.iter().any(|(_, version)| *version != 0))
+            {
+                return Err(DbError::Schema(
+                    "the database needs a plan migration before it can open".into(),
+                ));
             }
             if let Some((legacy, version)) = adoption {
                 adopt_plan(conn, plans, legacy, version)?;
@@ -371,7 +385,7 @@ impl EvolveChecked for Evolver<'_> {
     }
 
     fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
-        self.apply_plans(plans, None)
+        self.apply_plans(plans, None, PlanUpdate::Migrate)
     }
 }
 
@@ -594,10 +608,13 @@ impl UpgradeLock {
     /// left it: as it was, after one that did not change it, and upgraded,
     /// after one that succeeded, where migrations already made are not made
     /// again.
+    ///
+    /// Returns the extended attributes the new file does not have, for the
+    /// caller to report.
     pub fn upgrade(
         &self,
         upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,
-    ) -> Result<(), UpgradeError> {
+    ) -> Result<Vec<AttributeNotKept>, UpgradeError> {
         staged::upgrade(&self.locked, |copy| upgrade(&self.place.at(copy)))
     }
 }
@@ -743,13 +760,15 @@ impl SqlitePlace {
     /// none, it is refused before anything is written, though the database
     /// still opens as usual.
     ///
-    /// The new file has the old one's owner and permissions. The folder
-    /// needs room for a second copy of the database and for what upgrading
-    /// it adds.
+    /// The new file has the old one's owner, permissions and access list
+    /// (ACL), or the upgrade is refused. It has the old one's other extended
+    /// attributes too, on Linux, but for those returned. The folder needs
+    /// room for a second copy of the database and for what upgrading it
+    /// adds.
     pub fn upgrade_staged(
         &self,
         upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,
-    ) -> Result<(), UpgradeError> {
+    ) -> Result<Vec<AttributeNotKept>, UpgradeError> {
         self.lock_for_upgrade()?.upgrade(upgrade)
     }
 
@@ -804,13 +823,24 @@ impl SqlitePlace {
     /// the migration is whole, run it on the copy that
     /// [`SqlitePlace::upgrade_staged`] gives.
     pub fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        self.update_plans(plans, PlanUpdate::Migrate)
+    }
+
+    /// Creates the planned tables in a new database. An up-to-date database
+    /// is left alone, and an older one must be migrated separately. The
+    /// check and initialization use one transaction.
+    pub fn initialize_plans(&self, plans: &[Plan]) -> Result<(), DbError> {
+        self.update_plans(plans, PlanUpdate::Initialize).map(drop)
+    }
+
+    fn update_plans(&self, plans: &[Plan], update: PlanUpdate) -> Result<Vec<Upgrade>, DbError> {
         Schema::latest_plans(plans)?;
         // Declared first, so dropped after the connection.
         let _guard = Guard::for_open(&self.path, IfMissing::Make, self.locking)?;
         let conn = Connection::open(&self.path).map_err(failed)?;
         configure(&conn, self.options.busy_timeout)?;
         let writer = Mutex::new(conn);
-        Evolver { conn: &writer }.apply_plans(plans, self.legacy.as_ref())
+        Evolver { conn: &writer }.apply_plans(plans, self.legacy.as_ref(), update)
     }
 
     /// Opens a database already migrated to the supplied plans.

@@ -540,8 +540,8 @@ async fn a_second_start_during_an_upgrade_touches_nothing() {
     assert!(!partial.exists());
 }
 
-/// The other commands that write the database bring an older one up to date
-/// on a copy too, with no backup, as in 1.1.0.
+/// A command that writes the database upgrades a copy and leaves a backup
+/// from before the upgrade.
 #[tokio::test]
 async fn a_command_that_writes_the_database_upgrades_it_on_a_copy() {
     let install = Install::new("command");
@@ -573,7 +573,17 @@ async fn a_command_that_writes_the_database_upgrades_it_on_a_copy() {
     let said = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "{said}");
     assert_eq!(install.messages(), 27);
-    assert!(!install.folder().exists());
+    let kept = install.names(|_| true);
+    assert_eq!(kept.len(), 1, "the command must keep its upgrade backup");
+    let backup = install.folder().join(&kept[0]);
+    assert!(!backup.join(MARK).exists());
+    let about = std::fs::read_to_string(backup.join("about.txt")).expect("about the backup");
+    assert!(about.contains("highest message ID: "), "{about}");
+    assert!(said.contains("backed up the database to "), "{said}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("backed up the database"),
+        "backup notice on stdout"
+    );
 }
 
 /// A running 1.1.0 server keeps its tables: the commands refuse and say what
@@ -585,19 +595,9 @@ async fn commands_refuse_to_upgrade_under_a_running_1_1_0_server() {
         return;
     };
     let install = Install::new("running");
-    let lanes = install.home.join("lanes");
-    std::fs::create_dir(&lanes).expect("a lanes folder");
-    std::fs::write(
-        lanes.join("docs.md"),
-        "---\nname: docs\ndescription: The documentation\n---\nKeep it short.\n",
-    )
-    .expect("a lane");
-    let agent: String = Connection::open(&install.db)
-        .and_then(|c| {
-            let sql = "SELECT name FROM agents WHERE revoked_at IS NULL LIMIT 1";
-            c.query_row(sql, [], |r| r.get(0))
-        })
-        .expect("an agent");
+    let lanes = install.lanes();
+    let agent = install.agent();
+    let export = install.home.join("exported");
     let run = async |args: &[&str]| {
         let mut command = Command::new(KKT);
         command
@@ -613,19 +613,22 @@ async fn commands_refuse_to_upgrade_under_a_running_1_1_0_server() {
         );
         (out.status.success(), said)
     };
-    let revoke = ["agent", "revoke", agent.as_str()];
-    let import = ["lanes", "import", lanes.to_str().expect("text")];
+    let commands = local_commands(&agent, &lanes, &export);
 
     let (mut server, _) = common::serving::start_quiet(|_| install.serve(&old, &install.db)).await;
+    let before = std::fs::read(&install.db).expect("the database");
+    let backups_before = install.names(|_| true);
     let page = format!("to end {agent}'s access now, hide it on the server's web page");
-    for (args, about_the_page) in [(&revoke, true), (&import, false)] {
+    for args in &commands {
         let (ok, said) = run(args).await;
         assert!(!ok, "{said}");
         assert!(
             said.contains("restart the server on this version of kkt, or stop it"),
             "{said}"
         );
-        assert_eq!(said.contains(&page), about_the_page, "{said}");
+        assert_eq!(said.contains(&page), args[1] == "revoke", "{said}");
+        assert_eq!(std::fs::read(&install.db).expect("the database"), before);
+        assert_eq!(install.names(|_| true), backups_before);
     }
     assert!(
         server.try_wait().expect("ask").is_none(),
@@ -633,9 +636,468 @@ async fn commands_refuse_to_upgrade_under_a_running_1_1_0_server() {
     );
     server.kill().await.expect("stop kkt");
 
-    for args in [&revoke, &import] {
+    for args in &commands {
         let (ok, said) = run(args).await;
         assert!(ok, "{said}");
     }
     assert_eq!(install.messages(), 27);
+}
+
+#[test]
+fn opening_the_database_itself_cannot_upgrade_it() {
+    let install = Install::new("open-only");
+    let before = std::fs::read(&install.db).expect("the database");
+    let error = kashkeshet::machine::database::open(&install.db)
+        .err()
+        .expect("an old database needs an upgrade");
+    assert!(
+        error.to_string().contains("needs a plan migration"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&install.db).expect("the database"), before);
+    assert!(!install.folder().exists());
+}
+
+impl Install {
+    fn command(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.own_home(&self.home).kill_on_drop(true);
+        command
+    }
+
+    fn agent(&self) -> String {
+        Connection::open(&self.db)
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT name FROM agents WHERE revoked_at IS NULL ORDER BY name LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .expect("an agent")
+    }
+
+    fn lanes(&self) -> PathBuf {
+        let lanes = self.home.join("lanes");
+        std::fs::create_dir(&lanes).expect("a lanes folder");
+        std::fs::write(
+            lanes.join("docs.md"),
+            "---\nname: docs\ndescription: The documentation\n---\n\nKeep it short.\n",
+        )
+        .expect("a lane");
+        lanes
+    }
+
+    fn config(&self, file: &Path, keep: usize) {
+        std::fs::create_dir_all(file.parent().expect("config folder")).expect("config folder");
+        std::fs::write(
+            file,
+            format!("db = {:?}\nupgrade_backups_kept = {keep}\n", self.db),
+        )
+        .expect("the config");
+    }
+
+    fn completed_backup(&self) -> PathBuf {
+        let kept = self.names(|path| path.join("about.txt").is_file());
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let backup = self.folder().join(&kept[0]);
+        assert!(!backup.join(MARK).exists());
+        let about = std::fs::read_to_string(backup.join("about.txt")).expect("about the backup");
+        assert!(about.contains("highest message ID: "), "{about}");
+        backup.join("kashkeshet.db")
+    }
+}
+
+fn local_commands<'a>(agent: &'a str, lanes: &'a Path, export: &'a Path) -> [Vec<&'a str>; 4] {
+    [
+        vec!["agent", "list"],
+        vec!["agent", "revoke", agent],
+        vec!["lanes", "export", export.to_str().expect("export path")],
+        vec!["lanes", "import", lanes.to_str().expect("lane path")],
+    ]
+}
+
+async fn output(command: &mut Command) -> std::process::Output {
+    within(command.output()).await.expect("run kkt")
+}
+
+fn passed(out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    String::from_utf8(out.stdout.clone()).expect("text")
+}
+
+fn assert_upgrade_notice(out: &std::process::Output) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("backed up the database to "), "{stderr}");
+    assert!(
+        stderr.contains("upgraded the database to core 3"),
+        "{stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("backed up the database"),
+        "backup notice on stdout"
+    );
+}
+
+async fn list_with_unwritable_upgrade_notices(test: &str, stderr: std::process::Stdio) {
+    let install = Install::new(test);
+    let agent = install.agent();
+    let list = || {
+        let mut command = install.command(Path::new(KKT));
+        command.args(["agent", "list", "--db"]).arg(&install.db);
+        command
+    };
+    let child = list()
+        .stdout(std::process::Stdio::piped())
+        .stderr(stderr)
+        .spawn()
+        .expect("run kkt with the test stderr");
+    let out = within(child.wait_with_output())
+        .await
+        .expect("wait for kkt");
+    assert!(
+        out.status.success(),
+        "listing the agents failed with status {}",
+        out.status
+    );
+    let actual = passed(&out);
+    assert!(
+        actual.lines().any(|line| line.starts_with(&agent)),
+        "{actual}"
+    );
+    assert_eq!(actual, passed(&output(&mut list()).await));
+    assert_eq!(install.messages(), 27);
+    assert_eq!(install.names(|_| true).len(), 1);
+    assert!(install.completed_backup().is_file());
+}
+
+#[tokio::test]
+async fn local_upgrade_completes_when_the_stderr_pipe_is_closed() {
+    let (reader, writer) = std::io::pipe().expect("stderr pipe");
+    drop(reader);
+    list_with_unwritable_upgrade_notices("closed-stderr", writer.into()).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_upgrade_completes_when_stderr_returns_an_error() {
+    let full = std::fs::File::options()
+        .write(true)
+        .open("/dev/full")
+        .expect("a device that fails every write");
+    list_with_unwritable_upgrade_notices("full-stderr", full.into()).await;
+}
+
+#[tokio::test]
+async fn agent_list_on_a_current_database_ignores_a_missing_config_with_explicit_db() {
+    let install = Install::new("current-without-config");
+    install.serves(Path::new(KKT), &install.db).await;
+    let before = everything(&install.folder());
+    let list = || {
+        let mut command = install.command(Path::new(KKT));
+        command.args(["agent", "list", "--db"]).arg(&install.db);
+        command
+    };
+    let expected = output(&mut list()).await;
+    let actual = output(
+        list()
+            .arg("--config")
+            .arg(install.home.join("missing.toml")),
+    )
+    .await;
+    assert_eq!(passed(&actual), passed(&expected));
+    assert!(actual.stderr.is_empty(), "{actual:?}");
+    assert_eq!(everything(&install.folder()), before);
+}
+
+#[tokio::test]
+async fn local_commands_keep_1_1_0_backups_and_stdout() {
+    let old = std::env::var_os(OLD_KKT).map(PathBuf::from);
+    for (index, name) in ["list", "revoke", "export", "import"]
+        .into_iter()
+        .enumerate()
+    {
+        let install = Install::new(name);
+        let agent = install.agent();
+        let lanes = install.lanes();
+        let export = install.home.join("exported");
+        let commands = local_commands(&agent, &lanes, &export);
+        let args = &commands[index];
+        let config = install.home.join("other.toml");
+        install.config(&config, 2);
+        install.config(&install.home.join(".config/kkt/config.toml"), 1);
+        let earlier = install.earlier("kkt-20000101T000000.000Z-v1.1.0");
+        let newer = install.earlier("kkt-20000102T000000.000Z-v1.1.0");
+        let run = |program: &Path| {
+            let mut command = install.command(program);
+            command
+                .args(args)
+                .arg("--db")
+                .arg(&install.db)
+                .arg("--config")
+                .arg(&config);
+            command
+        };
+
+        let expected = if let Some(old) = &old {
+            let expected = passed(&output(&mut run(old)).await);
+            copy_fixture(&install.db);
+            if export.exists() {
+                std::fs::remove_dir_all(&export).expect("remove the test export");
+            }
+            Some(expected)
+        } else {
+            None
+        };
+
+        let out = output(&mut run(Path::new(KKT))).await;
+        let actual = passed(&out);
+        assert_upgrade_notice(&out);
+        if let Some(expected) = expected {
+            if name == "revoke" {
+                // The command reports the current time of the revocation.
+                let prefix = format!("revoked {agent} at ");
+                assert!(expected.starts_with(&prefix), "{expected}");
+                assert!(actual.starts_with(&prefix), "{actual}");
+            } else {
+                assert_eq!(actual, expected, "{name}");
+            }
+        }
+        assert_eq!(install.messages(), 27);
+        assert!(!earlier.exists(), "the oldest backup was pruned");
+        assert!(newer.exists(), "the explicit config keeps two backups");
+        let backup = install.completed_backup();
+        if let Some(old) = &old {
+            install.serves(old, &backup).await;
+        }
+
+        // A command on a current database keeps an earlier mark and emits
+        // no upgrade notice, even when that mark belongs to this database.
+        mark(backup.parent().expect("backup folder"), &install.db);
+        let again = output(&mut run(Path::new(KKT))).await;
+        passed(&again);
+        let stderr = String::from_utf8_lossy(&again.stderr);
+        assert!(!stderr.contains("upgrading the database"), "{stderr}");
+        assert!(!stderr.contains("backed up the database"), "{stderr}");
+        assert!(backup.parent().expect("backup folder").join(MARK).exists());
+    }
+}
+
+#[tokio::test]
+async fn a_backup_or_config_failure_stops_a_local_upgrade() {
+    let install = Install::new("local-failures");
+    let run = |config: &Path| {
+        let mut command = install.command(Path::new(KKT));
+        command
+            .args(["agent", "list", "--db"])
+            .arg(&install.db)
+            .arg("--config")
+            .arg(config);
+        command
+    };
+    let before = std::fs::read(&install.db).expect("the database");
+    let config = install.home.join("named.toml");
+    for (keep, says) in [
+        (None, "config could not be read"),
+        (Some(0), "must be at least 1"),
+    ] {
+        if let Some(keep) = keep {
+            install.config(&config, keep);
+        }
+        let out = output(&mut run(&config)).await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(stderr.contains(says), "{stderr}");
+        assert!(out.stdout.is_empty());
+        assert!(!install.folder().exists());
+        assert_eq!(std::fs::read(&install.db).expect("the database"), before);
+    }
+    install.config(&config, 1);
+    std::fs::write(install.folder(), "a file, not a folder").expect("block the backup folder");
+    let out = output(&mut run(&config)).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the backup failed, so the command stopped"),
+        "{stderr}"
+    );
+    assert!(out.stdout.is_empty());
+    assert_eq!(std::fs::read(&install.db).expect("the database"), before);
+}
+
+#[cfg(target_os = "linux")]
+fn resumable_setup(install: &Install, program: &Path, bind: &str, lanes: &Path) -> Command {
+    use kkt_setup::{Mode, Purpose, Record, Unfinished};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = install.home.join(".config/kkt");
+    let record = dir.join("setup.toml");
+    if record.exists() {
+        std::fs::remove_file(record).expect("reset the setup record");
+    }
+    let unit = install.home.join(".config/systemd/user/kashkeshet.service");
+    std::fs::create_dir_all(unit.parent().expect("service folder")).expect("service folder");
+    std::fs::write(unit, "[Service]\n").expect("a test unit");
+    let bin = install.home.join("bin");
+    std::fs::create_dir_all(&bin).expect("test command folder");
+    let systemctl = bin.join("systemctl");
+    std::fs::write(
+        &systemctl,
+        "#!/bin/sh\ncase \"$*\" in *\" stop \"*|*\" start \"*) exit 42;; esac\nexit 0\n",
+    )
+    .expect("a fake systemctl");
+    std::fs::set_permissions(systemctl, std::fs::Permissions::from_mode(0o755))
+        .expect("runnable fake systemctl");
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths),
+        ),
+    )
+    .expect("test PATH");
+    install.config(&dir.join("config.toml"), 1);
+    let unfinished = Unfinished {
+        purpose: Purpose::Service,
+        tailscale: false,
+        allow_hosts: vec![],
+        clients: vec![],
+        tailscale_login: None,
+        record: Some(Record {
+            mode: Mode::Service { tailscale: false },
+            written_by: "1.1.0".into(),
+            url: format!("http://{bind}/mcp"),
+            key_file: None,
+            clients: None,
+        }),
+    };
+    std::fs::write(
+        dir.join("setup-unfinished.toml"),
+        unfinished.render().expect("the setup note"),
+    )
+    .expect("resume setup after the service install");
+    let mut command = install.command(program);
+    command
+        .env("PATH", path)
+        .args(["setup", "--no-admin-key", "--lanes"])
+        .arg(lanes);
+    command
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn setup_backs_up_before_importing_lanes_and_refuses_while_the_old_server_holds_the_db() {
+    let Some(old) = std::env::var_os(OLD_KKT).map(PathBuf::from) else {
+        eprintln!("not run: {OLD_KKT} names no kkt 1.1.0");
+        return;
+    };
+    let install = Install::new("setup-lanes");
+    let lanes = install.lanes();
+    let (mut old_server, bind) =
+        common::serving::start_quiet(|_| install.serve(&old, &install.db)).await;
+    let before = std::fs::read(&install.db).expect("the database");
+    let backups_before = install.names(|_| true);
+    let refused = output(&mut resumable_setup(
+        &install,
+        Path::new(KKT),
+        &bind,
+        &lanes,
+    ))
+    .await;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        stderr.contains("restart the server on this version of kkt, or stop it"),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&install.db).expect("the database"), before);
+    assert_eq!(install.names(|_| true), backups_before);
+    old_server.kill().await.expect("stop kkt");
+
+    // The resumed setup needs a reachable server for its connection check.
+    // This sibling serves another file so the database to import into is offline.
+    let connection = Install::new("setup-connection");
+    let (mut server, bind) =
+        common::serving::start_quiet(|_| connection.serve(&old, &connection.db)).await;
+    copy_fixture(&install.db);
+    let expected = passed(&output(&mut resumable_setup(&install, &old, &bind, &lanes)).await);
+    copy_fixture(&install.db);
+    let out = output(&mut resumable_setup(
+        &install,
+        Path::new(KKT),
+        &bind,
+        &lanes,
+    ))
+    .await;
+    assert_eq!(passed(&out), expected);
+    assert_upgrade_notice(&out);
+    assert_eq!(install.messages(), 27);
+    server
+        .kill()
+        .await
+        .expect("stop the connection check server");
+    install.serves(&old, &install.completed_backup()).await;
+}
+
+#[tokio::test]
+async fn manual_backup_and_watch_never_upgrade_the_old_database() {
+    let install = Install::new("backup-and-watch");
+    let before = std::fs::read(&install.db).expect("the database");
+    let mut backup = install.command(Path::new(KKT));
+    backup
+        .arg("backup")
+        .arg(install.home.join("manual"))
+        .arg("--db")
+        .arg(&install.db);
+    passed(&output(&mut backup).await);
+    assert_eq!(std::fs::read(&install.db).expect("the database"), before);
+    assert!(!install.folder().exists());
+
+    let Some(old) = std::env::var_os(OLD_KKT).map(PathBuf::from) else {
+        eprintln!("not run: {OLD_KKT} names no kkt 1.1.0");
+        return;
+    };
+    let agent = install.agent();
+    let token = "act_00000000000000000000000000";
+    Connection::open(&install.db)
+        .expect("the old database")
+        .execute(
+            "UPDATE agents SET token_hash = ? WHERE name = ?",
+            rusqlite::params![kkt_hash::sha256(token.as_bytes()).as_slice(), agent],
+        )
+        .expect("a known test avatar token");
+    install.config(&install.home.join(".config/kkt/config.toml"), 1);
+    let key = install.home.join("access-key");
+    std::fs::write(&key, "access-0123456789abcdef0123456789abcdef").expect("test access key");
+    let (mut server, bind) = common::serving::start_quiet(|_| {
+        let mut command = install.command(&old);
+        command
+            .args(["serve", "--db"])
+            .arg(&install.db)
+            .arg("--access-key-file")
+            .arg(&key);
+        command
+    })
+    .await;
+    let before = std::fs::read(&install.db).expect("the database");
+    let backups_before = install.names(|_| true);
+    let mut watch = install.command(Path::new(KKT));
+    watch
+        .env("KKT_TOKEN", token)
+        .args([
+            "watch",
+            "--once",
+            "--after-id",
+            "0",
+            "--timeout",
+            "1",
+            "--url",
+        ])
+        .arg(format!("http://{bind}/mcp"))
+        .arg("--key-file")
+        .arg(&key);
+    passed(&output(&mut watch).await);
+    assert_eq!(std::fs::read(&install.db).expect("the database"), before);
+    assert_eq!(install.names(|_| true), backups_before);
+    server.kill().await.expect("stop kkt");
 }

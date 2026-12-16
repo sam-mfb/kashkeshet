@@ -32,6 +32,8 @@ reports why and the completed backup remains usable.
 
 New backup directories are mode 0700 on Unix. kkt creates every file
 inside at mode 0600, including the database, configuration and metadata.
+On macOS, a backup inherits access control lists from its destination
+folder.
 
 After `kkt setup`, `kkt backup` follows the saved mode: it backs up the
 service's database or asks the managed Docker server to back up and copies
@@ -61,6 +63,13 @@ beside the database file. It then migrates a separate copy in
 `<database>.staging`, checks it and puts it at the original database path.
 The server begins answering requests after the upgrade finishes. The server
 log shows the backup path and when the migration starts and finishes.
+
+The replacement database keeps the original file's owner, group,
+permissions, and access control list (ACL). If kkt cannot preserve and
+verify that access, the upgrade stops before replacing the database.
+The error names the file. Inspect its ACL with `getfacl` or `ls -le` on
+macOS before retrying. On Linux, kkt also copies other extended attributes
+and warns about any it could not keep.
 
 Allow free space for both the backup and the staged upgrade. The server
 warns if available space on the database disk is below about 2.4 times the
@@ -134,10 +143,11 @@ immediately, hide it on the running server's web page.
 With the server stopped, these commands use the same database-only
 backup and staged upgrade as `kkt serve`. The backup goes in
 `upgrade-backups` beside the database. The commands print the backup
-path and upgrade progress on standard error. They stop before migrating
-if the serve config file is unreadable or the backup fails. They use
-`upgrade_backups_kept` from the selected config file. When there is no
-config file or retention setting, they keep five backups.
+path, upgrade progress, and attribute warnings on standard error.
+They stop before migrating if the serve config file is unreadable or
+the backup fails. They use `upgrade_backups_kept` from the selected
+config file. When there is no config file or retention setting, they
+keep five backups.
 
 If the database is already current, the local commands run as usual
 and leave any marks from an interrupted upgrade for `kkt serve`.
