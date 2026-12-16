@@ -4,10 +4,13 @@
 //!
 //! Running takes two steps, [`listen`] and [`Listening::serve_until`], so a
 //! caller can report what it bound (and log) before the server answers.
+//! [`Listening::serve_until_with_peers`] also puts each connection's
+//! address in its requests' extensions.
 //! [`try_bind`] asks only whether an address could be listened on, and
 //! lets it go at once.
 
 use axum::Router;
+use axum::extract::ConnectInfo;
 use axum::serve::ListenerExt;
 use std::future::Future;
 use std::io;
@@ -66,6 +69,42 @@ impl Listening {
             .with_graceful_shutdown(stop)
             .await
     }
+
+    /// As [`Listening::serve_until`], with each connection's remote
+    /// address in its requests' extensions, as a
+    /// [`std::net::SocketAddr`]: a handler reads it with
+    /// `Extension<SocketAddr>`, or as `ConnectInfo<SocketAddr>`. The
+    /// address is the connection's own; no forwarding header is read
+    /// here.
+    pub async fn serve_until_with_peers(
+        self,
+        stop: impl Future<Output = ()> + Send + 'static,
+        report: impl Fn(&io::Error) + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        let listener = self.listener.tap_io(move |connection| {
+            if let Err(e) = connection.set_nodelay(true) {
+                report(&e);
+            }
+        });
+        let router = self.router.layer(axum::middleware::from_fn(
+            |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                let peer = request
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|info| info.0);
+                if let Some(peer) = peer {
+                    request.extensions_mut().insert(peer);
+                }
+                next.run(request).await
+            },
+        ));
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(stop)
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +151,50 @@ mod tests {
         stop.send(()).expect("stop");
         served.await.expect("join").expect("served");
         assert!(TcpStream::connect(address).await.is_err());
+    }
+
+    /// The body of a plain `GET path` to `address`.
+    async fn body(address: SocketAddr, path: &str) -> String {
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.expect("read");
+        let response = String::from_utf8_lossy(&response);
+        response
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_string())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn serve_until_with_peers_puts_each_connections_address_in_its_requests() {
+        use axum::Extension;
+        async fn who(Extension(peer): Extension<SocketAddr>) -> String {
+            peer.to_string()
+        }
+        async fn via_connect_info(ConnectInfo(peer): ConnectInfo<SocketAddr>) -> String {
+            peer.to_string()
+        }
+        let peers = Router::new()
+            .route("/peer", get(who))
+            .route("/connect-info", get(via_connect_info));
+        let listening = listen(peers, "127.0.0.1:0".parse().expect("address"))
+            .await
+            .expect("listen");
+        let address = listening.address().expect("address");
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = tokio::spawn(listening.serve_until_with_peers(
+            async move { stopped.await.expect("the test sends stop") },
+            |e| panic!("could not set TCP_NODELAY: {e}"),
+        ));
+        let peer = body(address, "/peer").await;
+        assert!(peer.starts_with("127.0.0.1:"), "{peer}");
+        let via_info = body(address, "/connect-info").await;
+        assert!(via_info.starts_with("127.0.0.1:"), "{via_info}");
+        stop.send(()).expect("stop");
+        served.await.expect("join").expect("served");
     }
 
     #[test]
