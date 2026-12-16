@@ -22,7 +22,7 @@ use kkt_db::{
     Condition, Connection, Count, Delete, Field, Group, Insert, Operand, OrderBy, Related, Row,
     Select, Sort, Update, Value, col, through,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// The store's questions, over one connection: what a [`Db::read`]
 /// closure is given, and, through [`Writer`], a write closure too. Inside a
@@ -982,24 +982,58 @@ impl Reader<'_> {
 
     /// Up to `limit` messages `filter` covers, oldest first.
     pub fn newer_messages(&self, filter: &NewerFilter, n: usize) -> StoreResult<Vec<Message>> {
-        let select = messages_select()
-            .filter(Condition::Gt(col("number"), filter.after_id.into()))
-            .filter(self.in_scope(&filter.scope)?)
-            .filter(listed(filter.channel_ids.as_deref()))
-            .order(Sort::asc(col("number")))
-            .limit(limit(n));
-        rows(self.select(&select)?, message_from_row)
+        self.messages_after(filter.after_id, self.places(filter)?, n)
     }
 
     pub fn count_newer_messages(&self, filter: &NewerFilter) -> StoreResult<i64> {
-        self.count(
-            "messages_v2",
-            Condition::All(vec![
-                Condition::Gt(col("number"), filter.after_id.into()),
-                self.in_scope(&filter.scope)?,
-                listed(filter.channel_ids.as_deref()),
-            ]),
-        )
+        self.count_after(filter.after_id, self.places(filter)?)
+    }
+
+    /// Where `filter` looks, as [`in_each`] gives it: every channel its
+    /// scope covers, or those of them it lists.
+    fn places(&self, filter: &NewerFilter) -> StoreResult<Vec<Condition>> {
+        let Some(listed) = &filter.channel_ids else {
+            return Ok(vec![self.in_scope(&filter.scope)?]);
+        };
+        let listed = listed.iter().map(Value::from).collect();
+        let covered = Select::columns("channels_v2", &["id"])
+            .filter(Condition::OneOf(col("id"), listed))
+            .filter(self.covered_by(&filter.scope)?);
+        let covered: Vec<String> = rows(self.select(&covered)?, |r| Ok(r.get(0)?))?;
+        Ok(in_each(filter.scope.swarm(), Some(&covered)))
+    }
+
+    /// Up to `n` messages above `after_id` in `places`, which share none,
+    /// oldest first.
+    fn messages_after(
+        &self,
+        after_id: i64,
+        places: Vec<Condition>,
+        n: usize,
+    ) -> StoreResult<Vec<Message>> {
+        let mut found: Vec<Message> = Vec::new();
+        for place in places {
+            let select = messages_select()
+                .filter(place)
+                .filter(Condition::Gt(col("number"), after_id.into()))
+                .order(Sort::asc(col("number")))
+                .limit(limit(n));
+            found.extend(rows(self.select(&select)?, message_from_row)?);
+        }
+        found.sort_by_key(|message| message.id);
+        found.truncate(n);
+        Ok(found)
+    }
+
+    /// How many messages [`Reader::messages_after`] covers, with no limit.
+    fn count_after(&self, after_id: i64, places: Vec<Condition>) -> StoreResult<i64> {
+        places
+            .into_iter()
+            .map(|place| {
+                let newer = Condition::Gt(col("number"), after_id.into());
+                self.count("messages_v2", place.and(newer))
+            })
+            .sum()
     }
 
     /// The newest message `filter` covers, if any.
@@ -1294,13 +1328,7 @@ impl Reader<'_> {
         channel_ids: Option<&[String]>,
         n: usize,
     ) -> StoreResult<Vec<Message>> {
-        let select = messages_select()
-            .filter(Condition::Gt(col("number"), after_id.into()))
-            .filter(in_swarm(swarm))
-            .filter(listed(channel_ids))
-            .order(Sort::asc(col("number")))
-            .limit(limit(n));
-        rows(self.select(&select)?, message_from_row)
+        self.messages_after(after_id, in_each(swarm, channel_ids), n)
     }
 
     /// How many messages [`Reader::any_newer_messages`] covers, with no limit.
@@ -1310,22 +1338,23 @@ impl Reader<'_> {
         after_id: i64,
         channel_ids: Option<&[String]>,
     ) -> StoreResult<i64> {
-        self.count(
-            "messages_v2",
-            Condition::All(vec![
-                Condition::Gt(col("number"), after_id.into()),
-                in_swarm(swarm),
-                listed(channel_ids),
-            ]),
-        )
+        self.count_after(after_id, in_each(swarm, channel_ids))
     }
 }
 
-/// Only the channels listed, if a list is given.
-fn listed(channel_ids: Option<&[String]>) -> Condition {
-    opt(channel_ids, |ids| {
-        Condition::OneOf(col("channel_id"), ids.iter().map(Value::from).collect())
-    })
+/// The messages of `swarm` in the channels listed, as one condition for each
+/// channel, or in the whole swarm if no list is given. No message meets two.
+/// Asked about several channels at once, SQLite walks every newer message of
+/// the swarm; asked about one, it goes by that channel.
+fn in_each(swarm: &SwarmId, channel_ids: Option<&[String]>) -> Vec<Condition> {
+    let Some(ids) = channel_ids else {
+        return vec![in_swarm(swarm)];
+    };
+    // A channel listed twice is asked about once.
+    let ids: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    ids.into_iter()
+        .map(|id| eq("channel_id", id).and(in_swarm(swarm)))
+        .collect()
 }
 
 impl Writer<'_> {

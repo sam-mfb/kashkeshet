@@ -3,6 +3,7 @@
 //! and reopening are the program's tests (`tests/database_files.rs`).
 
 use super::*;
+use kkt_db::{Condition, Select, Sort, Value, col, through};
 
 /// A fresh database in memory, with the core's tables.
 fn memory() -> Db {
@@ -294,6 +295,102 @@ async fn newer_messages_cover_only_my_channels_and_the_ones_listed() {
     // `b` is not in the closed channel, so message 2 is not theirs to see.
     let (messages, _) = newer("b", None).await;
     assert_eq!(messages.iter().map(|m| m.id).collect::<Vec<_>>(), [3]);
+}
+
+/// Listed channels are asked about one at a time. That must answer exactly
+/// as the one question over them all does: the same messages in the same
+/// order, cut at the same place, and the same count, whatever the list
+/// repeats or may not see.
+#[tokio::test]
+async fn listed_channels_answer_as_one_question_over_them_all_would() {
+    const CHANNELS: u64 = 8;
+    // The same numbers every time: a multiplicative generator.
+    let mut state: u64 = 20_261_023;
+    let mut draw = move |below: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) % below
+    };
+    let db = world(&[]).await;
+    let sent: Vec<u64> = (0..400).map(|_| draw(CHANNELS)).collect();
+    db.write(move |w| {
+        let home = SwarmId::main();
+        for i in 0..CHANNELS {
+            let id = format!("ch_{i}");
+            w.insert_channel(&home, &open_channel(&id, "a"))?;
+            // `a` is in all but the last two.
+            if i < CHANNELS - 2 {
+                w.add_member(&home, &id, "a", T)?;
+            }
+        }
+        for i in sent {
+            w.insert_message(&home, &message(&format!("ch_{i}"), "b"))?;
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .expect("channels and messages");
+
+    for _ in 0..300 {
+        // Up to twelve of eight channels and one there is not, so most
+        // lists repeat some.
+        let listed: Vec<String> = (0..=draw(12))
+            .map(|_| format!("ch_{}", draw(CHANNELS + 1)))
+            .collect();
+        let after_id = draw(420) as i64;
+        let n = draw(30) as usize;
+        db.read(move |r| {
+            let home = SwarmId::main();
+            let one_question = |members_only: bool| {
+                let mut all = vec![
+                    Condition::Gt(col("number"), after_id.into()),
+                    Condition::Eq(col("swarm"), home.as_str().into()),
+                    Condition::OneOf(col("channel_id"), listed.iter().map(Value::from).collect()),
+                ];
+                if members_only {
+                    let mine = Select::columns("memberships_v2", &["channel_id"])
+                        .filter(Condition::Eq(through("agent_id", "name"), "a".into()));
+                    all.push(Condition::In(col("channel_id"), Box::new(mine)));
+                }
+                let select = Select::columns("messages_v2", &["number", "channel_id"])
+                    .filter(Condition::All(all))
+                    .order(Sort::asc(col("number")));
+                r.0.select(&select)?
+                    .iter()
+                    .map(|row| Ok((row.get(0)?, row.get(1)?)))
+                    .collect::<StoreResult<Vec<(i64, String)>>>()
+            };
+            let seen = |messages: Vec<Message>| -> Vec<(i64, String)> {
+                messages.into_iter().map(|m| (m.id, m.channel_id)).collect()
+            };
+            let about = format!("{listed:?} after {after_id}, {n}");
+
+            let expected = one_question(true)?;
+            let filter = NewerFilter {
+                scope: joined("a"),
+                after_id,
+                channel_ids: Some(listed.clone()),
+            };
+            assert_eq!(
+                r.count_newer_messages(&filter)?,
+                expected.len() as i64,
+                "{about}"
+            );
+            let cut: Vec<_> = expected.into_iter().take(n).collect();
+            assert_eq!(seen(r.newer_messages(&filter, n)?), cut, "{about}");
+
+            let expected = one_question(false)?;
+            let count = r.count_any_newer_messages(&home, after_id, Some(&listed))?;
+            assert_eq!(count, expected.len() as i64, "{about}");
+            let cut: Vec<_> = expected.into_iter().take(n).collect();
+            let found = r.any_newer_messages(&home, after_id, Some(&listed), n)?;
+            assert_eq!(seen(found), cut, "{about}");
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .expect("the same answers");
+    }
 }
 
 #[tokio::test]
