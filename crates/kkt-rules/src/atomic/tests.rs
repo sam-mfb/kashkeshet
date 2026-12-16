@@ -11,6 +11,8 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
+mod contract;
+
 fn via(label: &str) -> Via {
     Via(label.into())
 }
@@ -48,6 +50,10 @@ fn refused_callback() -> ProductWrite {
     Box::new(|_, _| panic!("a refused core change must not run the product write"))
 }
 
+fn started_at() -> Time {
+    Time::from_parts(2026, 1, 1, 0, 0, 0).unwrap()
+}
+
 async fn product() -> ProductRules {
     let fixture = Plan {
         name: "atomic_test",
@@ -72,9 +78,7 @@ async fn product() -> ProductRules {
             db: Db::new(backend),
             swarm: SwarmId::main(),
             shutdown: kkt_shutdown::Shutdown::new(),
-            clock: Arc::new(FixedClock::new(
-                Time::from_parts(2026, 1, 1, 0, 0, 0).unwrap(),
-            )),
+            clock: Arc::new(FixedClock::new(started_at())),
             entropy: Arc::new(SeqEntropy::new(1)),
             settings: Settings::DEFAULT,
             wording: Arc::new(DefaultWording),
