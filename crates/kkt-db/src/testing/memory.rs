@@ -3,6 +3,7 @@
 //! It is slow on purpose: every change works on a copy of the whole
 //! database, which replaces it only if the change keeps every constraint.
 
+use super::partition_index::{IndexCorruption, IndexFaults, PartitionIndex};
 use super::{CheckedPlace, Faults};
 use crate::search::{Found, Indexer, Reindex, Terms, Words};
 use crate::{
@@ -33,6 +34,71 @@ struct Data {
     words: Vec<Option<Words>>,
     /// The largest increasing key ever assigned.
     last_key: i64,
+    // Stable row IDs for partitioned indexes, in row order.
+    rowids: Vec<i64>,
+    partitions: PartitionIndex,
+}
+
+impl Data {
+    fn backfill_partitions(&mut self, at: usize, text: usize) -> Result<(), DbError> {
+        let indexer = Indexer::new();
+        for (rowid, row) in (1..).zip(&self.rows) {
+            self.rowids.push(rowid);
+            let partition = partition_text(&row[at])?;
+            let words = match &row[text] {
+                Value::Text(text) => Some(indexer.words(text)),
+                _ => None,
+            };
+            self.partitions.put(partition, rowid, words);
+        }
+        Ok(())
+    }
+
+    fn reindex(
+        &mut self,
+        partition: Option<usize>,
+        at: usize,
+        index: &Reindex,
+        was_null: bool,
+        added: bool,
+    ) -> Result<(), DbError> {
+        if let Some(partition) = partition {
+            if added {
+                let rowid = self
+                    .rowids
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        DbError::Backend("partitioned index exhausted its row IDs".into())
+                    })?;
+                self.rowids.push(rowid);
+            }
+            let partition = partition_text(&self.rows[at][partition])?;
+            let rowid = self.rowids[at];
+            match index {
+                Reindex::Set(words) => self.partitions.put(partition, rowid, words.clone()),
+                Reindex::SetIfNull(words) if was_null => {
+                    self.partitions.put(partition, rowid, Some(words.clone()))
+                }
+                _ if added => self.partitions.put(partition, rowid, None),
+                _ => {}
+            }
+        } else {
+            reindex(&mut self.words, at, index, was_null);
+        }
+        Ok(())
+    }
+}
+
+fn partition_text(value: &Value) -> Result<&str, DbError> {
+    match value {
+        Value::Text(text) => Ok(text),
+        _ => Err(DbError::Backend(
+            "a search partition is missing its text".into(),
+        )),
+    }
 }
 
 /// Where an in-memory database lives. Opening the same place again, as a
@@ -40,6 +106,7 @@ struct Data {
 #[derive(Clone, Default)]
 pub struct MemoryPlace {
     drop_faults: Faults,
+    index_faults: IndexFaults,
     state: Arc<Mutex<State>>,
 }
 
@@ -200,6 +267,21 @@ impl EvolveChecked for MemoryPlace {
             apply_step(&mut state, step)?;
         }
         state.schema = replacement.during().clone();
+        for step in &migration.checked {
+            if let CheckedStep::AddSearch {
+                table,
+                column,
+                partition,
+            } = step
+            {
+                let declared = state.schema.require(table)?;
+                let data = state.data.entry(table).or_default();
+                data.backfill_partitions(
+                    position(declared, partition)?,
+                    position(declared, column)?,
+                )?;
+            }
+        }
         check_all(&state)?;
 
         let mut counters = Vec::new();
@@ -226,6 +308,28 @@ impl EvolveChecked for MemoryPlace {
                 if state.last_key(pair.new)? != counter || state.last_key(pair.old)? != counter {
                     return Err(super::counter_not_carried(pair));
                 }
+            }
+        }
+        for step in &migration.checked {
+            if let CheckedStep::AddSearch {
+                table, partition, ..
+            } = step
+            {
+                let at = position(state.schema.require(table)?, partition)?;
+                let data = state.data.entry(table).or_default();
+                self.index_faults.apply(table, &mut data.partitions)?;
+                let rows = data
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let id = data.rowids.get(i).copied().ok_or_else(|| {
+                            DbError::Backend(format!("a row of {table} lacks an index ID"))
+                        })?;
+                        Ok((partition_text(&row[at])?, id))
+                    })
+                    .collect::<Result<Vec<_>, DbError>>()?;
+                data.partitions.verify(table, rows)?;
             }
         }
         for (pair, counter) in migration.pairs.iter().zip(counters) {
@@ -255,6 +359,10 @@ impl EvolveChecked for MemoryPlace {
 impl CheckedPlace for MemoryPlace {
     fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
         MemoryPlace::open_plans(self, plans)
+    }
+
+    fn corrupt_next_index(&self, table: &'static str, corruption: IndexCorruption) {
+        self.index_faults.schedule(table, corruption);
     }
 
     fn fail_next_drop(&self, table: &'static str) -> DbError {
@@ -546,7 +654,12 @@ impl View<'_> {
             .collect()
     }
 
-    fn search(&self, select: &Select, terms: &Terms) -> Result<Vec<Found>, DbError> {
+    fn search(
+        &self,
+        select: &Select,
+        terms: &Terms,
+        partition: Option<&str>,
+    ) -> Result<Vec<Found>, DbError> {
         let table = self.table(select.table)?;
         let Some(column) = table.search else {
             return Err(DbError::Schema(format!(
@@ -559,18 +672,35 @@ impl View<'_> {
             Value::Text(t) => t.clone(),
             _ => String::new(),
         };
-        // The rows whose words match, known by where their values are.
-        let matched: std::collections::HashSet<*const Value> = match self.state.data.get(table.name)
-        {
-            Some(data) => data
-                .rows
-                .iter()
-                .zip(&data.words)
-                .filter(|(_, words)| words.as_ref().is_some_and(|w| w.matches(terms)))
-                .map(|(row, _)| row.as_ptr())
-                .collect(),
-            None => Default::default(),
-        };
+        // Traverse only the requested partition's indexed words.
+        let mut matched = std::collections::HashSet::new();
+        if let Some(data) = self.state.data.get(table.name) {
+            if let Some(partition) = partition {
+                let ids: std::collections::HashSet<_> =
+                    data.partitions.matching(partition, terms).collect();
+                let at = position(
+                    table,
+                    self.state
+                        .schema
+                        .search_partition(table.name)
+                        .ok_or_else(|| {
+                            DbError::Schema(format!("{} has no search partition", table.name))
+                        })?,
+                )?;
+                matched.extend(data.rows.iter().zip(&data.rowids).filter_map(|(row, id)| {
+                    (ids.contains(id) && matches!(&row[at], Value::Text(text) if text == partition))
+                        .then_some(row.as_ptr())
+                }));
+            } else {
+                matched.extend(
+                    data.rows
+                        .iter()
+                        .zip(&data.words)
+                        .filter(|(_, words)| words.as_ref().is_some_and(|w| w.matches(terms)))
+                        .map(|(row, _)| row.as_ptr()),
+                );
+            }
+        }
         self.selected(select, |row| matched.contains(&row.as_ptr()))?
             .into_iter()
             .map(|row| {
@@ -831,6 +961,11 @@ impl MemoryConnection {
         };
         self.change(|state| {
             let table = state.schema.require(insert.table)?.clone();
+            let partition = state
+                .schema
+                .search_partition(table.name)
+                .map(|c| position(&table, c))
+                .transpose()?;
             let mut row = Vec::new();
             for column in &table.columns {
                 let given = insert.values.iter().find(|(n, _)| *n == column.name);
@@ -867,7 +1002,7 @@ impl MemoryConnection {
                             data.rows[at][i] = value.clone();
                         }
                         let was_null = searched_was_null(&table, &old)?;
-                        reindex(&mut data.words, at, index, was_null);
+                        data.reindex(partition, at, index, was_null, false)?;
                         Ok((true, None))
                     }
                 };
@@ -905,9 +1040,7 @@ impl MemoryConnection {
                 None => None,
             };
             data.rows.push(row);
-            data.words.resize(data.rows.len() - 1, None);
-            data.words.push(None);
-            reindex(&mut data.words, data.rows.len() - 1, index, true);
+            data.reindex(partition, data.rows.len() - 1, index, true, true)?;
             Ok((true, key))
         })
     }
@@ -979,7 +1112,20 @@ impl BackendConnection for MemoryConnection {
     fn search(&self, select: &Select, terms: &Terms) -> Result<Vec<Found>, DbError> {
         let state = self.state.borrow();
         state.schema.check_search_select(select)?;
-        View { state: &state }.search(select, terms)
+        View { state: &state }.search(select, terms, None)
+    }
+
+    fn search_partition(
+        &self,
+        select: &Select,
+        partition: &Value,
+        terms: &Terms,
+    ) -> Result<Vec<Found>, DbError> {
+        let state = self.state.borrow();
+        state
+            .schema
+            .check_partition_search_select(select, partition)?;
+        View { state: &state }.search(select, terms, Some(partition_text(partition)?))
     }
 
     fn insert(&self, insert: &Insert, index: &Reindex) -> Result<Option<i64>, DbError> {
@@ -998,6 +1144,11 @@ impl BackendConnection for MemoryConnection {
         self.state.borrow().schema.check_update(update)?;
         self.change(|state| {
             let table = state.schema.require(update.table)?.clone();
+            let partition = state
+                .schema
+                .search_partition(table.name)
+                .map(|c| position(&table, c))
+                .transpose()?;
             let hits: Vec<usize> = {
                 let view = View { state };
                 let mut hits = Vec::new();
@@ -1014,7 +1165,7 @@ impl BackendConnection for MemoryConnection {
             let data = state.data.entry(table.name).or_default();
             for &i in &hits {
                 let was_null = searched_was_null(&table, &data.rows[i])?;
-                reindex(&mut data.words, i, index, was_null);
+                data.reindex(partition, i, index, was_null, false)?;
                 for (name, assign) in &update.set {
                     let at = position(&table, name)?;
                     let old = data.rows[i][at].clone();
@@ -1035,6 +1186,11 @@ impl BackendConnection for MemoryConnection {
         self.state.borrow().schema.check_delete(delete)?;
         self.change(|state| {
             let table = state.schema.require(delete.table)?.clone();
+            let partition = state
+                .schema
+                .search_partition(table.name)
+                .map(|c| position(&table, c))
+                .transpose()?;
             let keep: Vec<bool> = {
                 let view = View { state };
                 view.rows(table.name)
@@ -1054,11 +1210,22 @@ impl BackendConnection for MemoryConnection {
                 }
             }
             let data = state.data.entry(table.name).or_default();
+            if let Some(at) = partition {
+                for ((&keep, row), &id) in keep.iter().zip(&data.rows).zip(&data.rowids) {
+                    if !keep {
+                        data.partitions.remove(partition_text(&row[at])?, id);
+                    }
+                }
+                let mut flags = keep.iter();
+                data.rowids.retain(|_| *flags.next().unwrap_or(&true));
+            }
             let mut flags = keep.iter();
             data.rows.retain(|_| *flags.next().unwrap_or(&true));
-            data.words.resize(keep.len(), None);
-            let mut flags = keep.iter();
-            data.words.retain(|_| *flags.next().unwrap_or(&true));
+            if partition.is_none() {
+                data.words.resize(keep.len(), None);
+                let mut flags = keep.iter();
+                data.words.retain(|_| *flags.next().unwrap_or(&true));
+            }
             Ok(removed as u64)
         })
     }
