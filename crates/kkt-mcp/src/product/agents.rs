@@ -4,7 +4,7 @@
 use super::held::Held;
 use super::{
     CredentialRefused, ProductTool, ProductTools, ToolCaller, ToolRefused, challenging,
-    protocol_error, refusal_format, run, someone_else, take_format,
+    protocol_error, refusal_format, refuses_credential, run, someone_else, take_format,
 };
 use crate::mcp_transport::Transport;
 use crate::result_format::{Format, Formatter};
@@ -13,7 +13,7 @@ use axum::Router;
 use kkt_admission::Principal;
 use kkt_api_agent::{Agent, Api, Code, OrgId, RuleError, SwarmId, UserId};
 use kkt_identity::{ApiTokens, Identified, Identify};
-use kkt_log::Log;
+use kkt_log::{Field, Level, Log};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
@@ -143,6 +143,36 @@ impl AgentsForProduct {
         })
     }
 
+    /// Marks `refused` if `e`, the answer to the question of `start`,
+    /// refuses the caller's credential. An avatar may be refused for the
+    /// `token` the call gave, which signing in again would not mend, so
+    /// then the one question that needs no avatar decides. If that cannot
+    /// be answered, the credential is not known to be refused.
+    async fn note(
+        &self,
+        refused: &CredentialRefused,
+        e: &RuleError,
+        start: &Start,
+        principal: &Principal,
+    ) {
+        if matches!(start, Start::Avatar { .. }) && refuses_credential(e) {
+            match self.server.identify.org(principal).await {
+                Ok(_) => {}
+                Err(e) if refuses_credential(&e) => refused.note(&e),
+                Err(e) => self.server.log.record(
+                    Level::Error,
+                    module_path!(),
+                    format_args!(
+                        "could not check the credential of a caller whose avatar was refused"
+                    ),
+                    &[Field::display("error", &e)],
+                ),
+            }
+        } else {
+            refused.note(e);
+        }
+    }
+
     async fn call(
         &self,
         request: CallToolRequestParams,
@@ -220,27 +250,33 @@ impl ServerHandler for AgentsForProduct {
         let format = refusal_format(arguments);
         let start = Start::of(&request.name, arguments);
         let refused = CredentialRefused::of(&context);
-        let refuse = |e: RuleError| {
-            refused.note(&e);
-            Ok(self.server.respond(format, Err(e)).into())
-        };
+        let refuse = |e: RuleError| Ok(self.server.respond(format, Err(e)).into());
         let principal = match principal(&context, self.server.log.as_ref()) {
             Ok(principal) => principal,
-            Err(e) => return refuse(e),
+            Err(e) => {
+                refused.note(&e);
+                return refuse(e);
+            }
         };
         let authority = match self.authority(&start, &principal).await {
             Ok(authority) => authority,
-            Err(e) => return refuse(e),
+            Err(e) => {
+                self.note(&refused, &e, &start, &principal).await;
+                return refuse(e);
+            }
         };
         let response = self.call(request, context, &principal, &authority).await;
         let now = match self.authority(&start, &principal).await {
             Ok(now) => now,
-            Err(e) => return refuse(e),
+            Err(e) => {
+                self.note(&refused, &e, &start, &principal).await;
+                return refuse(e);
+            }
         };
         match authority.check_still(&now) {
             Ok(()) => response,
             // The credential is good, only not for this result any more.
-            Err(e) => Ok(self.server.respond(format, Err(e)).into()),
+            Err(e) => refuse(e),
         }
     }
 

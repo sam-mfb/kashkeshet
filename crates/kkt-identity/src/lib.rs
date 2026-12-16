@@ -33,7 +33,9 @@ pub trait Identify: Send + Sync {
     /// `principal`: the avatar it acts as, and in which swarm. `tokens`
     /// looks the token up, in whichever swarm the implementation chooses.
     /// The swarm returned must be the one the avatar was found in: the call
-    /// acts there.
+    /// acts there. The caller's own credential is checked before `token` is
+    /// looked up, so one that is no longer good is refused whatever `token`
+    /// is.
     fn avatar<'a>(
         &'a self,
         tokens: &'a dyn Tokens,
@@ -47,7 +49,9 @@ pub trait Identify: Send + Sync {
     fn newcomer<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, SwarmId>;
 
     /// The org of a caller admitted as `principal` with no avatar token,
-    /// such as one listing the lanes it might take, or a refusal.
+    /// such as one listing the lanes it might take, or a refusal. A
+    /// credential that is no longer good is refused as `unauthenticated`:
+    /// this is also how a surface asks whether the credential alone is good.
     fn org<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, OrgId>;
 
     /// `register`, from a caller admitted as `principal`: the user who will
