@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
+#[cfg(feature = "multi_org")]
+use tokio::sync::oneshot;
 
 #[derive(Default)]
 pub struct Waiting(Mutex<State>);
@@ -16,11 +18,15 @@ struct Call {
     agent: String,
     channels: Option<Vec<String>>,
     until: Option<Time>,
+    #[cfg(feature = "multi_org")]
+    ending: Option<(UserId, oneshot::Sender<()>)>,
 }
 pub(super) struct Guard<'a> {
     waiting: &'a Waiting,
     id: u64,
     completed: bool,
+    #[cfg(feature = "multi_org")]
+    ended: Option<oneshot::Receiver<()>>,
 }
 impl Waiting {
     /// Records that `agent` of `swarm` is waiting, on `channels` or on all
@@ -31,6 +37,7 @@ impl Waiting {
         agent: &str,
         channels: Option<Vec<String>>,
         now: Time,
+        #[cfg(feature = "multi_org")] owner: Option<UserId>,
     ) -> Guard<'_> {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         state
@@ -38,6 +45,14 @@ impl Waiting {
             .retain(|_, c| c.until.is_none_or(|end| !c.is(swarm, agent) && end > now));
         state.next += 1;
         let id = state.next;
+        #[cfg(feature = "multi_org")]
+        let (ending, ended) = match owner {
+            Some(owner) => {
+                let (tx, rx) = oneshot::channel();
+                (Some((owner, tx)), Some(rx))
+            }
+            None => (None, None),
+        };
         state.calls.insert(
             id,
             Call {
@@ -45,12 +60,49 @@ impl Waiting {
                 agent: agent.into(),
                 channels,
                 until: None,
+                #[cfg(feature = "multi_org")]
+                ending,
             },
         );
         Guard {
             waiting: self,
             id,
             completed: false,
+            #[cfg(feature = "multi_org")]
+            ended,
+        }
+    }
+
+    #[cfg(feature = "multi_org")]
+    pub(super) fn end_avatar(&self, swarm: &SwarmId, handle: &str) {
+        self.end_matching(|call, _| call.is(swarm, handle));
+    }
+
+    #[cfg(feature = "multi_org")]
+    pub(super) fn end_user(&self, swarm: &SwarmId, user: &UserId) {
+        self.end_matching(|call, owner| &call.swarm == swarm && owner == user);
+    }
+
+    #[cfg(feature = "multi_org")]
+    fn end_matching(&self, covers: impl Fn(&Call, &UserId) -> bool) {
+        let mut signals = Vec::new();
+        {
+            let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            state.calls.retain(|_, call| {
+                let Some((owner, _)) = &call.ending else {
+                    return true;
+                };
+                if !covers(call, owner) {
+                    return true;
+                }
+                if let Some((_, signal)) = call.ending.take() {
+                    signals.push(signal);
+                }
+                false
+            });
+        }
+        for signal in signals {
+            let _ = signal.send(());
         }
     }
     /// Whether `agent` of `swarm` has an open wait, or one in its grace
@@ -77,13 +129,27 @@ impl Call {
     }
 }
 impl Guard<'_> {
-    pub(super) fn finish(mut self, until: Time) {
-        let mut state = self.waiting.0.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(call) = state.calls.get_mut(&self.id) {
-            call.until = Some(until);
+    #[cfg(feature = "multi_org")]
+    pub(super) async fn ended(&mut self) {
+        match &mut self.ended {
+            Some(ended) => {
+                let _ = ended.await;
+            }
+            None => std::future::pending().await,
         }
-        self.completed = true;
     }
+
+    pub(super) fn finish(mut self, until: Time) -> Result<()> {
+        let mut state = self.waiting.0.lock().unwrap_or_else(|p| p.into_inner());
+        let call = state.calls.get_mut(&self.id).ok_or_else(access_ended)?;
+        call.until = Some(until);
+        self.completed = true;
+        Ok(())
+    }
+}
+
+pub(super) fn access_ended() -> RuleError {
+    RuleError::new(Code::Unauthenticated, "access to this avatar ended")
 }
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
@@ -180,6 +246,21 @@ impl Rules {
 mod waiting_tests {
     use super::*;
 
+    #[cfg(feature = "multi_org")]
+    #[test]
+    fn finishing_a_wait_after_its_ending_cannot_restore_it() {
+        let waiting = Waiting::default();
+        let swarm = SwarmId::main();
+        let now = Time::from_parts(2026, 1, 1, 0, 0, 0).unwrap();
+        let open = waiting.start(&swarm, "a", None, now, Some(UserId::main()));
+        waiting.end_avatar(&swarm, "a");
+        assert_eq!(
+            open.finish(now + Span::seconds(3)).unwrap_err().code,
+            Code::Unauthenticated
+        );
+        assert!(!waiting.has_wait(&swarm, "a", now));
+    }
+
     #[test]
     fn a_wait_belongs_to_a_handle_in_one_swarm() {
         let waiting = Waiting::default();
@@ -187,15 +268,29 @@ mod waiting_tests {
         let now = Time::from_parts(2026, 1, 1, 0, 0, 0).unwrap();
         let later = now + Span::seconds(5);
 
-        let open = waiting.start(&main, "a", None, now);
+        let open = waiting.start(
+            &main,
+            "a",
+            None,
+            now,
+            #[cfg(feature = "multi_org")]
+            None,
+        );
         assert!(waiting.has_wait(&main, "a", now));
         assert!(!waiting.has_wait(&other, "a", now));
         assert!(!waiting.has_wait(&main, "b", now));
 
         // A finished wait in its grace is not ended by the same handle
         // starting one in another swarm.
-        open.finish(later);
-        let elsewhere = waiting.start(&other, "a", Some(vec!["ch_x".into()]), now);
+        open.finish(later).unwrap();
+        let elsewhere = waiting.start(
+            &other,
+            "a",
+            Some(vec!["ch_x".into()]),
+            now,
+            #[cfg(feature = "multi_org")]
+            None,
+        );
         assert!(waiting.has_wait(&main, "a", now));
         assert_eq!(waiting.filters(&main, "a", now), vec![None]);
         assert_eq!(

@@ -48,6 +48,13 @@ impl Views for Rules {
     fn subscribe<'a>(&'a self, operator: &'a Operator) -> Answer<'a, Box<dyn Notices>> {
         Box::pin(async move {
             self.may(operator, Permission::Read, Scope::Swarm)?;
+            #[cfg(feature = "multi_org")]
+            if self.inner.product {
+                let notices: Box<dyn Notices> = Box::new(OperatorNotices(
+                    self.events().subscribe_for(operator.user()),
+                ));
+                return Ok(notices);
+            }
             let notices: Box<dyn Notices> = Box::new(OperatorNotices(Rules::subscribe(self)));
             Ok(notices)
         })

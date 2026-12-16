@@ -69,6 +69,8 @@ pub trait Views: Send + Sync {
 
     /// Hears what happens in this swarm from now on, in every channel,
     /// closed ones included, and nothing from another swarm.
+    /// A product's ending covering the operator's user in this swarm can close
+    /// the feed early with `None`. Key mode never triggers such an ending.
     fn subscribe<'a>(&'a self, operator: &'a Operator) -> Answer<'a, Box<dyn Notices>>;
 }
 
