@@ -19,6 +19,17 @@ the section for `X.Y.Z`.
   `search_partition`. A backend without partitioned search returns
   `DbError::Schema` from that method. Declared table names beginning
   with `kkt_fts_` are reserved in every ASCII case.
+- **`kkt-records`** is a new crate with the records every level shares.
+  `kkt-api-agent` re-exports them, so their old paths still work. It adds
+  `OrgId`, `UserId` and `Scope`. `Permissions::of` now also takes a scope,
+  a user and the swarm the operator is bound to; for what it did before,
+  pass `Scope::Server`, `UserId::main()` and `None`.
+- **New required methods**: `Agents::register_owned`,
+  `Lanes::takeable_lanes_in`, `Api::reply_announcements`, `Identify::org`
+  and `Identify::newcomer_owner`.
+- **The feature `multi_org`** of `kkt-api-operator`, `kkt-api-admin` and
+  `kkt-rules`, off by default, adds what only a product with several orgs
+  uses.
 
 ## 1.1.0
 
