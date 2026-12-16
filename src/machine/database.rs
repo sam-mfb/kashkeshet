@@ -23,8 +23,6 @@ pub enum OpenError {
         #[source]
         source: UpgradeError,
     },
-    #[error(transparent)]
-    Pending(#[from] PendingError),
 }
 
 /// Why the upgrade opening the database file would make could not be read.
@@ -56,7 +54,9 @@ pub struct PendingUpgrade {
 /// tables up to date: on a copy, if it has an older version's. `kkt serve`
 /// makes that upgrade itself first, after a backup.
 pub fn open(path: &Path) -> Result<Db, OpenError> {
-    if pending_upgrade(path)?.is_some() {
+    let pending = pending_upgrade(path)
+        .map_err(|PendingError { path, source }| OpenError::Open { path, source })?;
+    if pending.is_some() {
         lock_for_upgrade(path)
             .and_then(Locked::upgrade)
             .map_err(|source| OpenError::Upgrade {
