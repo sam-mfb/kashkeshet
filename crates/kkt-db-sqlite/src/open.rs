@@ -845,16 +845,16 @@ impl SqlitePlace {
         }))))
     }
 
-    /// The upgrades a finished, immutable copy lacks, as
-    /// [`SqlitePlace::pending_plans`] reports them, so a caller can tell
-    /// which tables it has. SQLite creates no file beside it.
-    pub fn snapshot_upgrades(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+    /// Whether a finished, immutable copy has `table`, so a caller can tell
+    /// which of a product's tables to read. It asks the file alone, whatever
+    /// version it is at and whether or not it could be upgraded. SQLite
+    /// creates no file beside it.
+    pub fn snapshot_has_table(&self, table: &str) -> Result<bool, DbError> {
         // Declared first, so dropped after the connection.
         let _guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
         let conn = immutable(&self.path)?;
         conn.busy_timeout(Duration::ZERO).map_err(failed)?;
-        let adoption = plan_adoption(&conn, self.legacy.as_ref())?;
-        kkt_db::pending_plans(&recorded_versions(&conn, plans, adoption)?)
+        conn.table_exists(None::<&str>, table).map_err(failed)
     }
 
     /// The upgrades opening the file with `sets` would make. Changes

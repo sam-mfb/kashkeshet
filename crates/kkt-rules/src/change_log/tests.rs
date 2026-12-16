@@ -15,6 +15,8 @@ use kkt_entropy::testing::SeqEntropy;
 use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock};
 
+mod coverage;
+
 fn now() -> Time {
     Time::from_text("2026-12-16T12:00:00Z").unwrap()
 }
@@ -519,6 +521,75 @@ async fn user_announcement_can_be_saved_by_self_or_an_admin_in_scope() {
 }
 
 #[tokio::test]
+async fn duplicate_swarm_ids_are_refused_without_exposing_their_org() {
+    let (db, rules) = product_rules().await;
+    let main = OrgId::main();
+    let other_org = OrgId::new("org_other");
+    let other_swarm = SwarmId::new("sw_other");
+    let server = operator(Scope::Server, Permission::Change);
+    rules
+        .create_org(
+            Actor::Operator(server.clone()),
+            Via("orgs".into()),
+            other_org.clone(),
+        )
+        .await
+        .unwrap();
+    rules
+        .create_swarm_in(
+            Actor::Operator(server.clone()),
+            Via("swarms".into()),
+            other_org,
+            other_swarm.clone(),
+        )
+        .await
+        .unwrap();
+
+    let before = rules
+        .changes(&server, Scope::Server, 20, None)
+        .await
+        .unwrap()
+        .items;
+    let admin = Actor::Operator(operator(Scope::Org, Permission::Change));
+    let user = UserId::new("user_new");
+    for swarm in [SwarmId::main(), other_swarm] {
+        let direct = rules
+            .create_swarm_in(
+                admin.clone(),
+                Via("swarms".into()),
+                main.clone(),
+                swarm.clone(),
+            )
+            .await
+            .unwrap_err();
+        let personal = rules
+            .create_user(
+                Some(admin.clone()),
+                Via("users".into()),
+                main.clone(),
+                user.clone(),
+                Some(swarm),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(direct, RuleError::invalid("the swarm already exists"));
+        assert_eq!(personal, direct);
+    }
+    let after = rules
+        .changes(&server, Scope::Server, 20, None)
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(after, before);
+    assert!(
+        db.read(move |store| store.user_org(&user))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn first_sign_in_creates_a_user_and_personal_swarm_together() {
     let (_, rules) = product_rules().await;
     let org = OrgId::new("org_new");
@@ -885,6 +956,10 @@ async fn assert_direct_changes(db: &Db, kinds: &[&str]) {
 }
 
 async fn product_rules() -> (Db, Rules) {
+    product_rules_with_clock(Arc::new(FixedClock::new(now()))).await
+}
+
+async fn product_rules_with_clock(clock: Arc<FixedClock>) -> (Db, Rules) {
     let db = crate::testing::database().unwrap();
     let rules = crate::startup::start_rules(
         NewServerRun {
@@ -897,7 +972,7 @@ async fn product_rules() -> (Db, Rules) {
             db: db.clone(),
             swarm: SwarmId::main(),
             shutdown: kkt_shutdown::Shutdown::new(),
-            clock: Arc::new(FixedClock::new(now())),
+            clock,
             entropy: Arc::new(SeqEntropy::new(1)),
             settings: Settings::DEFAULT,
             wording: Arc::new(DefaultWording),

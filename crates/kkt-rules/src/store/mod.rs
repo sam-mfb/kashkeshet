@@ -41,7 +41,7 @@ mod reads;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use schema::{BY_ORG, CORE, legacy, plan, schema};
+pub use schema::{CORE, MESSAGES_BY_ORG, legacy, plan, schema};
 
 use crate::ServerRunInfo;
 use kkt_api_agent::{ActivityRow, Message, OrgId, SearchHit, ServerAnnouncement, SwarmId, UserId};

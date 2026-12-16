@@ -54,6 +54,47 @@ pub struct Sessions<T> {
     /// changes it.
     open_form_token: String,
     live: Mutex<HashMap<[u8; 32], Started<T>>>,
+    /// Tells watchers ([`Sessions::session_end`]) that a session has
+    /// ended, such as an open live feed, which must close at once
+    /// rather than at its next notice.
+    ended: tokio::sync::broadcast::Sender<[u8; 32]>,
+    /// The hash of every session ended so far: the state a watch
+    /// reads as well as the tells it hears, so a watch made after the
+    /// end, and a tell lost to lag, still see it. Kept for the run,
+    /// like the sessions themselves.
+    ended_so_far: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
+}
+
+/// A watch for one session's end, made by [`Sessions::session_end`].
+/// It finishes when that session has ended (or when the sessions go
+/// away); other sessions' ends do not finish it. The end is state,
+/// not only an event: a session that ended before the watch was made,
+/// and an end the watch's tells fell behind on, both finish it.
+pub struct SessionEnd {
+    wanted: [u8; 32],
+    watch: tokio::sync::broadcast::Receiver<[u8; 32]>,
+    ended_so_far: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
+}
+
+impl SessionEnd {
+    /// Finishes once the watched session has ended.
+    pub async fn ended(&mut self) {
+        loop {
+            if self
+                .ended_so_far
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&self.wanted)
+            {
+                return;
+            }
+            match self.watch.recv().await {
+                Ok(ended) if ended == self.wanted => return,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
 }
 
 struct Started<T> {
@@ -78,6 +119,10 @@ impl<T: Held> Sessions<T> {
             lifetime,
             access,
             live: Mutex::new(HashMap::new()),
+            ended: tokio::sync::broadcast::channel(16).0,
+            ended_so_far: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         }
     }
 
@@ -116,6 +161,22 @@ impl<T: Held> Sessions<T> {
         id
     }
 
+    /// The sessions' clock's time now, for a caller timing state of
+    /// its own by the same clock (a pending sign-in, kept for a
+    /// lifetime).
+    pub fn now(&self) -> Time {
+        self.clock.now()
+    }
+
+    /// A new random ID of the kind session IDs use, for a caller that
+    /// keeps short-lived state of its own under an ID it gives out and
+    /// takes back later. Nothing is kept here; the caller holds the
+    /// state the ID names.
+    pub fn new_id(&self) -> String {
+        self.entropy
+            .random_chars(RANDOM_CHARS, WEB_SESSION_ID_CHARS)
+    }
+
     /// The session with ID `id`, if the request carries one. An expired
     /// session is dropped.
     pub fn session(&self, id: Option<&str>) -> Session<T> {
@@ -135,9 +196,26 @@ impl<T: Held> Sessions<T> {
         }
     }
 
-    /// Ends the session with ID `id`, if there is one.
+    /// Ends the session with ID `id`, if there is one. Watchers of
+    /// that session ([`Sessions::session_end`]) are told at once.
     pub fn end(&self, id: &str) {
-        self.live().remove(&hash(id));
+        let key = hash(id);
+        self.live().remove(&key);
+        self.ended_so_far
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
+        let _ = self.ended.send(key);
+    }
+
+    /// A watch that finishes when the session with ID `id` is ended
+    /// with [`Sessions::end`].
+    pub fn session_end(&self, id: &str) -> SessionEnd {
+        SessionEnd {
+            wanted: hash(id),
+            watch: self.ended.subscribe(),
+            ended_so_far: self.ended_so_far.clone(),
+        }
     }
 
     /// The token a page puts in its forms, so a change can be told from a

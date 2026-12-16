@@ -1,6 +1,11 @@
 //! Versioned announcements made by a user or their org's administrator.
 
-use crate::{Rules, org_announcements::check_length, orgs::require_org, store::NewChange};
+use crate::{
+    Rules,
+    org_announcements::check_length,
+    orgs::{insert_new_swarm, require_org},
+    store::NewChange,
+};
 use kkt_api_admin::{Users, Via};
 use kkt_api_agent::{
     Actor, Answer, Code, OrgId, Permission, RuleError, Scope, SwarmId, UserAnnouncement, UserId,
@@ -48,7 +53,7 @@ impl Users for Rules {
                     };
                     store.record_change(change, retention)?;
                     if let Some(personal) = personal {
-                        store.insert_swarm(&org, &personal, &time, run_id)?;
+                        insert_new_swarm(store, &org, &personal, &time, run_id)?;
                         store.record_change(
                             NewChange {
                                 swarm: Some(&personal),

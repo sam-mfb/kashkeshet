@@ -22,7 +22,7 @@ async fn the_store_keeps_swarms_and_orgs_apart_on_sqlite() {
 }
 
 /// The steps SQLite takes for each read, by name, in a swarm whose busy
-/// channel has `busy` messages and whose quiet one has five.
+/// channel has `busy` messages and whose two quiet ones have five each.
 async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
     use kkt_api_agent::{
         Audit, NewChannel, Operator, Permission, Permissions, Position, ReadQuery, Scope,
@@ -52,7 +52,7 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
         .expect("authenticate");
     let silent = rules.register().await.expect("register").handle;
     let mut channels = Vec::new();
-    for name in ["quiet", "busy"] {
+    for name in ["quiet", "still", "busy"] {
         let new = NewChannel {
             name: name.into(),
             open: true,
@@ -61,12 +61,14 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
         };
         channels.push(rules.create_channel(&me, new).await.expect("channel").id);
     }
-    let [quiet, crowded] = &channels[..] else {
-        unreachable!("two channels")
+    let [quiet, still, crowded] = &channels[..] else {
+        unreachable!("three channels")
     };
     for i in 0..5 {
-        let body = format!("rare {i}");
-        rules.send(&me, quiet.clone(), body).await.expect("send");
+        for channel in [quiet, still] {
+            let body = format!("rare {i}");
+            rules.send(&me, channel.clone(), body).await.expect("send");
+        }
     }
     let mut newest = 0;
     for i in 0..busy {
@@ -96,9 +98,9 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
         until: None,
         limit: 20,
     };
-    let wait = || WaitQuery {
-        after_id: newest - 5,
-        channel_ids: None,
+    let wait = |after_id, channel_ids| WaitQuery {
+        after_id,
+        channel_ids,
         timeout: Some(Duration::ZERO),
         limit: 20,
     };
@@ -131,7 +133,24 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
     count!("from a silent avatar, busy", rules.read(&me, from_silent));
     count!("one message", rules.get_message(&me, newest));
     count!("recent activity", rules.activity(&me, newest - 5));
-    count!("a wait", rules.wait_for_messages(&me, wait()));
+    count!(
+        "a wait",
+        rules.wait_for_messages(&me, wait(newest - 5, None))
+    );
+    let one = Some(vec![quiet.clone()]);
+    let two = Some(vec![quiet.clone(), still.clone()]);
+    count!(
+        "a wait on one channel from the first",
+        rules.wait_for_messages(&me, wait(0, one))
+    );
+    count!(
+        "a wait on two from the first",
+        rules.wait_for_messages(&me, wait(0, two.clone()))
+    );
+    count!(
+        "new messages in two, for the admin",
+        rules.admin_new_messages(&operator, 0, two, 20)
+    );
     count!("a rare word", rules.search(&me, search()));
     count!("the front page", rules.overview(&operator, hour, hour));
     taken
@@ -153,6 +172,8 @@ async fn a_read_costs_the_same_however_many_messages_the_swarm_has() {
     for (&(name, few), &(_, many)) in few.iter().zip(&many) {
         let allowed = match name {
             "the front page" => (MANY - FEW) as u64 * FRONT_PAGE_STEPS_A_MESSAGE,
+            // How a search's index is laid out varies with what is in it.
+            "a rare word" => few / 5,
             _ => few / 10,
         };
         assert!(

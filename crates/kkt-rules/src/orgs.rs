@@ -1,6 +1,6 @@
 //! Making organizations and recording who made them.
 
-use crate::{Reader, Rules, store::NewChange};
+use crate::{Reader, Rules, Writer, store::NewChange};
 use kkt_api_admin::{Orgs, Via};
 use kkt_api_agent::{
     Actor, Answer, Code, Operator, OrgId, Permission, Result, RuleError, Scope, SwarmId,
@@ -21,6 +21,21 @@ pub(crate) fn require_org(
     if !visible {
         return Err(RuleError::new(Code::NotFound, "no such org"));
     }
+    Ok(())
+}
+
+/// Swarm IDs are server-wide. Check and insert in the same write.
+pub(crate) fn insert_new_swarm(
+    store: &Writer<'_>,
+    org: &OrgId,
+    swarm: &SwarmId,
+    at: &str,
+    run_id: i64,
+) -> Result<()> {
+    if store.org_in(swarm)?.is_some() {
+        return Err(RuleError::invalid("the swarm already exists"));
+    }
+    store.insert_swarm(org, swarm, at, run_id)?;
     Ok(())
 }
 
@@ -79,7 +94,7 @@ impl Orgs for Rules {
             self.db()
                 .write(move |store, acting_in| {
                     require_org(store, acting_in, Some(&operator), &org)?;
-                    store.insert_swarm(&org, &swarm, &at.to_text(), run_id)?;
+                    insert_new_swarm(store, &org, &swarm, &at.to_text(), run_id)?;
                     store.record_change(
                         NewChange {
                             at,
