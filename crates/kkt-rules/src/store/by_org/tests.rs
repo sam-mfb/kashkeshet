@@ -6,6 +6,7 @@
 use super::super::schema::{plan, schema};
 use super::*;
 use kkt_api_agent::{OrgId, UserId};
+use kkt_db::search::{Excerpt, Search};
 use kkt_db::testing::{CheckedPlace, FastPlace, MemoryPlace};
 use kkt_db::{
     Backend, BackendExt, ConstraintKind, Delete, Migration, Plan, Schema, Update, Upgrade,
@@ -22,7 +23,7 @@ fn places() -> Vec<Box<dyn CheckedPlace>> {
 }
 
 macro_rules! row {
-    ($table:literal, $($column:ident = $value:expr),* $(,)?) => {
+    ($table:expr, $($column:ident = $value:expr),* $(,)?) => {
         Insert::new($table)$(.value(stringify!($column), $value))*
     };
 }
@@ -448,6 +449,73 @@ async fn a_new_or_empty_database_starts_every_count_at_one() {
             read(&*db, "message_numbers", &["swarm", "next"]).await,
             values![["sw_main", 1]]
         );
+    }
+}
+
+/// The numbers of `org`'s messages that hold `word`, in order.
+async fn found(db: &dyn Backend, org: &'static str, word: &'static str) -> Vec<i64> {
+    BackendExt::read(db, move |c| {
+        let search = Search {
+            select: Select::columns("messages_v2", &["number"]).order(Sort::asc(col("number"))),
+            terms: vec![word.into()],
+            excerpt: Excerpt {
+                open: "",
+                close: "",
+                ellipsis: "",
+                words: 8,
+            },
+        };
+        assert!(c.search(&search).is_err(), "a search of every org");
+        let hits = c.search_in(&search, &org.into())?;
+        hits.iter().map(|hit| hit.row.get(0)).collect()
+    })
+    .await
+    .expect("a search")
+}
+
+#[tokio::test]
+async fn a_search_finds_the_moved_messages_of_its_own_org_only() {
+    for place in places() {
+        populated(&*place).await;
+        place.migrate_plans(&[plan()]).unwrap();
+        let db = place.open_plans(&[plan()]).unwrap();
+        assert_eq!(found(&*db, MAIN_ORG, "lamp").await, [1, 2, 5]);
+        assert_eq!(found(&*db, MAIN_ORG, "deleted").await, [0i64; 0]);
+
+        let made = |table| row!(table, created_at = T, run_id = 1);
+        write(
+            &*db,
+            vec![
+                made("orgs").value("id", "org_other"),
+                made("swarms")
+                    .value("id", "sw_other")
+                    .value("org", "org_other"),
+                row!(
+                    "channels_v2",
+                    id = "ch_other",
+                    org = "org_other",
+                    swarm = "sw_other",
+                    name = "room",
+                    is_open = true,
+                    created_at = T,
+                ),
+                // Its swarm's first message, so number 1 there too.
+                row!(
+                    "messages_v2",
+                    channel_id = "ch_other",
+                    org = "org_other",
+                    swarm = "sw_other",
+                    number = 1,
+                    body = "a lamp elsewhere",
+                    created_at = T,
+                ),
+            ],
+        )
+        .await
+        .expect("another org's message");
+        assert_eq!(found(&*db, MAIN_ORG, "lamp").await, [1, 2, 5]);
+        assert_eq!(found(&*db, MAIN_ORG, "elsewhere").await, [0i64; 0]);
+        assert_eq!(found(&*db, "org_other", "lamp").await, [1]);
     }
 }
 
