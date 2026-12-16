@@ -3,17 +3,17 @@
 
 use super::held::Held;
 use super::{
-    CredentialRefused, ProductTool, ProductTools, ToolCaller, ToolRefused, challenging,
-    protocol_error, refusal_format, refuses_credential, run, someone_else, take_format,
+    Caller, CredentialCheck, Decides, ProductTool, ProductTools, ToolCaller, ToolRefused,
+    challenging, refusal_format, run, someone_else, take_format,
 };
 use crate::mcp_transport::Transport;
 use crate::result_format::{Format, Formatter};
-use crate::{ChatServer, MCP_PATH, principal, tool_text, tools_with};
+use crate::{ChatServer, MCP_PATH, tool_text, tools_with};
 use axum::Router;
 use kkt_admission::Principal;
 use kkt_api_agent::{Agent, Api, Code, OrgId, RuleError, SwarmId, UserId};
 use kkt_identity::{ApiTokens, Identified, Identify};
-use kkt_log::{Field, Level, Log};
+use kkt_log::Log;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
@@ -51,17 +51,23 @@ pub fn endpoint_for_product(
     agent_resource_metadata: Arc<str>,
     tools: Vec<ProductTool>,
 ) -> Result<Router, ToolRefused> {
+    let check = Arc::new(CredentialCheck {
+        identify: identify.clone(),
+        log: log.clone(),
+        decides: Decides::Org,
+    });
     let server = AgentsForProduct::new(
         api,
         identify,
-        log.clone(),
+        check.clone(),
+        log,
         fmt,
         &instructions,
         server_version,
         tools,
     )?;
     let router = transport.serve_json(MCP_PATH, server);
-    Ok(challenging(router, &agent_resource_metadata, log.as_ref()))
+    Ok(challenging(router, &agent_resource_metadata, check))
 }
 
 #[derive(Clone)]
@@ -69,15 +75,21 @@ struct AgentsForProduct {
     /// kkt's server, whose tools run with the caller already identified.
     /// Its own router is empty: the tools are in `kkt`.
     server: ChatServer,
+    check: Arc<CredentialCheck>,
     kkt: Arc<ToolRouter<ChatServer>>,
     product: Arc<ProductTools>,
     listed: Arc<Vec<Tool>>,
 }
 
 impl AgentsForProduct {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the endpoint's parts, as it is given them"
+    )]
     fn new(
         api: Arc<dyn Api>,
         identify: Arc<dyn Identify>,
+        check: Arc<CredentialCheck>,
         log: Arc<dyn Log>,
         fmt: Formatter,
         instructions: &str,
@@ -111,14 +123,21 @@ impl AgentsForProduct {
                 server_version,
                 ToolRouter::new(),
             ),
+            check,
             kkt: Arc::new(kkt),
             product: Arc::new(product),
             listed: Arc::new(listed),
         })
     }
 
-    /// Who the caller is now, for a call that starts from `start`.
-    async fn authority(
+    /// Who the caller is now, for a call that starts from `start`. A refusal
+    /// marks the request if the credential is to blame.
+    async fn authority(&self, start: &Start, caller: &Caller) -> kkt_api_agent::Result<Authority> {
+        let answer = self.identified(start, &caller.principal).await;
+        self.check.settled(caller, answer).await
+    }
+
+    async fn identified(
         &self,
         start: &Start,
         principal: &Principal,
@@ -141,36 +160,6 @@ impl AgentsForProduct {
             Start::Reclaim => Authority::Reclaim(identify.newcomer(principal).await?),
             Start::Org => Authority::Org(identify.org(principal).await?),
         })
-    }
-
-    /// Marks `refused` if `e`, the answer to the question of `start`,
-    /// refuses the caller's credential. An avatar may be refused for the
-    /// `token` the call gave, which signing in again would not mend, so
-    /// then the one question that needs no avatar decides. If that cannot
-    /// be answered, the credential is not known to be refused.
-    async fn note(
-        &self,
-        refused: &CredentialRefused,
-        e: &RuleError,
-        start: &Start,
-        principal: &Principal,
-    ) {
-        if matches!(start, Start::Avatar { .. }) && refuses_credential(e) {
-            match self.server.identify.org(principal).await {
-                Ok(_) => {}
-                Err(e) if refuses_credential(&e) => refused.note(&e),
-                Err(e) => self.server.log.record(
-                    Level::Error,
-                    module_path!(),
-                    format_args!(
-                        "could not check the credential of a caller whose avatar was refused"
-                    ),
-                    &[Field::display("error", &e)],
-                ),
-            }
-        } else {
-            refused.note(e);
-        }
     }
 
     async fn call(
@@ -218,25 +207,6 @@ impl AgentsForProduct {
         .await;
         Ok(self.server.respond(format, out).into())
     }
-
-    /// Refuses a request that is not a tool call from a caller `Identify`
-    /// does not know. It is asked for the caller's org, which is the one
-    /// question that needs no avatar.
-    async fn check_caller(
-        &self,
-        context: &RequestContext<RoleServer>,
-    ) -> Result<(), rmcp::ErrorData> {
-        let refused = CredentialRefused::of(context);
-        let known = async {
-            let principal = principal(context, self.server.log.as_ref())?;
-            self.authority(&Start::Org, &principal).await
-        }
-        .await;
-        known.map(drop).map_err(|e| {
-            refused.note(&e);
-            protocol_error(&e)
-        })
-    }
 }
 
 impl ServerHandler for AgentsForProduct {
@@ -248,30 +218,25 @@ impl ServerHandler for AgentsForProduct {
         let none = Map::new();
         let arguments = request.arguments.as_ref().unwrap_or(&none);
         let format = refusal_format(arguments);
-        let start = Start::of(&request.name, arguments);
-        let refused = CredentialRefused::of(&context);
         let refuse = |e: RuleError| Ok(self.server.respond(format, Err(e)).into());
-        let principal = match principal(&context, self.server.log.as_ref()) {
-            Ok(principal) => principal,
-            Err(e) => {
-                refused.note(&e);
-                return refuse(e);
-            }
+        let start = match Start::of(&request.name, arguments) {
+            Ok(start) => start,
+            Err(e) => return refuse(e),
         };
-        let authority = match self.authority(&start, &principal).await {
+        let caller = match Caller::of(&context, self.server.log.as_ref()) {
+            Ok(caller) => caller,
+            Err(e) => return refuse(e),
+        };
+        let authority = match self.authority(&start, &caller).await {
             Ok(authority) => authority,
-            Err(e) => {
-                self.note(&refused, &e, &start, &principal).await;
-                return refuse(e);
-            }
+            Err(e) => return refuse(e),
         };
-        let response = self.call(request, context, &principal, &authority).await;
-        let now = match self.authority(&start, &principal).await {
+        let response = self
+            .call(request, context, &caller.principal, &authority)
+            .await;
+        let now = match self.authority(&start, &caller).await {
             Ok(now) => now,
-            Err(e) => {
-                self.note(&refused, &e, &start, &principal).await;
-                return refuse(e);
-            }
+            Err(e) => return refuse(e),
         };
         match authority.check_still(&now) {
             Ok(()) => response,
@@ -285,9 +250,9 @@ impl ServerHandler for AgentsForProduct {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        self.check_caller(&context).await?;
-        let mut list = self.server.list_tools(request, context).await?;
+        let mut list = self.server.list_tools(request, context.clone()).await?;
         list.tools = self.listed.as_ref().clone();
+        self.check.before_reply(&context).await?;
         Ok(list)
     }
 
@@ -301,7 +266,7 @@ impl ServerHandler for AgentsForProduct {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, rmcp::ErrorData> {
         let reply = self.server.initialize(request, context.clone()).await?;
-        self.check_caller(&context).await?;
+        self.check.before_reply(&context).await?;
         Ok(reply)
     }
 
@@ -310,7 +275,7 @@ impl ServerHandler for AgentsForProduct {
         context: RequestContext<RoleServer>,
     ) -> Result<DiscoverResult, rmcp::ErrorData> {
         let reply = self.server.discover(context.clone()).await?;
-        self.check_caller(&context).await?;
+        self.check.before_reply(&context).await?;
         Ok(reply)
     }
 
@@ -329,18 +294,19 @@ enum Start {
 
 impl Start {
     /// For the tool `name`, called with `arguments`.
-    fn of(name: &str, arguments: &Map<String, Value>) -> Start {
-        match name {
+    fn of(name: &str, arguments: &Map<String, Value>) -> kkt_api_agent::Result<Start> {
+        Ok(match name {
             "register" => Start::Register,
             "reclaim" => Start::Reclaim,
             "list_lanes" => Start::Org,
             _ => Start::Avatar {
-                token: arguments
-                    .get("token")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                token: match arguments.get("token") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(token)) => Some(token.clone()),
+                    Some(_) => return Err(RuleError::invalid("`token` must be a string")),
+                },
             },
-        }
+        })
     }
 }
 

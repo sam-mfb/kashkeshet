@@ -49,9 +49,13 @@ pub trait Identify: Send + Sync {
     fn newcomer<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, SwarmId>;
 
     /// The org of a caller admitted as `principal` with no avatar token,
-    /// such as one listing the lanes it might take, or a refusal. A
-    /// credential that is no longer good is refused as `unauthenticated`:
-    /// this is also how a surface asks whether the credential alone is good.
+    /// such as one listing the lanes it might take, or a refusal.
+    ///
+    /// This is also how a surface for agents asks whether the credential
+    /// alone is good. A refusal as `unauthenticated` with no
+    /// [`Refusal`](kkt_records::Refusal) says that it is not good for an
+    /// agent: it has ended, is unknown, or is an operator's. No other fault
+    /// is refused so.
     fn org<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, OrgId>;
 
     /// `register`, from a caller admitted as `principal`: the user who will
@@ -62,6 +66,13 @@ pub trait Identify: Send + Sync {
     /// The operator a caller admitted as `principal` acts as, and in which
     /// swarm, or why it is not an operator. Asked by the admin endpoint for
     /// each call, and by the web page for each request.
+    ///
+    /// This is also how a surface for operators asks whether the credential
+    /// alone is good. A refusal as `unauthenticated` with no
+    /// [`Refusal`](kkt_records::Refusal) says that it is not good for an
+    /// operator: it has ended, is unknown, or is an agent's. A live user
+    /// with no role is refused as
+    /// [`LacksPermission`](kkt_records::Refusal::LacksPermission).
     fn operator<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, Identified<Operator>>;
 
     /// The operator a caller admitted as `principal` acts as in `swarm`, a
