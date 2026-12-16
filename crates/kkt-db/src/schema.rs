@@ -311,6 +311,17 @@ impl Schema {
     }
 
     pub(crate) fn add_table(&mut self, table: Table) -> Result<(), DbError> {
+        const SEARCH_PREFIX: &str = "kkt_fts_";
+        if table
+            .name
+            .get(..SEARCH_PREFIX.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(SEARCH_PREFIX))
+        {
+            return Err(DbError::Schema(format!(
+                "table {} uses the reserved {SEARCH_PREFIX} prefix",
+                table.name
+            )));
+        }
         if self.table(table.name).is_some() {
             return Err(DbError::Schema(format!(
                 "table {} already exists",
@@ -327,6 +338,14 @@ impl Schema {
         self.checked
             .iter()
             .filter(move |step| step.table() == table)
+    }
+
+    /// The column that chooses a searchable table's partition.
+    pub fn search_partition(&self, table: &str) -> Option<&'static str> {
+        self.checked_steps(table).find_map(|step| match step {
+            CheckedStep::AddSearch { partition, .. } => Some(*partition),
+            _ => None,
+        })
     }
 
     /// Whether both schemas describe the same tables, regardless of the

@@ -183,14 +183,8 @@ pub(crate) fn select(schema: &Schema, select: &Select) -> Result<(), DbError> {
 }
 
 pub(crate) fn search(schema: &Schema, search: &crate::search::Search) -> Result<(), DbError> {
-    select(schema, &search.select)?;
-    if schema.require(search.select.table)?.search.is_none() {
-        return fail(format!("table {} is not searchable", search.select.table));
-    }
-    if search.excerpt.words == 0 {
-        return fail("an excerpt of no words".into());
-    }
-    Ok(())
+    schema.check_search_select(&search.select)?;
+    schema.check_excerpt(search)
 }
 
 pub(crate) fn count(schema: &Schema, count: &Count) -> Result<(), DbError> {
@@ -293,6 +287,38 @@ impl Schema {
                 "table {} is not searchable",
                 select.table
             )));
+        }
+        if self.search_partition(select.table).is_some() {
+            return fail(format!(
+                "table {} requires a search partition",
+                select.table
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks a partitioned search and returns its partition column.
+    pub fn check_partition_search_select(
+        &self,
+        select: &Select,
+        partition: &Value,
+    ) -> Result<&'static str, DbError> {
+        self::select(self, select)?;
+        let column = self.search_partition(select.table).ok_or_else(|| {
+            DbError::Schema(format!(
+                "table {} has no partitioned search index",
+                select.table
+            ))
+        })?;
+        if !matches!(partition, Value::Text(_)) {
+            return fail("a search partition must be text".into());
+        }
+        Ok(column)
+    }
+
+    pub(crate) fn check_excerpt(&self, search: &crate::search::Search) -> Result<(), DbError> {
+        if search.excerpt.words == 0 {
+            return fail("an excerpt of no words".into());
         }
         Ok(())
     }

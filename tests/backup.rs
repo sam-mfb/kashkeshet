@@ -88,10 +88,23 @@ fn backups_in(folder: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// How many messages `db` holds and the highest ID, from the table it has:
+/// a backup made before an upgrade has the old one.
 fn messages_in(db: &Path) -> (i64, i64) {
     let conn = Connection::open(db).expect("open copy");
+    let upgraded: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'messages_v2')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the tables");
     conn.query_row(
-        "SELECT count(*), coalesce(max(id), 0) FROM messages",
+        if upgraded {
+            "SELECT count(*), coalesce(max(number), 0) FROM messages_v2"
+        } else {
+            "SELECT count(*), coalesce(max(id), 0) FROM messages"
+        },
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
@@ -750,7 +763,7 @@ async fn an_upgrade_backs_up_the_database_first_and_keeps_the_newest_backups() {
     let log = server.log;
 
     assert!(log.contains("backed up the database to"), "{log}");
-    assert!(log.contains("from schema 21 to core 2"), "{log}");
+    assert!(log.contains("from schema 21 to core 3"), "{log}");
     let backups = backups_in(&folder);
     let names: Vec<String> = backups
         .iter()

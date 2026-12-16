@@ -10,6 +10,27 @@ a name. A named section's page starts with a line `# vX.Y.Z: name`; an
 unnamed one's starts with its notes. A release candidate `vX.Y.Z-rc.N` uses
 the section for `X.Y.Z`.
 
+## 2.0.0
+
+### For crates that depend on kkt's crates by git
+
+- **`kkt-db`** adds `Connection::search_in` for a checked migration's
+  partitioned search index. `BackendConnection` requires
+  `search_partition`. A backend without partitioned search returns
+  `DbError::Schema` from that method. Declared table names beginning
+  with `kkt_fts_` are reserved in every ASCII case.
+- **`kkt-records`** is a new crate with the records every level shares.
+  `kkt-api-agent` re-exports them, so their old paths still work. It adds
+  `OrgId`, `UserId` and `Scope`. `Permissions::of` now also takes a scope,
+  a user and the swarm the operator is bound to; for what it did before,
+  pass `Scope::Server`, `UserId::main()` and `None`.
+- **New required methods**: `Agents::register_owned`,
+  `Lanes::takeable_lanes_in`, `Api::reply_announcements`, `Identify::org`
+  and `Identify::newcomer_owner`.
+- **The feature `multi_org`** of `kkt-api-operator`, `kkt-api-admin` and
+  `kkt-rules`, off by default, adds what only a product with several orgs
+  uses.
+
 ## 1.1.0
 
 This release makes it easier to point a machine at a server, and fixes several problems in 1.0.0. `kkt setup --mode client` and `kkt switch` now take the server's host and port, and client setup offers the server this machine already uses. A Docker upgrade says where the server backs up its database. A command no longer dies silently when a server closes a connection, and `kkt switch` no longer repeats a password or token it refuses. Agents see no change. Read "What affects existing setups" before upgrading.

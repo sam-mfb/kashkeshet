@@ -33,6 +33,15 @@ pub trait BackendConnection {
     /// searchable table ([`Schema::check_search_select`]).
     fn search(&self, select: &Select, terms: &Terms) -> Result<Vec<Found>, DbError>;
 
+    /// Matches only the selected partition, reading only its postings.
+    /// A backend without partitioned search returns a schema error.
+    fn search_partition(
+        &self,
+        select: &Select,
+        partition: &Value,
+        terms: &Terms,
+    ) -> Result<Vec<Found>, DbError>;
+
     /// Adds the row, indexed as `index` says. Returns its increasing key
     /// if the table has one.
     fn insert(&self, insert: &Insert, index: &Reindex) -> Result<Option<i64>, DbError>;
@@ -108,10 +117,32 @@ impl<'a> Connection<'a> {
     /// and matching, with their excerpts.
     pub fn search(&self, search: &Search) -> Result<Vec<Hit>, DbError> {
         self.schema.check_search(search)?;
+        self.hits(search, |terms| self.backend.search(&search.select, terms))
+    }
+
+    /// Searches a single partition. The table needs a partitioned index
+    /// and the partition value must be text.
+    pub fn search_in(&self, search: &Search, partition: &Value) -> Result<Vec<Hit>, DbError> {
+        let column = self
+            .schema
+            .check_partition_search_select(&search.select, partition)?;
+        self.schema.check_excerpt(search)?;
+        let select = search
+            .select
+            .clone()
+            .filter(crate::Condition::Eq(crate::col(column), partition.clone()));
+        self.hits(search, |terms| {
+            self.backend.search_partition(&select, partition, terms)
+        })
+    }
+
+    fn hits(
+        &self,
+        search: &Search,
+        find: impl FnOnce(&Terms) -> Result<Vec<Found>, DbError>,
+    ) -> Result<Vec<Hit>, DbError> {
         let terms = Terms::of(&search.terms);
-        Ok(self
-            .backend
-            .search(&search.select, &terms)?
+        Ok(find(&terms)?
             .into_iter()
             .map(|found| Hit {
                 excerpt: excerpt_of(&found.text, &terms, &search.excerpt),

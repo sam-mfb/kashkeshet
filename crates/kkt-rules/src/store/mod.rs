@@ -21,9 +21,10 @@
 //! opens and passes in, so the store works over any database. Each call
 //! to [`Db::read`] or [`Db::write`] runs one closure; a read sees one
 //! state, and a write closure is one transaction whose changes all commit
-//! together, or not at all. [`schema`] gives the core's tables as kkt-db
+//! together, or not at all. [`plan`] gives the core's tables as kkt-db
 //! migrations, to open a database with.
 
+mod by_org;
 #[cfg(feature = "multi_org")]
 mod change_log;
 #[cfg(feature = "multi_org")]
@@ -41,10 +42,10 @@ mod reads;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use schema::{CORE, legacy, schema};
+pub use schema::{BY_ORG, CORE, legacy, plan, schema};
 
 use crate::ServerRunInfo;
-use kkt_api_agent::{ActivityRow, Message, SearchHit, ServerAnnouncement, SwarmId};
+use kkt_api_agent::{ActivityRow, Message, OrgId, SearchHit, ServerAnnouncement, SwarmId, UserId};
 use kkt_db::{Backend, BackendExt, DbError};
 pub use queries::{Reader, Writer};
 use std::sync::Arc;
@@ -108,7 +109,7 @@ impl<E: From<StoreError>> Failed<E> {
 }
 
 impl Db {
-    /// The store over `database`, which must hold the tables [`schema`]
+    /// The store over `database`, which must hold the tables [`plan`]
     /// declares.
     pub fn new(database: Arc<dyn Backend>) -> Db {
         Db {

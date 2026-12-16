@@ -2,15 +2,22 @@
 //! and migrations.
 
 use crate::Options;
-use crate::adopt::adopt;
+use crate::adopt::{adopt, adopt_steps};
 use crate::conn::{SqliteConnection, db_error, index_words};
-use crate::{MANAGED, ddl, sql};
+use crate::{MANAGED, ddl, replacement, sql};
 use kkt_db::Legacy;
-use kkt_db::{Backend, BackendConnection, DbError, Done, Evolve, Schema, Set, Step, Upgrade, Work};
+use kkt_db::{
+    Backend, BackendConnection, CheckedMigration, DbError, Done, Evolve, EvolveChecked, Migration,
+    Plan, Schema, Set, Step, Upgrade, Work,
+};
 use rusqlite::{Connection, TransactionBehavior};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+#[cfg(test)]
+#[path = "checked_tests.rs"]
+mod checked_tests;
 
 /// Where versions are recorded: one row per set.
 const VERSIONS: &str = "kkt_db_versions";
@@ -53,11 +60,7 @@ impl Connections {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(failed)?;
-        let connection = SqliteConnection {
-            conn: &tx,
-            schema: &self.schema,
-            write: false,
-        };
+        let connection = SqliteConnection::new(&tx, &self.schema, false);
         work(&connection.connection(&self.schema))
     }
 
@@ -66,12 +69,9 @@ impl Connections {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
-        let connection = SqliteConnection {
-            conn: &tx,
-            schema: &self.schema,
-            write: true,
-        };
+        let connection = SqliteConnection::new(&tx, &self.schema, true);
         work(&connection.connection(&self.schema))?;
+        connection.check_write()?;
         tx.commit().map_err(failed)
     }
 }
@@ -171,22 +171,7 @@ struct Evolver<'a> {
 impl Evolve for Evolver<'_> {
     fn version(&self, set: &'static str) -> Result<u32, DbError> {
         let conn = lock(self.conn)?;
-        if !versions_table(&conn)? {
-            return Ok(0);
-        }
-        let version: Option<i64> = conn
-            .query_row(
-                &format!("SELECT version FROM {VERSIONS} WHERE name = ?1"),
-                [set],
-                |r| r.get(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                e => Err(e),
-            })
-            .map_err(failed)?;
-        Ok(version.map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX)))
+        read_version(&conn, set)
     }
 
     fn apply(
@@ -211,6 +196,174 @@ impl Evolve for Evolver<'_> {
     }
 }
 
+fn read_version(conn: &Connection, set: &'static str) -> Result<u32, DbError> {
+    if !versions_table(conn)? {
+        return Ok(0);
+    }
+    let version: Option<i64> = conn
+        .query_row(
+            &format!("SELECT version FROM {VERSIONS} WHERE name = ?1"),
+            [set],
+            |r| r.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e => Err(e),
+        })
+        .map_err(failed)?;
+    Ok(version.map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX)))
+}
+
+fn recorded_versions<'a>(
+    conn: &Connection,
+    plans: &'a [Plan],
+    adoption: Option<(&Legacy, u32)>,
+) -> Result<Vec<(&'a Plan, u32)>, DbError> {
+    plans
+        .iter()
+        .map(|plan| {
+            let version = match adoption {
+                Some((legacy, version)) if legacy.set == plan.name => version,
+                Some(_) => 0,
+                None => read_version(conn, plan.name)?,
+            };
+            Ok((plan, version))
+        })
+        .collect()
+}
+
+fn plan_adoption<'a>(
+    conn: &Connection,
+    legacy: Option<&'a Legacy>,
+) -> Result<Option<(&'a Legacy, u32)>, DbError> {
+    match found(conn, legacy)? {
+        Found::Ready => Ok(None),
+        Found::Adopt(version) => Ok(legacy.map(|legacy| (legacy, version))),
+    }
+}
+
+fn adopt_plan(
+    conn: &Connection,
+    plans: &[Plan],
+    legacy: &Legacy,
+    version: u32,
+) -> Result<(), DbError> {
+    let plan = plans
+        .iter()
+        .find(|plan| plan.name == legacy.set)
+        .ok_or_else(|| {
+            DbError::Schema(format!("no plan {} to adopt the database as", legacy.set))
+        })?;
+    let migrations = plan
+        .migrations
+        .iter()
+        .take(version as usize)
+        .map(|migration| match migration {
+            Migration::Ordinary(steps) => Ok(steps.clone()),
+            Migration::Checked(_) => Err(DbError::Schema(format!(
+                "the adopted version of {} includes a checked migration",
+                legacy.set
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    adopt_steps(
+        conn,
+        &Set {
+            name: legacy.set,
+            migrations,
+        },
+        version,
+        legacy,
+    )
+}
+
+fn migration_transaction<T>(
+    conn: &mut Connection,
+    run: impl FnOnce(&Connection) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    conn.pragma_update(None, "foreign_keys", "OFF")
+        .map_err(failed)?;
+    let result = (|| {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        let value = run(&tx)?;
+        tx.commit().map_err(failed)?;
+        Ok(value)
+    })();
+    let restored = conn
+        .pragma_update(None, "foreign_keys", "ON")
+        .map_err(failed);
+    result.and_then(|value| restored.map(|()| value))
+}
+
+impl Evolver<'_> {
+    fn apply_plans(
+        &self,
+        plans: &[Plan],
+        legacy: Option<&Legacy>,
+    ) -> Result<Vec<Upgrade>, DbError> {
+        migration_transaction(&mut *lock(self.conn)?, |conn| {
+            let adoption = plan_adoption(conn, legacy)?;
+            let versions = recorded_versions(conn, plans, adoption)?;
+            let (upgrades, migrations) = kkt_db::plan_migrations(&versions)?;
+            if let Some((legacy, version)) = adoption {
+                adopt_plan(conn, plans, legacy, version)?;
+            }
+            for next in migrations {
+                match next.migration {
+                    Migration::Ordinary(steps) => {
+                        apply_steps(conn, &next.before, steps)?;
+                        check_references(conn)?;
+                        record(conn, next.set, next.version)?;
+                    }
+                    Migration::Checked(migration) => {
+                        replacement::apply(
+                            conn,
+                            next.set,
+                            next.version,
+                            &next.before,
+                            &next.after,
+                            migration,
+                        )?;
+                    }
+                }
+            }
+            check_references(conn)?;
+            Ok(upgrades)
+        })
+    }
+}
+
+impl EvolveChecked for Evolver<'_> {
+    fn apply_checked(
+        &self,
+        set: &'static str,
+        version: u32,
+        before: &Schema,
+        after: &Schema,
+        migration: &CheckedMigration,
+    ) -> Result<(), DbError> {
+        migration_transaction(&mut *lock(self.conn)?, |conn| {
+            if read_version(conn, set)?.checked_add(1) != Some(version) {
+                return Err(DbError::Schema(
+                    "the checked migration no longer matches the database".into(),
+                ));
+            }
+            replacement::apply(conn, set, version, before, after, migration)
+        })
+    }
+
+    fn pending_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        kkt_db::pending_plans(&recorded_versions(&*lock(self.conn)?, plans, None)?)
+    }
+
+    fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        self.apply_plans(plans, None)
+    }
+}
+
 fn apply(
     conn: &mut Connection,
     set: &'static str,
@@ -221,14 +374,25 @@ fn apply(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failed)?;
+    apply_steps(&tx, before, steps)?;
+    record(&tx, set, version)?;
+    check_references(&tx)?;
+    tx.commit().map_err(failed)
+}
+
+pub(crate) fn apply_steps(
+    conn: &Connection,
+    before: &Schema,
+    steps: &[Step],
+) -> Result<(), DbError> {
     let mut schema = before.clone();
     for step in steps {
-        make(&tx, step)?;
+        make(conn, step)?;
         step.apply_to(&mut schema)?;
         match step {
             Step::AddConstraint { table, constraint } => {
                 if let Some(query) = ddl::breaking(table, constraint) {
-                    let broken: bool = tx
+                    let broken: bool = conn
                         .prepare(&query)
                         .and_then(|mut s| s.exists([]))
                         .map_err(failed)?;
@@ -242,7 +406,7 @@ fn apply(
                 }
             }
             Step::AddSearch { table, column } => {
-                let rows: Vec<(i64, Option<String>)> = tx
+                let rows: Vec<(i64, Option<String>)> = conn
                     .prepare(&format!(
                         "SELECT rowid, {} FROM {}",
                         sql::q(column),
@@ -256,24 +420,19 @@ fn apply(
                 let indexer = kkt_db::search::Indexer::new();
                 for (rowid, text) in rows {
                     if let Some(text) = text {
-                        index_words(&tx, table, rowid, &indexer.words(&text)).map_err(failed)?;
+                        index_words(conn, table, rowid, &indexer.words(&text)).map_err(failed)?;
                     }
                 }
             }
             Step::Fill { run, .. } => {
-                let connection = SqliteConnection {
-                    conn: &tx,
-                    schema: &schema,
-                    write: true,
-                };
-                run(&connection.connection(&schema))?
+                let connection = SqliteConnection::new(conn, &schema, true);
+                run(&connection.connection(&schema))?;
+                connection.check_write()?;
             }
             Step::AddTable(_) | Step::AddColumn { .. } | Step::AddIndex { .. } => {}
         }
     }
-    record(&tx, set, version)?;
-    check_references(&tx)?;
-    tx.commit().map_err(failed)
+    Ok(())
 }
 
 /// Makes what a step declares: its tables, columns, indexes, triggers or
@@ -477,6 +636,70 @@ impl SqlitePlace {
         )
     }
 
+    /// As [`SqlitePlace::create`], with checked migration plans.
+    pub fn create_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, CreateError> {
+        if self.path.exists() {
+            return Err(CreateError::Exists);
+        }
+        self.migrate_plans(plans).map_err(CreateError::Open)?;
+        self.open_plans(plans).map_err(CreateError::Open)
+    }
+
+    /// Reports plan upgrades without creating a database or applying a
+    /// migration. A missing database has every plan at version zero.
+    pub fn pending_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        if !self.path.exists() {
+            let versions: Vec<_> = plans.iter().map(|plan| (plan, 0)).collect();
+            return kkt_db::pending_plans(&versions);
+        }
+        let conn = read_only(&self.path)?;
+        let adoption = plan_adoption(&conn, self.legacy.as_ref())?;
+        kkt_db::pending_plans(&recorded_versions(&conn, plans, adoption)?)
+    }
+
+    /// Applies all pending plans and any configured legacy adoption in
+    /// one transaction. The file keeps its journal mode, and the
+    /// connection closes before this returns, on success or error.
+    pub fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        Schema::latest_plans(plans)?;
+        let conn = Connection::open(&self.path).map_err(failed)?;
+        configure(&conn, self.options.busy_timeout)?;
+        let writer = Mutex::new(conn);
+        Evolver { conn: &writer }.apply_plans(plans, self.legacy.as_ref())
+    }
+
+    /// Opens a database already migrated to the supplied plans.
+    pub fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        let schema = Schema::latest_plans(plans)?;
+        let conn =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(failed)?;
+        configure(&conn, self.options.busy_timeout)?;
+        let adoption = plan_adoption(&conn, self.legacy.as_ref())?;
+        let pending = kkt_db::pending_plans(&recorded_versions(&conn, plans, adoption)?)?;
+        if adoption.is_some() || !pending.is_empty() {
+            return Err(DbError::Schema(
+                "the database needs a plan migration before it can open".into(),
+            ));
+        }
+
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(failed)?;
+        let readers = (0..self.options.readers)
+            .map(|_| {
+                let reader = read_only(&self.path)?;
+                configure(&reader, self.options.busy_timeout)?;
+                Ok(Mutex::new(reader))
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+        Ok(Arc::new(Store(Arc::new(Connections {
+            writer: Arc::new(Mutex::new(conn)),
+            readers,
+            next_reader: AtomicUsize::new(0),
+            schema,
+        }))))
+    }
+
     /// Opens the finished database file at this place read-only, for a
     /// read nobody else is writing to (a backup's copy): every connection
     /// is immutable, so SQLite creates no file beside it — no `-wal` or
@@ -517,14 +740,34 @@ impl SqlitePlace {
     /// types. No migration history is consulted or changed; a query using
     /// a column absent from the copy fails at read time.
     pub fn open_snapshot(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
+        self.snapshot(Schema::latest(sets)?)
+    }
+
+    /// As [`SqlitePlace::open_snapshot`], with the tables and columns of
+    /// `plans` at their latest versions.
+    pub fn open_snapshot_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        self.snapshot(Schema::latest_plans(plans)?)
+    }
+
+    fn snapshot(&self, schema: Schema) -> Result<Arc<dyn Backend>, DbError> {
         let conn = immutable(&self.path)?;
         conn.busy_timeout(Duration::ZERO).map_err(failed)?;
         Ok(Arc::new(Store(Arc::new(Connections {
             writer: Arc::new(Mutex::new(conn)),
             readers: Vec::new(),
             next_reader: AtomicUsize::new(0),
-            schema: Schema::latest(sets)?,
+            schema,
         }))))
+    }
+
+    /// The upgrades a finished, immutable copy lacks, as
+    /// [`SqlitePlace::pending_plans`] reports them, so a caller can tell
+    /// which tables it has. SQLite creates no file beside it.
+    pub fn snapshot_upgrades(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        let conn = immutable(&self.path)?;
+        conn.busy_timeout(Duration::ZERO).map_err(failed)?;
+        let adoption = plan_adoption(&conn, self.legacy.as_ref())?;
+        kkt_db::pending_plans(&recorded_versions(&conn, plans, adoption)?)
     }
 
     /// The upgrades opening the file with `sets` would make. Changes
@@ -665,6 +908,18 @@ impl MemoryPlace {
             true,
             || Ok(Vec::new()),
         )
+    }
+
+    /// Opens this in-memory database using checked migration plans.
+    pub fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        let schema = Schema::latest_plans(plans)?;
+        Evolver { conn: &self.conn }.migrate_plans(plans)?;
+        Ok(Arc::new(Store(Arc::new(Connections {
+            writer: self.conn.clone(),
+            readers: Vec::new(),
+            next_reader: AtomicUsize::new(0),
+            schema,
+        }))))
     }
 
     pub fn pending(&self, sets: &[Set]) -> Result<Vec<Upgrade>, DbError> {

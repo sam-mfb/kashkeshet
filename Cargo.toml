@@ -286,6 +286,7 @@ kkt-container-docker = { path = "crates/kkt-container-docker", features = ["test
 kkt-hash = { path = "crates/kkt-hash" }
 kkt-api-admin = { path = "crates/kkt-api-admin" }
 kkt-scratch = { path = "crates/kkt-scratch" }
+kkt-db = { path = "crates/kkt-db", features = ["testing"] }
 kkt-db-sqlite = { path = "crates/kkt-db-sqlite", features = ["testing"] }
 kkt-rules = { path = "crates/kkt-rules", features = ["testing"] }
 kkt-setup = { path = "crates/kkt-setup", features = ["testing"] }

@@ -1,6 +1,6 @@
 //! Conformance for backends that opt in to checked migrations.
 
-use super::Place;
+use super::{IndexCorruption, Place};
 use crate::search::{Excerpt, Search};
 use crate::{
     Backend, BackendExt, CheckedMigration, CheckedStep, Column, Condition, Connection,
@@ -16,6 +16,10 @@ pub trait CheckedPlace: Place + EvolveChecked {
     /// Fails the next drop of this table, after any earlier drops in the
     /// same transaction. Returns the error the migration will report.
     fn fail_next_drop(&self, table: &'static str) -> DbError;
+
+    /// Damages the next new partitioned index on this table immediately
+    /// before the backend verifies it.
+    fn corrupt_next_index(&self, table: &'static str, corruption: IndexCorruption);
 }
 
 /// Runs each checked-migration case on a fresh database.
