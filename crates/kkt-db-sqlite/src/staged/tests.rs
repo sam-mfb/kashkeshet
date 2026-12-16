@@ -373,7 +373,7 @@ fn lists_kept(given: std::io::Result<()>) -> bool {
     match given {
         Ok(()) => true,
         Err(e) if e.kind() == ErrorKind::Unsupported => {
-            eprintln!("SKIPPED: this disk keeps no access lists (ACLs): {e}");
+            lists::skip("access lists (ACLs)", &e);
             false
         }
         Err(e) => panic!("give an access list: {e}"),

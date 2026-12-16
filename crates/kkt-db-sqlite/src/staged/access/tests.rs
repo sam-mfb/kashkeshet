@@ -97,7 +97,7 @@ fn a_list_that_cannot_be_read_set_or_found_again_is_refused() {
 #[cfg(target_os = "linux")]
 #[test]
 fn other_attributes_are_copied_and_one_that_cannot_be_is_returned() {
-    use super::super::tests::lists::{attribute, set_attribute};
+    use super::super::tests::lists::{attribute, set_attribute, skip};
     use super::{AttributeNotKept, keep};
     let dir = kkt_scratch::Dir::new("access-attributes");
     let [from, to] = ["original", "copy"].map(|name| dir.join(name));
@@ -109,7 +109,7 @@ fn other_attributes_are_copied_and_one_that_cannot_be_is_returned() {
     let (original, copy) = (open(&from), open(&to));
     match set_attribute(&from, c"user.label", b"blue") {
         Err(e) if e.kind() == ErrorKind::Unsupported => {
-            eprintln!("SKIPPED: this disk keeps no extended attributes: {e}");
+            skip("extended attributes", &e);
             return;
         }
         set => set.expect("a label"),

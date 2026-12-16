@@ -4,6 +4,16 @@
 use std::io;
 use std::path::Path;
 
+/// Says that a test is skipped, since its disk keeps no `what`. CI sets
+/// `KKT_TEST_ACL_REQUIRED`: there, a skipped test fails.
+pub fn skip(what: &str, why: &io::Error) {
+    assert!(
+        std::env::var_os("KKT_TEST_ACL_REQUIRED").is_none(),
+        "KKT_TEST_ACL_REQUIRED is set, and this disk keeps no {what}: {why}"
+    );
+    eprintln!("SKIPPED: this disk keeps no {what}: {why}");
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::*;
 #[cfg(target_os = "macos")]
