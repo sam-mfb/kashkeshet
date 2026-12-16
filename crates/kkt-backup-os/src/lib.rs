@@ -3,10 +3,13 @@
 //! and removing the old backup folders kkt-backup picks. It is given the
 //! database copy, which is the program's.
 
-use kkt_backup::{ABOUT_FILE, BackupError, Backups, DATABASE_FILE, FileAction, Layout};
+use kkt_backup::{
+    ABOUT_FILE, BackupError, Backups, DATABASE_FILE, FileAction, Layout, UNFINISHED_FILE,
+    UnfinishedBackups, partial_name,
+};
 use std::error::Error;
 use std::fs::{DirBuilder, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// Backups in folders on this machine's disk, the database copied by
@@ -60,11 +63,107 @@ where
     }
 }
 
+impl<C> UnfinishedBackups for OsBackups<C>
+where
+    C: Fn(&Path, &Path) -> Result<(), CopyError>,
+{
+    fn marked_partial(&self, folder: &Path, database: &Path) -> Result<Vec<PathBuf>, BackupError> {
+        let names = kkt_backup::partial_names(names_in(folder)?);
+        marked_among(folder, names, database)
+    }
+
+    fn marked(&self, folder: &Path, database: &Path) -> Result<Vec<PathBuf>, BackupError> {
+        let names = kkt_backup::old_names(names_in(folder)?, 0);
+        marked_among(folder, names, database)
+    }
+
+    fn same_database(&self, one: &Path, other: &Path) -> Result<bool, BackupError> {
+        let (one, other) = (one.join(DATABASE_FILE), other.join(DATABASE_FILE));
+        let open = |path: &Path| {
+            std::fs::File::open(path)
+                .map(BufReader::new)
+                .map_err(|e| BackupError::file(FileAction::Read, path, e))
+        };
+        let (mut a, mut b) = (open(&one)?, open(&other)?);
+        loop {
+            let left = a
+                .fill_buf()
+                .map_err(|e| BackupError::file(FileAction::Read, &one, e))?;
+            let right = b
+                .fill_buf()
+                .map_err(|e| BackupError::file(FileAction::Read, &other, e))?;
+            let n = left.len().min(right.len());
+            if left[..n] != right[..n] {
+                return Ok(false);
+            }
+            if n == 0 {
+                return Ok(left.len() == right.len());
+            }
+            a.consume(n);
+            b.consume(n);
+        }
+    }
+
+    fn unmark(&self, backup: &Path) -> Result<(), BackupError> {
+        let mark = backup.join(UNFINISHED_FILE);
+        std::fs::remove_file(&mark).map_err(|e| BackupError::file(FileAction::Remove, mark, e))
+    }
+
+    /// A finished backup takes its partial name first, so that it is never
+    /// a finished one with files missing, and the mark goes last.
+    fn remove_marked(&self, backup: &Path) -> Result<(), BackupError> {
+        let mut partial = backup.to_path_buf();
+        if let Some(name) = backup.file_name().and_then(|n| n.to_str())
+            && !kkt_backup::old_names(vec![name.to_owned()], 0).is_empty()
+        {
+            partial = backup.with_file_name(partial_name(name));
+            std::fs::rename(backup, &partial)
+                .map_err(|e| BackupError::file(FileAction::Rename, backup, e))?;
+        }
+        let removing = |path: &Path, e| BackupError::file(FileAction::Remove, path, e);
+        for name in names_in(&partial)? {
+            if name != UNFINISHED_FILE {
+                let path = partial.join(name);
+                std::fs::remove_file(&path).map_err(|e| removing(&path, e))?;
+            }
+        }
+        std::fs::remove_dir_all(&partial).map_err(|e| removing(&partial, e))
+    }
+}
+
+/// The backups of `names` in `folder` that are folders, not symlinks to
+/// one, and whose mark names `database`.
+fn marked_among(
+    folder: &Path,
+    names: Vec<String>,
+    database: &Path,
+) -> Result<Vec<PathBuf>, BackupError> {
+    let mut marked = Vec::new();
+    for name in names {
+        let backup = folder.join(name);
+        let is_dir = std::fs::symlink_metadata(&backup)
+            .map_err(|e| BackupError::file(FileAction::List, folder, e))?
+            .is_dir();
+        let mark = backup.join(UNFINISHED_FILE);
+        if is_dir
+            && match std::fs::read(&mark) {
+                Ok(holds) => holds == database.as_os_str().as_encoded_bytes(),
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => return Err(BackupError::file(FileAction::Read, mark, e)),
+            }
+        {
+            marked.push(backup);
+        }
+    }
+    Ok(marked)
+}
+
 /// Why the database copy failed.
 pub type CopyError = Box<dyn Error + Send + Sync>;
 
 /// Writes under a private partial name, then renames when complete.
-/// A failed fill removes the partial folder; the database copy runs first.
+/// A failed fill removes the partial folder. The mark, if there is one, is
+/// written first, then the database copied.
 fn write(
     folder: &Path,
     layout: &Layout<'_>,
@@ -106,6 +205,12 @@ fn fill(
     layout: &Layout<'_>,
     copy_database: impl FnOnce(&Path, &Path) -> Result<(), CopyError>,
 ) -> Result<(), BackupError> {
+    if let Some(database) = layout.unfinished() {
+        let mark = into.join(UNFINISHED_FILE);
+        private_file(&mark, layout.private_file_mode())?
+            .write_all(database.as_os_str().as_encoded_bytes())
+            .map_err(|e| BackupError::file(FileAction::Write, mark, e))?;
+    }
     copy_database(layout.database(), &into.join(DATABASE_FILE)).map_err(|cause| {
         BackupError::Database {
             path: layout.database().to_path_buf(),
@@ -143,6 +248,14 @@ fn private_file(to: &Path, mode: u32) -> Result<std::fs::File, BackupError> {
 
 /// Paths selected by the layout's naming and retention rules, in time order.
 fn backup_paths(folder: &Path, keep: usize) -> Result<Vec<PathBuf>, BackupError> {
+    Ok(kkt_backup::old_names(names_in(folder)?, keep)
+        .into_iter()
+        .map(|name| folder.join(name))
+        .collect())
+}
+
+/// The names in `folder`; a missing folder has none.
+fn names_in(folder: &Path) -> Result<Vec<String>, BackupError> {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -155,10 +268,7 @@ fn backup_paths(folder: &Path, keep: usize) -> Result<Vec<PathBuf>, BackupError>
             names.push(name.to_string());
         }
     }
-    Ok(kkt_backup::old_names(names, keep)
-        .into_iter()
-        .map(|name| folder.join(name))
-        .collect())
+    Ok(names)
 }
 
 fn prune(folder: &Path, keep: usize) -> Result<Vec<PathBuf>, BackupError> {
