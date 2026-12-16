@@ -563,7 +563,7 @@ pub fn upgrade_at(
     work: impl FnOnce(&Path) -> Result<(), DbError>,
     at: &mut dyn FnMut(Point) -> Result<(), StepError>,
 ) -> Result<(), UpgradeError> {
-    super::super::upgrade_at(lock(db, locking)?, work, at)
+    super::super::upgrade_at(&lock(db, locking)?, work, at)
 }
 
 /// What a child does, as its environment says; nothing in a test run that

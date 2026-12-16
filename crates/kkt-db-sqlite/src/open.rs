@@ -582,13 +582,13 @@ impl UpgradeLock {
     }
 
     /// Upgrades the database on a copy, as [`SqlitePlace::upgrade_staged`]
-    /// describes, and lets it go.
+    /// describes. The database stays locked until this is dropped, for what
+    /// a program does about the upgrade before anyone else opens it.
     pub fn upgrade(
-        self,
+        &self,
         upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,
     ) -> Result<(), UpgradeError> {
-        let UpgradeLock { place, locked } = self;
-        staged::upgrade(locked, |copy| upgrade(&place.at(copy)))
+        staged::upgrade(&self.locked, |copy| upgrade(&self.place.at(copy)))
     }
 }
 
@@ -744,9 +744,9 @@ impl SqlitePlace {
     }
 
     /// Keeps every other open through this crate out of the database until
-    /// the upgrade is made or given up, and clears away one that was
+    /// the lock is dropped, and clears away one that was
     /// interrupted: for a program that has more to do under the same lock,
-    /// such as a backup, before [`UpgradeLock::upgrade`].
+    /// such as a backup before [`UpgradeLock::upgrade`] and tidying after it.
     ///
     /// It is refused while another open holds the database, and where the
     /// file system has no file locks. While this is held, this process's

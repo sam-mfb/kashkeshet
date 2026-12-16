@@ -34,7 +34,7 @@ pub trait UnfinishedBackups: Backups {
     /// Whether two finished backups hold the same database, byte for byte.
     fn same_database(&self, one: &Path, other: &Path) -> Result<bool, BackupError>;
     /// Takes the mark off a finished backup, which is then like any other.
-    /// A mark already gone is fine: two starts may both take it off.
+    /// A mark already gone is fine.
     fn unmark(&self, backup: &Path) -> Result<(), BackupError>;
     /// Removes a marked backup, finished or partial. If this is cut short,
     /// what is left is a partial backup that is still marked.

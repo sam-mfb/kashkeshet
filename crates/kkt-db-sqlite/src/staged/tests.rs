@@ -1000,7 +1000,7 @@ fn plans_are_kept_out_during_an_upgrade() {
 }
 
 /// Under one lock a program asks what is pending, backs the database up and
-/// upgrades it, and no other open comes between.
+/// upgrades it, and no other open comes between, or until it lets go.
 #[test]
 fn a_backup_and_an_upgrade_are_made_under_one_lock() {
     let db = Database::new("one-lock");
@@ -1015,6 +1015,11 @@ fn a_backup_and_an_upgrade_are_made_under_one_lock() {
     lock.copy_to(&backup).expect("a backup");
     lock.upgrade(|copy| copy.migrate_plans(&plans).map(drop))
         .expect("upgrade");
+    assert!(
+        db.place().open_plans(&plans).is_err(),
+        "opened before it went"
+    );
+    drop(lock);
 
     assert_eq!(fixtures::notes(&backup, "notes").len(), IN_MAIN + IN_LOG);
     drop(db.place().open_plans(&plans).expect("open once it ends"));

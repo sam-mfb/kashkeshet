@@ -70,7 +70,7 @@ pub fn open(path: &Path) -> Result<Db, OpenError> {
         .map_err(|PendingError { path, source }| OpenError::Open { path, source })?;
     if pending.is_some() {
         lock_for_upgrade(path)
-            .and_then(Locked::upgrade)
+            .and_then(|locked| locked.upgrade())
             .map_err(|source| OpenError::Upgrade {
                 path: path.to_path_buf(),
                 source: Box::new(source),
@@ -127,7 +127,7 @@ fn described(upgrades: Vec<Upgrade>, adopted: Option<i64>) -> Option<PendingUpgr
 }
 
 /// The database file at `path`, locked for an upgrade: no other kkt opens
-/// it until the upgrade ends or this is dropped. Clears away what an
+/// it until this is dropped. Clears away what an
 /// interrupted upgrade left.
 pub struct Locked {
     path: PathBuf,
@@ -160,8 +160,8 @@ impl Locked {
     }
 
     /// Brings the tables up to date on a copy, which then takes the file's
-    /// place, and lets the file go.
-    pub fn upgrade(self) -> Result<(), UpgradeError> {
+    /// place.
+    pub fn upgrade(&self) -> Result<(), UpgradeError> {
         self.lock
             .upgrade(|copy| copy.migrate_plans(&[kkt_rules::plan()]).map(drop))
     }

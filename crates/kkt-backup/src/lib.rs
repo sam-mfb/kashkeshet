@@ -47,9 +47,15 @@ pub trait Backups {
     fn record_highest(&self, backup: &Path, highest: i64) -> Result<(), BackupError>;
     /// Finished backup directories in name order. A missing folder is empty.
     fn finished(&self, folder: &Path) -> Result<Vec<PathBuf>, BackupError>;
+    /// Whether the finished backup at `backup` still has the mark of an
+    /// upgrade that has not succeeded ([`UNFINISHED_FILE`]), so that it may
+    /// yet be removed. One that is not there is an error.
+    fn awaits_upgrade(&self, backup: &Path) -> Result<bool, BackupError>;
     /// Removes the backups in `folder` that [`old_names`] picks to go,
-    /// keeping the newest `keep`. A missing folder has no backups. Returns
-    /// the backups removed, oldest first.
+    /// keeping the newest `keep`. One that [awaits its
+    /// upgrade](Backups::awaits_upgrade) is neither counted nor removed. A
+    /// missing folder has no backups. Returns the backups removed, oldest
+    /// first.
     fn prune(&self, folder: &Path, keep: usize) -> Result<Vec<PathBuf>, BackupError>;
 }
 

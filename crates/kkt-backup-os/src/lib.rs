@@ -58,6 +58,10 @@ where
         Ok(finished)
     }
 
+    fn awaits_upgrade(&self, backup: &Path) -> Result<bool, BackupError> {
+        Ok(mark(backup)?.is_some())
+    }
+
     fn prune(&self, folder: &Path, keep: usize) -> Result<Vec<PathBuf>, BackupError> {
         prune(folder, keep)
     }

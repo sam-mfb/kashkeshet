@@ -362,6 +362,112 @@ async fn a_killed_starts_backup_that_differs_is_kept_after_a_restore() {
     assert_eq!(count, 27 + 3_000);
 }
 
+fn mark(backup: &Path, db: &Path) {
+    std::fs::write(backup.join(MARK), db.to_str().expect("text")).expect("a mark");
+}
+
+async fn signal(server: &Child, signal: &str) {
+    let pid = server.id().expect("running").to_string();
+    let sent = Command::new("kill").args([signal, &pid]).status();
+    assert!(sent.await.expect("run kill").success());
+}
+
+/// The first start is stopped once its upgrade is live, a second runs to its
+/// end, and then the first goes on. It still knows which backup an earlier
+/// start left, so it does not prune it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_between_an_upgrade_and_its_pruning_takes_no_mark_off() {
+    use std::os::unix::fs::MetadataExt;
+    let install = Install::new("between");
+    install.add_messages(3_000, 200);
+    let differs = install.earlier("kkt-20200101T000000.000Z-v2.0.0");
+    mark(&differs, &install.db);
+    // Enough to prune that the first start is stopped before it is done.
+    let older: Vec<_> = (0..2_000)
+        .map(|n| {
+            install.earlier(&format!(
+                "kkt-20200102T00000{}.{:03}Z-v1.1.0",
+                n / 1_000,
+                n % 1_000
+            ))
+        })
+        .collect();
+    let inode = || std::fs::metadata(&install.db).expect("it").ino();
+    let before = inode();
+    let mut first = install.this_version().spawn().expect("start kkt");
+    within(async {
+        while inode() == before {
+            assert!(first.try_wait().expect("ask").is_none(), "it ended first");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    signal(&first, "-STOP").await;
+    assert!(older[1_999].exists(), "stopped too late");
+
+    let said = install.fails().await;
+    assert!(
+        said.contains("another kkt process is upgrading this database"),
+        "{said}"
+    );
+    assert!(differs.join(MARK).exists(), "its mark was taken off");
+
+    signal(&first, "-CONT").await;
+    within(async {
+        while !install.marked().is_empty() {
+            assert!(first.try_wait().expect("ask").is_none(), "it ended first");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(differs.exists(), "it was pruned");
+    assert_eq!(
+        install.names(|_| true).len(),
+        3,
+        "it, the newest and its own"
+    );
+    first.kill().await.expect("stop kkt");
+}
+
+/// Marks come off only under the lock an upgrade takes, which a start
+/// cannot have while another server has the database open. It serves all
+/// the same, and a later start takes them off.
+#[tokio::test]
+async fn a_start_beside_another_server_leaves_the_marks_and_serves() {
+    let install = Install::new("beside");
+    let kkt = Path::new(KKT);
+    let (mut other, _) = common::serving::start_quiet(|_| install.serve(kkt, &install.db)).await;
+    let left = install.folder().join(&install.names(|_| true)[0]);
+    mark(&left, &install.db);
+
+    install.serves(kkt, &install.db).await;
+    assert!(left.join(MARK).exists(), "its mark was taken off");
+
+    other.kill().await.expect("stop kkt");
+    install.serves(kkt, &install.db).await;
+    assert!(left.join("kashkeshet.db").exists());
+    assert_eq!(install.marked(), [""; 0]);
+}
+
+/// With the clock set back, this start's own backup is the oldest by name.
+#[tokio::test]
+async fn a_start_never_prunes_its_own_backup() {
+    let install = Install::new("clock");
+    let later = [1, 2].map(|day| {
+        let name = format!("kkt-209901{day:02}T000000.000Z-v1.1.0");
+        install.earlier(&name);
+        name
+    });
+
+    install.serves(Path::new(KKT), &install.db).await;
+
+    let left = install.names(|_| true);
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(!later.contains(&left[0]), "its own went: {left:?}");
+    assert_eq!(left[1], later[1]);
+}
+
 /// Killed once the upgrade is live and before its mark is off, which is the
 /// state made here: the next start has nothing to upgrade and takes it off.
 /// A mark that names another database in the folder stays.
@@ -371,9 +477,6 @@ async fn a_start_with_nothing_to_upgrade_takes_its_own_marks_off() {
     let kkt = Path::new(KKT);
     install.serves(kkt, &install.db).await;
     let own = install.folder().join(&install.names(|_| true)[0]);
-    let mark = |backup: &Path, db: &Path| {
-        std::fs::write(backup.join(MARK), db.to_str().expect("text")).expect("a mark");
-    };
     mark(&own, &install.db);
     let other_db = install.db.with_file_name("other.db");
     let others = install.earlier("kkt-20200101T000000.000Z-v2.0.0");

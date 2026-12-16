@@ -382,15 +382,15 @@ pub(crate) fn lock(path: &Path, locking: Locking) -> Result<Locked, UpgradeError
 /// of a copy and must have closed it when it returns. On an error, what the
 /// error says of the original holds.
 pub(crate) fn upgrade(
-    locked: Locked,
+    locked: &Locked,
     work: impl FnOnce(&Path) -> Result<(), DbError>,
 ) -> Result<(), UpgradeError> {
     upgrade_at(locked, work, &mut |_| Ok(()))
 }
 
-/// `locked` is an argument, so it is dropped last, after SQLite's locks.
+/// `locked` is the caller's, so it goes last, after SQLite's locks.
 fn upgrade_at(
-    locked: Locked,
+    locked: &Locked,
     work: impl FnOnce(&Path) -> Result<(), DbError>,
     at: At,
 ) -> Result<(), UpgradeError> {

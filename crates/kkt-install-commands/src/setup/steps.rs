@@ -1208,6 +1208,9 @@ mod tests {
         fn finished(&self, _: &Path) -> Result<Vec<PathBuf>, kkt_backup::BackupError> {
             unreachable!("no backups listed")
         }
+        fn awaits_upgrade(&self, _: &Path) -> Result<bool, kkt_backup::BackupError> {
+            unreachable!("no backups listed")
+        }
         fn prune(&self, _: &Path, _: usize) -> Result<Vec<PathBuf>, kkt_backup::BackupError> {
             unreachable!("backups")
         }

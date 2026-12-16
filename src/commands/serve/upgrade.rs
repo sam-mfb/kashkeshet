@@ -4,8 +4,9 @@
 //! start a failing server again and again, so a failed start leaves the
 //! disk as it found it, and no backup somebody may need is removed.
 //!
-//! From looking for earlier backups to the end of the upgrade, the database
-//! is locked: a second start is refused before it makes or removes anything.
+//! From looking for earlier backups until the last of them is tidied, the
+//! database is locked: a second start is refused before it makes or removes
+//! anything, and no mark comes off under a start that counts on it.
 
 use super::ServeError;
 use crate::machine::database::{self, Locked, PendingUpgrade};
@@ -23,34 +24,52 @@ use std::path::{Path, PathBuf};
 use tokio::task::JoinHandle;
 
 /// Opens the database file at `path`, creating it if needed. One with an
-/// older version's tables is backed up and upgraded first; once it is open,
-/// those backups are pruned to the newest `keep`. Any failure to back up or
+/// older version's tables is backed up and upgraded first, and then those
+/// backups are pruned to the newest `keep`. Any failure to back up or
 /// upgrade stops the server.
 pub(super) async fn open(path: &Path, keep: usize, clock: &dyn Clock) -> Result<Db, ServeError> {
     // Most starts need no upgrade, and so not the lock one takes.
-    let upgraded = match database::pending_upgrade(path)? {
-        Some(found) => upgrade(path, found, clock).await?,
-        None => None,
-    };
-    let db = database::open(path)?;
+    let pending = database::pending_upgrade(path)?;
     let folder = backup::upgrade_backup_folder(path)?;
-    if let Err(e) = keep_backups(path, &folder, upgraded.as_deref(), keep) {
-        log(
-            Level::Warn,
-            format_args!("could not tidy the backups made before upgrades: {e}"),
-        );
+    match pending {
+        Some(found) => upgrade(path, &folder, found, keep, clock).await?,
+        None => settle_earlier(path, &folder),
     }
-    Ok(db)
+    Ok(database::open(path)?)
 }
 
-/// Backs the database up and upgrades it, and returns the backup; or `None`
-/// if it no longer needed that once it was locked. `found` is the upgrade it
-/// needed before.
+/// For a start with nothing to upgrade: takes the marks off the backups of
+/// one that was killed between its upgrade and doing so. Another server may
+/// have the database open, or the disk may have no file locks; then they
+/// stay for a later start, which is no reason not to serve.
+fn settle_earlier(path: &Path, folder: &Path) {
+    let database = match named(path) {
+        Ok(database) => database,
+        // No database yet, or one the open says more of.
+        Err(_) => return,
+    };
+    match BACKUPS.marked(folder, &database) {
+        Ok(marked) if marked.is_empty() => {}
+        Ok(_) => match database::lock_for_upgrade(path) {
+            Ok(_locked) => unmark_all(folder, &database),
+            Err(e) => log(
+                Level::Debug,
+                format_args!("left the marks on the backups of an earlier upgrade: {e}"),
+            ),
+        },
+        Err(e) => log_untidied(&e),
+    }
+}
+
+/// Backs the database up, upgrades it and tidies the backups, all under one
+/// lock. `found` is the upgrade it needed before it was locked.
 async fn upgrade(
     path: &Path,
+    folder: &Path,
     found: PendingUpgrade,
+    keep: usize,
     clock: &dyn Clock,
-) -> Result<Option<PathBuf>, ServeError> {
+) -> Result<(), ServeError> {
     let locked = match database::lock_for_upgrade(path) {
         Ok(locked) => locked,
         Err(source) => {
@@ -62,11 +81,19 @@ async fn upgrade(
         }
     };
     // Another start may have upgraded it in between.
-    let Some(pending) = locked.pending_upgrade()? else {
-        return Ok(None);
+    let pending = locked.pending_upgrade()?;
+    let refused = |source| ServeError::BackupFirst {
+        from: found.from.clone(),
+        to: found.to.clone(),
+        source,
+    };
+    let database = named(path).map_err(refused)?;
+    let Some(pending) = pending else {
+        unmark_all(folder, &database);
+        return Ok(());
     };
     warn_if_space_is_short(path);
-    let own = back_up(path, &locked, &pending, clock)?;
+    let own = back_up(path, folder, database.clone(), &locked, &pending, clock)?;
     log(
         Level::Info,
         format_args!(
@@ -81,7 +108,9 @@ async fn upgrade(
         Level::Info,
         format_args!("upgraded the database to {}", pending.to),
     );
-    Ok(Some(own.backup))
+    prune(folder, keep);
+    unmark_all(folder, &database);
+    Ok(())
 }
 
 /// This start's own backup, and the task that records its highest message.
@@ -99,19 +128,19 @@ struct Own {
 /// from.
 fn back_up(
     path: &Path,
+    folder: &Path,
+    database: PathBuf,
     locked: &Locked,
     pending: &PendingUpgrade,
     clock: &dyn Clock,
 ) -> Result<Own, ServeError> {
-    let folder = backup::upgrade_backup_folder(path)?;
     let failed = |source| ServeError::BackupFirst {
         from: pending.from.clone(),
         to: pending.to.clone(),
         source,
     };
-    let database = named(path).map_err(failed)?;
     // Before the new backup, so that what killed starts leave cannot add up.
-    match BACKUPS.remove_partial(&folder, &database) {
+    match BACKUPS.remove_partial(folder, &database) {
         Ok(tidied) => log_tidied("removed the unfinished backup", tidied),
         Err(e) => log(
             Level::Warn,
@@ -129,7 +158,7 @@ fn back_up(
     let layout = backup::layout(clock.now(), Build::CURRENT.version, &contents)
         .before_upgrade_of(database.clone());
     let written = OsBackups::new(|_: &Path, to: &Path| locked.copy_to(to))
-        .write(&folder, &layout)
+        .write(folder, &layout)
         .map_err(failed)?;
     log(
         Level::Info,
@@ -142,7 +171,7 @@ fn back_up(
     );
     // This start has its backup now, so an earlier one left behind only
     // takes space.
-    let replaced = match BACKUPS.remove_same(&folder, &database, &written) {
+    let replaced = match BACKUPS.remove_same(folder, &database, &written) {
         Ok(tidied) => {
             let any = !tidied.done.is_empty();
             log_tidied("removed the backup of an unfinished upgrade", tidied);
@@ -195,28 +224,28 @@ async fn failed(own: Own, upgrade: PendingUpgrade, source: UpgradeError) -> Serv
     }
 }
 
-/// Once the database at `path` is open and up to date: its backups are like
-/// any others. After an upgrade, which made `own`, the oldest past `keep`
-/// go first, while the marks of earlier starts still protect theirs: such a
-/// backup may hold what the database no longer does.
-fn keep_backups(
-    path: &Path,
-    folder: &Path,
-    own: Option<&Path>,
-    keep: usize,
-) -> Result<(), BackupError> {
-    let pruned = match own {
-        Some(own) => BACKUPS
-            .unmark(own)
-            .and_then(|()| BACKUPS.prune(folder, keep))
-            .map(|removed| log_removed("removed the old backup", &removed)),
-        None => Ok(()),
-    };
-    let unmarked = BACKUPS.unmark_all(folder, &named(path)?)?;
-    for e in unmarked.failed {
-        log_failed(&e);
+/// After an upgrade: removes the oldest backups, so that this start's own
+/// and the newest others make `keep`. Its own still has its mark, as have
+/// those of earlier starts, and a marked one is never pruned: it may hold
+/// what the database no longer does, and a clock set back may make this
+/// start's own the oldest by name.
+fn prune(folder: &Path, keep: usize) {
+    match BACKUPS.prune(folder, keep.saturating_sub(1)) {
+        Ok(removed) => log_removed("removed the old backup", &removed),
+        Err(e) => log(
+            Level::Warn,
+            format_args!("could not remove the old backups made before upgrades: {e}"),
+        ),
     }
-    pruned
+}
+
+/// Once `database` is up to date, under its lock: its backups are like any
+/// others, so their marks come off.
+fn unmark_all(folder: &Path, database: &Path) {
+    match BACKUPS.unmark_all(folder, database) {
+        Ok(tidied) => tidied.failed.iter().for_each(log_untidied),
+        Err(e) => log_untidied(&e),
+    }
 }
 
 /// Records the highest message ID in a finished backup. Only metadata: the
@@ -286,7 +315,7 @@ fn space_short(held: u64, free: u64) -> Option<u64> {
 fn log_tidied(did: &str, tidied: Tidied) {
     log_removed(did, &tidied.done);
     for e in tidied.failed {
-        log_failed(&e);
+        log_untidied(&e);
     }
 }
 
@@ -296,7 +325,7 @@ fn log_removed(did: &str, backups: &[PathBuf]) {
     }
 }
 
-fn log_failed(e: &BackupError) {
+fn log_untidied(e: &BackupError) {
     log(
         Level::Warn,
         format_args!("could not tidy a backup of an unfinished upgrade: {e}"),
