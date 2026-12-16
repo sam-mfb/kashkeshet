@@ -326,7 +326,7 @@ fn files_in(folder: &std::path::Path) -> Vec<String> {
 }
 
 /// A finished copy, before its plan's last upgrade and after it, says which
-/// it is and gives its rows. It keeps write-ahead mode, in which an ordinary
+/// tables it has and gives its rows. It keeps write-ahead mode, in which an ordinary
 /// open would make files beside it; none is made, and the file is unchanged.
 #[tokio::test]
 async fn a_finished_copy_is_described_and_read_by_its_plan_and_left_alone() {
@@ -338,7 +338,7 @@ async fn a_finished_copy_is_described_and_read_by_its_plan_and_left_alone() {
         name: full.name,
         migrations: full.migrations[..1].to_vec(),
     };
-    for (plan, table, lacks) in [(first, "notes", vec![(1, 2)]), (full, "new_notes", vec![])] {
+    for (plan, table) in [(first, "notes"), (full, "new_notes")] {
         if table == "notes" {
             drop(place.create_plans(std::slice::from_ref(&plan)).unwrap());
             let conn = Connection::open(&path).unwrap();
@@ -355,13 +355,10 @@ async fn a_finished_copy_is_described_and_read_by_its_plan_and_left_alone() {
         let (files, bytes) = (files_in(&scratch), std::fs::read(&path).unwrap());
         assert_eq!(files, ["copy.db"]);
 
-        let upgrades: Vec<_> = place
-            .snapshot_upgrades(&[legacy_plan()])
-            .unwrap()
-            .iter()
-            .map(|upgrade| (upgrade.from, upgrade.to))
-            .collect();
-        assert_eq!(upgrades, lacks, "{table}");
+        for named in ["notes", "new_notes"] {
+            let has = place.snapshot_has_table(named).unwrap();
+            assert_eq!(has, named == table, "{named}");
+        }
         let db = place.open_snapshot_plans(&[plan]).unwrap();
         let rows = BackendExt::read(&*db, move |c| c.select(&Select::columns(table, &["body"])))
             .await

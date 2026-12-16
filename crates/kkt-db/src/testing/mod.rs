@@ -1,8 +1,8 @@
 //! For tests: [`MemoryPlace`], a database held in memory that keeps the
 //! contract, plainly and slowly; [`FastPlace`], a fast stand-in on SQLite in
 //! memory, for stores' tests; [`conformance`], the checks every backend must pass; and
-//! [`FaultyBackend`], which wraps a backend and makes a change fail on
-//! purpose.
+//! [`FaultyBackend`], which wraps a backend, makes a change fail on
+//! purpose and counts the text its selects give.
 
 mod checked;
 mod conformance;
@@ -25,6 +25,7 @@ use crate::{
     Backend, BackendConnection, Count, DbError, Delete, Done, Group, Insert, Pair, Row, Select,
     Update, Work,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn recorded_versions<'a>(
@@ -113,12 +114,14 @@ impl Faults {
     }
 }
 
-/// A backend that wraps another and fails the next change to a table on
-/// cue. Cloning shares both the backend and the cues.
+/// A backend that wraps another, fails the next change to a table on cue,
+/// and counts the text its selects give. Cloning shares the backend, the
+/// cues and the count.
 #[derive(Clone)]
 pub struct FaultyBackend {
     inner: Arc<dyn Backend>,
     faults: Faults,
+    text: Arc<AtomicU64>,
 }
 
 impl FaultyBackend {
@@ -126,7 +129,13 @@ impl FaultyBackend {
         FaultyBackend {
             inner,
             faults: Faults::default(),
+            text: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// How many bytes of text every select so far has given the store.
+    pub fn text_given(&self) -> u64 {
+        self.text.load(Ordering::Relaxed)
     }
 
     /// Makes the next insert, save, update or delete on `table`, in any
@@ -137,9 +146,9 @@ impl FaultyBackend {
     }
 
     fn wrap(&self, work: Work) -> Work {
-        let faults = self.faults.clone();
+        let (faults, text) = (self.faults.clone(), self.text.clone());
         Box::new(move |connection| {
-            let faulty = Faulty::new(connection.backend(), &faults);
+            let faulty = Faulty::new(connection.backend(), &faults, &text);
             work(&faulty.connection(connection.schema()))
         })
     }
@@ -159,11 +168,20 @@ impl Backend for FaultyBackend {
 struct Faulty<'a> {
     inner: &'a dyn BackendConnection,
     faults: &'a Faults,
+    text: &'a AtomicU64,
 }
 
 impl<'a> Faulty<'a> {
-    fn new(inner: &'a dyn BackendConnection, faults: &'a Faults) -> Faulty<'a> {
-        Faulty { inner, faults }
+    fn new(
+        inner: &'a dyn BackendConnection,
+        faults: &'a Faults,
+        text: &'a AtomicU64,
+    ) -> Faulty<'a> {
+        Faulty {
+            inner,
+            faults,
+            text,
+        }
     }
 
     fn check(&self, table: &str) -> Result<(), DbError> {
@@ -178,7 +196,17 @@ impl<'a> Faulty<'a> {
 
 impl BackendConnection for Faulty<'_> {
     fn select(&self, select: &Select) -> Result<Vec<Row>, DbError> {
-        self.inner.select(select)
+        let rows = self.inner.select(select)?;
+        let text: usize = rows
+            .iter()
+            .flat_map(Row::values)
+            .map(|value| match value {
+                crate::Value::Text(text) => text.len(),
+                _ => 0,
+            })
+            .sum();
+        self.text.fetch_add(text as u64, Ordering::Relaxed);
+        Ok(rows)
     }
 
     fn count(&self, count: &Count) -> Result<i64, DbError> {

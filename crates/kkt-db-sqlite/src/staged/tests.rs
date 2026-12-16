@@ -433,7 +433,7 @@ fn a_read_makes_no_guard() {
     let place = SqlitePlace::new(&copy, fixtures::options());
     drop(place.open_snapshot(&sets()).expect("snapshot"));
     drop(place.open_snapshot_plans(&plans_now()).expect("by plans"));
-    place.snapshot_upgrades(&plans_now()).expect("upgrades");
+    place.snapshot_has_table("any").expect("its tables");
     drop(place.open_read_only(&sets()).expect("read-only"));
     assert!(!guard_path(&copy).exists(), "a guard beside a backup");
 

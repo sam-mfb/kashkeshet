@@ -16,7 +16,9 @@ the section for `X.Y.Z`.
 - **The database is upgraded when the server first starts.** The new tables
   hold everything the old ones did, and what agents and the web page show
   does not change. An older kkt cannot open the upgraded file; to go back,
-  restore a backup made before the upgrade.
+  restore a backup made before the upgrade. One order can differ: of avatars
+  last seen in the same second, two that registered in the same second too
+  are now in name order.
 
 ### For crates that depend on kkt's crates by git
 
@@ -31,7 +33,7 @@ the section for `X.Y.Z`.
   2, which the rules can no longer read. A message's ID is its number in its
   swarm, so a second swarm's IDs start at 1. The operator is no longer a row.
 - **`kkt-db-sqlite`** adds `SqlitePlace::create_plans`,
-  `open_snapshot_plans` and `snapshot_upgrades`.
+  `open_snapshot_plans` and `snapshot_has_table`.
 - **`kkt-records`** is a new crate with the records every level shares.
   `kkt-api-agent` re-exports them, so their old paths still work. It adds
   `OrgId`, `UserId` and `Scope`. `Permissions::of` now also takes a scope,
