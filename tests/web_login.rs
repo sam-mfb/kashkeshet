@@ -500,3 +500,118 @@ async fn the_access_key_cannot_log_in_and_the_web_key_cannot_call_mcp() {
     assert_ne!(mcp.status(), StatusCode::UNAUTHORIZED);
     let _cookie = site.log_in().await;
 }
+
+/// Signing out closes that session's open `/events` feeds at once,
+/// idle or in a second tab, with nothing more delivered on them, and a
+/// reconnect gets `401` so the page's `EventSource` stops rather than
+/// retrying in a loop; another session's feed stays open and keeps
+/// receiving until its own sign-out.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the server runs in its own process under KKT_TEST_PROGRAM; real time only bounds how long the test waits on an HTTP stream"
+)]
+async fn logging_out_closes_an_open_events_feed() {
+    let site = start_keyed().await;
+    let first = site.log_in().await;
+    let second = site.log_in().await;
+    assert_ne!(first, second, "each login starts its own session");
+
+    // Two tabs on the first session and one on the second, all open and idle.
+    let mut tab_one = site.get("/events", Some(&first)).await;
+    let mut tab_two = site.get("/events", Some(&first)).await;
+    let mut feed_two = site.get("/events", Some(&second)).await;
+    assert_eq!(tab_one.status(), StatusCode::OK);
+    assert_eq!(tab_two.status(), StatusCode::OK);
+    assert_eq!(feed_two.status(), StatusCode::OK);
+
+    // Signing out the first session closes both of its tabs' feeds at
+    // once, with nothing delivered on them, and refuses a reconnect.
+    let token = site.form_token(Some(&first)).await;
+    let response = site
+        .post_form(
+            "/logout",
+            &format!("form_token={token}"),
+            Some(&first),
+            Some(&site.own_origin()),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    for tab in [&mut tab_one, &mut tab_two] {
+        let mut body = String::new();
+        while let Some(chunk) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), tab.chunk())
+                .await
+                .expect("the signed-out feed closes at once")
+                .expect("feed chunk")
+        {
+            body.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(!body.contains("data:"), "{body}");
+    }
+    assert_eq!(
+        site.get("/events", Some(&first)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        site.get("/events", None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // The second session's feed is still open and still receives both
+    // the channel event and the operator's creation message.
+    let token = site.form_token(Some(&second)).await;
+    let created = site
+        .post_form(
+            "/channels/create",
+            &format!("name=still-live&purpose=&open=true&form_token={token}"),
+            Some(&second),
+            Some(&site.own_origin()),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::SEE_OTHER);
+    let mut received = String::new();
+    while !received.contains("event: channel")
+        || !received.contains("The operator created the channel.")
+    {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), feed_two.chunk())
+            .await
+            .expect("the second feed receives the notice")
+            .expect("feed chunk")
+            .expect("the second feed stays open while signed in");
+        received.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(received.contains("still-live"), "{received}");
+
+    // And it closes at its own sign-out, delivering nothing that
+    // happens afterwards.
+    let third = site.log_in().await;
+    let response = site
+        .post_form(
+            "/logout",
+            &format!("form_token={token}"),
+            Some(&second),
+            Some(&site.own_origin()),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let third_token = site.form_token(Some(&third)).await;
+    let after = site
+        .post_form(
+            "/channels/create",
+            &format!("name=after-signout&purpose=&open=true&form_token={third_token}"),
+            Some(&third),
+            Some(&site.own_origin()),
+        )
+        .await;
+    assert_eq!(after.status(), StatusCode::SEE_OTHER);
+    while let Some(chunk) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), feed_two.chunk())
+            .await
+            .expect("the second feed closes at its sign-out")
+            .expect("feed chunk")
+    {
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(!text.contains("data:"), "{text}");
+    }
+}
