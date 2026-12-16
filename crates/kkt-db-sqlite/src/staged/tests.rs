@@ -5,6 +5,8 @@
 //! with no cleanup, and SQLite's locks, which belong to a process, are real.
 
 mod fixtures;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) mod lists;
 
 use super::{Point, SETTLE_TRIES, StepError, UpgradeError, UpgradeStep, staging_path};
 use crate::guard::{Guard, Locking, guard_path};
@@ -351,6 +353,75 @@ fn the_new_file_keeps_the_old_ones_permissions() {
         let now = std::fs::metadata(&db.path).expect("the new file").mode();
         assert_eq!(now & 0o777, mode);
     }
+}
+
+/// Says so and returns false where the disk keeps no access lists.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lists_kept(given: std::io::Result<()>) -> bool {
+    match given {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            eprintln!("SKIPPED: this disk keeps no access lists (ACLs): {e}");
+            false
+        }
+        Err(e) => panic!("give an access list: {e}"),
+    }
+}
+
+/// With an access list, the mode alone says too little: on Linux its group
+/// bits are what the list may give at most, here to one reader and not to
+/// the owning group.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_new_file_keeps_the_old_ones_access_list() {
+    let db = Database::new("acl");
+    if !lists_kept(lists::give(&db.path)) {
+        return;
+    }
+    let before = lists::of(&db.path);
+    let mode = std::fs::metadata(&db.path).expect("the old file").mode();
+    assert!(before.is_some());
+
+    upgrade(&db.path).expect("upgrade");
+
+    assert_eq!(lists::of(&db.path), before);
+    let now = std::fs::metadata(&db.path).expect("the new file").mode();
+    assert_eq!(now, mode);
+    db.assert_upgraded();
+}
+
+/// A folder may give each new file a list. The original was there first and
+/// has none, so the copy has none, and neither has its folder at any time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_new_file_inherits_no_access_list_the_old_one_did_not_have() {
+    let db = Database::new("acl-inherited");
+    std::fs::set_permissions(&db.path, std::fs::Permissions::from_mode(0o640)).expect("set mode");
+    if !lists_kept(lists::give_new_files_in(db.path.parent().expect("folder"))) {
+        return;
+    }
+    let beside = db.path.with_file_name("beside");
+    std::fs::write(&beside, "").expect("a file");
+    assert!(lists::of(&beside).is_some(), "new files inherit no list");
+    let mut staged = None;
+
+    upgrade_at(
+        &db.path,
+        Locking::SYSTEM,
+        |copy| move_notes(copy, false, || {}),
+        &mut |p| {
+            if p == Point::Copied {
+                let folder = staging_path(&db.path);
+                staged = Some((lists::of(&folder), lists::of(&folder.join("main.db"))));
+            }
+            Ok(())
+        },
+    )
+    .expect("upgrade");
+
+    assert_eq!(staged, Some((None, None)));
+    assert_eq!(lists::of(&db.path), None);
+    db.assert_upgraded();
 }
 
 /// SQLite keeps the log beside the file a symlink names, and the upgrade

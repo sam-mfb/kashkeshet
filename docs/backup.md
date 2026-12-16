@@ -63,6 +63,12 @@ a million messages, and the log has a line when it starts and one when it
 ends. Together, the backup and the copy need free space of about 2.4 times
 the database's size; the log has a warning if the disk looks too small.
 
+The new file has the old one's owner, permissions and access list (ACL), so
+the same people can use it. If the list cannot be copied, the upgrade
+refuses, changes nothing and names the file: look at its list with `getfacl`
+(`ls -le` on macOS), remove what cannot be copied, then upgrade again. The
+backup does not have the list: only the user who runs kkt can read it.
+
 Once the upgrade has succeeded, the server keeps 5 of these backups, the one
 it has just made and the newest others, and removes the rest; set `upgrade_backups_kept` (or
 `--upgrade-backups-kept`) to keep a different number. Backups you make with

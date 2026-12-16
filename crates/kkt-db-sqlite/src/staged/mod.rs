@@ -12,7 +12,8 @@
 //!    ([`crate::locks`]), refusing if another program has it open, and look
 //!    again for a log, since a program may have come and gone before the
 //!    locks were taken.
-//! 3. Copy the main file, byte for byte, into `<db>.staging/`.
+//! 3. Copy the main file, byte for byte, into `<db>.staging/`, and give the
+//!    copy the same access ([`access`]).
 //! 4. Upgrade the copy, in rollback journal (DELETE) mode.
 //! 5. Sync the copy and take SQLite's locks on it. They follow the file
 //!    when it is renamed, so they keep other programs out of the new
@@ -33,8 +34,11 @@
 //! it again, because closing any descriptor for a file ends the process's
 //! locks on it.
 
+mod access;
 #[cfg(test)]
 mod tests;
+
+pub use access::AccessError;
 
 use crate::guard::{Guard, Locking, real_path, unsupported};
 use crate::locks;
@@ -97,6 +101,42 @@ pub enum StepError {
     /// Each time a log was written into the main file, another was there.
     #[error("another program keeps writing {}", .0.display())]
     LogKeepsComing(PathBuf),
+    /// What was just made for the copy might be open to others.
+    #[error("could not keep others out of {}: {source}", path.display())]
+    NotPrivate {
+        path: PathBuf,
+        #[source]
+        source: AccessError,
+    },
+    /// The copy would be open to others than the database at `path` is.
+    #[error(
+        "could not give the new file the same access as {}: {source}; look at that file's owner, permissions and access list (getfacl, or ls -le on macOS), and remove what cannot be copied, then upgrade again",
+        path.display()
+    )]
+    Access {
+        path: PathBuf,
+        #[source]
+        source: AccessError,
+    },
+}
+
+/// An extended attribute of the database, such as a label, that the
+/// upgraded file does not have. None of them is an access list: without
+/// that, nothing is upgraded.
+#[derive(Debug, thiserror::Error)]
+pub enum AttributeNotKept {
+    #[error(
+        "the upgraded database does not have the old file's extended attribute {name}: {source}"
+    )]
+    One {
+        name: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error(
+        "the upgraded database may lack extended attributes the old file had, which could not be listed: {0}"
+    )]
+    Unlisted(#[source] io::Error),
 }
 
 impl StepError {
@@ -380,11 +420,12 @@ pub(crate) fn lock(path: &Path, locking: Locking) -> Result<Locked, UpgradeError
 
 /// Steps 2 to 7: upgrades the database with `work`, which is given the path
 /// of a copy and must have closed it when it returns. On an error, what the
-/// error says of the original holds.
+/// error says of the original holds. Returns the attributes of the original
+/// the new file does not have.
 pub(crate) fn upgrade(
     locked: &Locked,
     work: impl FnOnce(&Path) -> Result<(), DbError>,
-) -> Result<(), UpgradeError> {
+) -> Result<Vec<AttributeNotKept>, UpgradeError> {
     upgrade_at(locked, work, &mut |_| Ok(()))
 }
 
@@ -393,7 +434,7 @@ fn upgrade_at(
     locked: &Locked,
     work: impl FnOnce(&Path) -> Result<(), DbError>,
     at: At,
-) -> Result<(), UpgradeError> {
+) -> Result<Vec<AttributeNotKept>, UpgradeError> {
     let db = &locked.db;
     let original = settle(db, at)?;
 
@@ -403,8 +444,8 @@ fn upgrade_at(
         Ok(copy)
     });
     // Its locks hold until the upgrade has finished.
-    let _new = match published {
-        Ok(copy) => copy,
+    let (_new, not_kept) = match published {
+        Ok(published) => published,
         Err((step, source)) => {
             return Err(match recover(db) {
                 Ok(()) => UpgradeError::NotChanged { step, source },
@@ -416,21 +457,23 @@ fn upgrade_at(
         .and_then(|()| sync_folder(folder(db)))
         .and_then(|()| at(Point::Published))
         .and_then(|()| remove_staging(db))
+        .map(|()| not_kept)
         .map_err(UpgradeError::Upgraded)
 }
 
-/// Steps 3 to 5. Returns the upgraded copy, open and locked.
+/// Steps 3 to 5. Returns the upgraded copy, open and locked, and the
+/// attributes it does not have.
 fn stage(
     db: &Path,
     original: &File,
     work: impl FnOnce(&Path) -> Result<(), DbError>,
     at: At,
-) -> Result<File, (UpgradeStep, StepError)> {
+) -> Result<(File, Vec<AttributeNotKept>), (UpgradeStep, StepError)> {
     let copy = staging_path(db).join(COPY);
     let during = |step| move |e| (step, e);
 
-    copy_original(db, original, &copy)
-        .and_then(|()| at(Point::Copied))
+    let not_kept = copy_original(db, original, &copy)
+        .and_then(|not_kept| at(Point::Copied).map(|()| not_kept))
         .map_err(during(UpgradeStep::Copy))?;
 
     // `work` may have opened the copy as any database is opened, in WAL
@@ -442,13 +485,18 @@ fn stage(
         .map_err(during(UpgradeStep::Upgrade))?;
 
     sync_and_lock(&copy)
-        .and_then(|file| at(Point::Synced).map(|()| file))
+        .and_then(|file| at(Point::Synced).map(|()| (file, not_kept)))
         .map_err(during(UpgradeStep::Sync))
 }
 
 /// Copies the original into a new staging folder only its owner can enter,
-/// with the original's owner and permissions.
-fn copy_original(db: &Path, original: &File, copy: &Path) -> Result<(), StepError> {
+/// with the same access as the original. Returns the attributes it could
+/// not give it.
+fn copy_original(
+    db: &Path,
+    original: &File,
+    copy: &Path,
+) -> Result<Vec<AttributeNotKept>, StepError> {
     let staging = staging_path(db);
     let mut folder = std::fs::DirBuilder::new();
     let mut file = OpenOptions::new();
@@ -462,31 +510,29 @@ fn copy_original(db: &Path, original: &File, copy: &Path) -> Result<(), StepErro
     folder
         .create(&staging)
         .map_err(|e| StepError::file("make", &staging, e))?;
+    #[cfg(unix)]
+    File::open(&staging)
+        .map_err(|e| StepError::file("open", &staging, e))
+        .and_then(|folder| only_the_owner(&folder, &staging))?;
     let mut to = file
         .open(copy)
         .map_err(|e| StepError::file("make", copy, e))?;
+    only_the_owner(&to, copy)?;
     let mut from = original;
     from.seek(SeekFrom::Start(0))
         .and_then(|_| io::copy(&mut from, &mut to))
         .map_err(|e| StepError::file("copy", db, e))?;
-    from.metadata()
-        .and_then(|as_was| keep_access(&to, &as_was))
-        .map_err(|e| StepError::file("set the owner and permissions of", copy, e))?;
-    Ok(())
+    access::keep(original, &to).map_err(|source| StepError::Access {
+        path: db.to_path_buf(),
+        source,
+    })
 }
 
-/// Gives `file` the owner and permissions in `as_was`, so that whoever
-/// could use the original, and nobody else, can use what replaces it.
-fn keep_access(file: &File, as_was: &std::fs::Metadata) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, fchown};
-        let now = file.metadata()?;
-        if (now.uid(), now.gid()) != (as_was.uid(), as_was.gid()) {
-            fchown(file, Some(as_was.uid()), Some(as_was.gid()))?;
-        }
-    }
-    file.set_permissions(as_was.permissions())
+fn only_the_owner(file: &File, path: &Path) -> Result<(), StepError> {
+    access::only_the_owner(file).map_err(|source| StepError::NotPrivate {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn use_rollback_journal(copy: &Path) -> Result<(), StepError> {
