@@ -4,7 +4,6 @@ set -euo pipefail
 
 platform="$1"
 output="$2"
-shift 2
 
 pull() {
   local image="$1" pause
@@ -16,16 +15,10 @@ pull() {
     sleep "$pause"
   done
   if ! docker pull --platform "$platform" "$image" >&2; then
-    echo "::error::Docker Hub pull failed for $image ($platform) after four attempts. See the registry response above." >&2
+    echo "::error::Docker Hub did not provide $image ($platform) after four attempts. The registry or network failed before the code was built. Rerun this job later." >&2
     return 1
   fi
 }
-
-# The release builder itself is also a Docker Hub image. Buildx can use the
-# copy in the daemon if its own bootstrap pull fails.
-for image in "$@"; do
-  pull "$image"
-done
 
 mkdir -p "$output"
 output="$(cd "$output" && pwd)"
@@ -41,8 +34,7 @@ while IFS= read -r image; do
   [[ -n "$image" ]] || continue
   pull "$image"
   layout="$(mktemp -d "$output/base.XXXXXX")"
-  # The docker-container driver has its own image store. Passing the saved
-  # OCI layout also keeps the Docker driver from looking up the tag again.
+  # Use the downloaded image by digest through a local OCI context.
   docker image save --platform "$platform" "$image" | tar -xf - -C "$layout"
   digest="$(jq -er '.manifests[0].digest' "$layout/index.json")"
   printf '%s=oci-layout://%s@%s\n' "$image" "$layout" "$digest"
