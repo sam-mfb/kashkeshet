@@ -250,6 +250,17 @@ pub(crate) fn update(schema: &Schema, update: &Update) -> Result<(), DbError> {
         })
         .collect();
     values(table, &set, None)?;
+    if schema.search_partition(table.name).is_some()
+        && table.key().is_none()
+        && let [id] = table.primary_key.as_slice()
+        && matches!(table.require(id)?.ty, ColumnType::Int | ColumnType::Bool)
+        && update.set.iter().any(|(name, _)| name == id)
+    {
+        return fail(format!(
+            "{}.{id} is the row ID of a partitioned table and cannot be updated",
+            table.name
+        ));
+    }
     condition(schema, table, &update.filter)
 }
 
@@ -349,7 +360,9 @@ impl Schema {
         )
     }
 
-    /// Checks an update: its table, filter and assignments.
+    /// Checks an update: its table, filter and assignments, refusing an
+    /// assignment to an increasing key or to the row ID of a table with a
+    /// partitioned search index.
     pub fn check_update(&self, update: &Update) -> Result<(), DbError> {
         self::update(self, update)
     }
