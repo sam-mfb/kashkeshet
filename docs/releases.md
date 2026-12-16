@@ -20,8 +20,21 @@ compatible glibc. Windows binaries and a Homebrew tap are not published yet.
 To build from source instead, use the pinned Rust toolchain and run
 `cargo install --path . --locked`.
 
-Release candidates use a tag-specific installer; GitHub's `latest` URL is
-for stable releases. To install v1.1.0 specifically:
+### Installing the 2.0.0 release candidate
+
+Release candidates use a tag-specific installer. GitHub's `latest` URL
+selects a stable release.
+
+```sh
+curl -fsSL https://github.com/sam-mfb/kashkeshet/releases/download/v2.0.0-rc.1/kashkeshet-installer.sh | sh
+kkt --version # kashkeshet 2.0.0-rc.1
+```
+
+`kkt upgrade` uses the version of the binary you run for either a service
+or a managed Docker install. Install the candidate explicitly before using
+it to upgrade a server. See [Before an upgrade](backup.md#before-an-upgrade).
+
+### Installing 1.1.0
 
 ```sh
 curl -fsSL https://github.com/sam-mfb/kashkeshet/releases/download/v1.1.0/kashkeshet-installer.sh | sh
@@ -48,7 +61,7 @@ For example, download and verify the Linux x86_64 archive before unpacking
 it (replace the example version with a published release):
 
 ```sh
-VERSION=v1.1.0
+VERSION=v2.0.0-rc.1
 ARCHIVE=kashkeshet-x86_64-unknown-linux-gnu.tar.xz
 gh release download "$VERSION" -R sam-mfb/kashkeshet --pattern "$ARCHIVE" --pattern "$ARCHIVE.sha256"
 grep . "$ARCHIVE.sha256" | sha256sum -c - # on macOS: grep . "$ARCHIVE.sha256" | shasum -a 256 -c -
@@ -120,6 +133,7 @@ the binary and its recorded provenance then report that version too.
 | `1.0.0` | `v1.0.0` | Stable |
 | `1.1.0-rc.1` | `v1.1.0-rc.1` | Pre-release; use its tag-specific installer |
 | `1.1.0` | `v1.1.0` | Stable; available through `releases/latest` |
+| `2.0.0-rc.1` | `v2.0.0-rc.1` | Pre-release; use its tag-specific installer |
 
 The validated `0.1.0-rc.1` candidate was followed by stable `0.1.0`,
 then `0.2.0`, `0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.6.0`, `0.7.0`
@@ -127,7 +141,8 @@ and `0.8.0`. The validated `0.9.0-rc.1` candidate was followed by stable
 `0.9.0`, then `0.10.0`. The validated `1.0.0-rc.4` candidate was followed
 by stable `1.0.0`, and the validated `1.1.0-rc.1` candidate by stable
 `1.1.0`.
-The current Cargo version and release tag are `1.1.0` and `v1.1.0`.
+The current Cargo version and its matching release tag are
+`2.0.0-rc.1` and `v2.0.0-rc.1`.
 Do not override a version mismatch with `--force-tag`.
 
 The four targets build natively on `macos-15`, `macos-15-intel`,
@@ -144,7 +159,7 @@ version of dist and run:
 
 ```sh
 # The tag to check: `v` and the Cargo version.
-TAG=v1.1.0
+TAG=v2.0.0-rc.1
 dist plan --output-format=json
 python3 .github/scripts/check-release-tag.py "$TAG"
 dist plan --tag="$TAG" --output-format=json
