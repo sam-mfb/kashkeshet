@@ -134,6 +134,19 @@ pub fn fail_next_write(db: &Db, table: &'static str) -> Result<(), StoreError> {
     }
 }
 
+/// As [`fail_next_write`], for the next select from `table`.
+pub fn fail_next_read(db: &Db, table: &'static str) -> Result<(), StoreError> {
+    match &db.faults {
+        Some(faults) => {
+            faults.fail_next_select_from(table);
+            Ok(())
+        }
+        None => Err(StoreError::Database(
+            "fail_next_read takes a database testing::database made".into(),
+        )),
+    }
+}
+
 const AT: &str = "2026-11-08T12:00:00Z";
 
 /// One swarm's rows, named after `tag`.

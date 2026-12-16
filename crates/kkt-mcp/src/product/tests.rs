@@ -6,8 +6,10 @@ use super::*;
 use crate::mcp_transport::Transport;
 use axum::body::Body;
 use kkt_admission::{BearerToken, Principal};
-use kkt_api_admin::{Swarms, Users, Via};
-use kkt_api_agent::{Actor, Audit, Channels, Messages, NewChannel, OrgId, Permissions, UserId};
+use kkt_api_admin::{Orgs, Swarms, Users, Via};
+use kkt_api_agent::{
+    Actor, Audit, Channels, Messages, NewChannel, OrgId, Permissions, Refusal, UserId,
+};
 use kkt_api_operator::OrgAnnouncements;
 use kkt_clock::Time;
 use kkt_clock::testing::FixedClock;
@@ -45,8 +47,17 @@ struct Grant {
     agent_is: Option<String>,
     /// The only token a call may give, refused without a lookup if another.
     only_token: Option<String>,
-    /// Whether the caller's org can be told.
-    org_known: bool,
+    /// Whether the questions that decide on a credential can be answered.
+    known: bool,
+    org: OrgId,
+    /// Whether it may register or reclaim an avatar.
+    newcomers: bool,
+    /// Whether its user has a role as an operator.
+    role: bool,
+    /// A swarm every operator is said to act in, whichever was asked for.
+    answers_in: Option<SwarmId>,
+    /// A swarm its operator may do nothing in.
+    powerless_in: Option<SwarmId>,
     user: UserId,
     /// The swarms its operator may act in, the first for a call that names
     /// none.
@@ -57,12 +68,17 @@ struct Grant {
 
 type Change = Box<dyn FnOnce(&mut Grant) + Send>;
 
-/// The product's access: one credential, `good`, and what it is good for.
+/// A credential that is good only for an agent.
+const AN_AGENTS: &str = "an-agents";
+/// A credential that is good only for an operator.
+const A_PERSONS: &str = "a-persons";
+
+/// The product's access: what a credential is good for. `good` is good for
+/// agents and operators alike.
 struct Access {
     grant: Mutex<Grant>,
-    /// Made right after the next question is answered: a change that comes
-    /// between identifying a caller and checking its result.
-    after_next: Mutex<Option<Change>>,
+    /// Made right after so many more questions are answered.
+    after: Mutex<Option<(usize, Change)>>,
     asked: Mutex<Vec<&'static str>>,
 }
 
@@ -74,13 +90,18 @@ impl Access {
                 agent_in: main(),
                 agent_is: None,
                 only_token: None,
-                org_known: true,
+                known: true,
+                org: OrgId::main(),
+                newcomers: true,
+                role: true,
+                answers_in: None,
+                powerless_in: None,
                 user: UserId::main(),
                 operates: vec![main(), other()],
                 permissions: vec![Permission::Read, Permission::Change],
                 scope: Scope::Server,
             }),
-            after_next: Mutex::new(None),
+            after: Mutex::new(None),
             asked: Mutex::new(Vec::new()),
         })
     }
@@ -89,8 +110,27 @@ impl Access {
         change(&mut self.grant.lock().unwrap());
     }
 
-    fn change_after_next(&self, change: impl FnOnce(&mut Grant) + Send + 'static) {
-        *self.after_next.lock().unwrap() = Some(Box::new(change));
+    /// Makes `change` once `count` more questions are answered.
+    fn change_after(&self, count: usize, change: impl FnOnce(&mut Grant) + Send + 'static) {
+        *self.after.lock().unwrap() = Some((count, Box::new(change)));
+    }
+
+    /// Makes `change` between identifying the next tool call's caller and
+    /// checking its result: the first question lets the request in, and the
+    /// second says who calls.
+    fn change_in_call(&self, change: impl FnOnce(&mut Grant) + Send + 'static) {
+        self.change_after(2, change);
+    }
+
+    fn asked(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.asked.lock().unwrap())
+    }
+
+    /// Waits until a call by an avatar has had its caller identified.
+    async fn identified(&self) {
+        while !self.asked.lock().unwrap().contains(&"avatar") {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// The grant now, for the question `what`, if `principal` has it.
@@ -98,14 +138,33 @@ impl Access {
         self.asked.lock().unwrap().push(what);
         let grant = self.grant.lock().unwrap().clone();
         // Taken first: the change may itself ask for another.
-        let change = self.after_next.lock().unwrap().take();
-        if let Some(change) = change {
-            self.change(change);
+        let after = self.after.lock().unwrap().take();
+        match after {
+            Some((1, change)) => self.change(change),
+            Some((count, change)) => *self.after.lock().unwrap() = Some((count - 1, change)),
+            None => {}
         }
+        let for_operators = what.starts_with("operator");
+        let good_for = |bearer: &str| match bearer {
+            "good" => true,
+            AN_AGENTS => !for_operators,
+            A_PERSONS => for_operators,
+            _ => false,
+        };
         match principal {
-            Principal::Bearer(token) if token.expose() == "good" && grant.good => Ok(grant),
-            _ => Err(RuleError::new(Code::Unauthenticated, "no such credential")),
+            Principal::Bearer(token) if good_for(token.expose()) && grant.good => {}
+            _ => return Err(RuleError::new(Code::Unauthenticated, "no such credential")),
         }
+        if !grant.known && ["org", "operator"].contains(&what) {
+            return Err(RuleError::new(Code::Internal, "the database is away"));
+        }
+        if for_operators && !grant.role {
+            return Err(RuleError {
+                refusal: Some(Refusal::LacksPermission(Permission::Read)),
+                ..RuleError::new(Code::Unauthenticated, "you are no admin here")
+            });
+        }
+        Ok(grant)
     }
 }
 
@@ -114,8 +173,10 @@ impl Grant {
         if !self.operates.contains(swarm) {
             return Err(RuleError::new(Code::NotFound, "no such swarm"));
         }
+        let swarm = self.answers_in.as_ref().unwrap_or(swarm);
+        let powerless = self.powerless_in.as_ref() == Some(swarm);
         let permissions = Permissions::of(
-            &self.permissions,
+            if powerless { &[] } else { &self.permissions },
             self.scope,
             self.user.clone(),
             Some(swarm.clone()),
@@ -150,17 +211,18 @@ impl Identify for Access {
     }
 
     fn newcomer<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, SwarmId> {
-        Box::pin(async move { Ok(self.ask("newcomer", principal)?.agent_in) })
+        Box::pin(async move {
+            let grant = self.ask("newcomer", principal)?;
+            if grant.newcomers {
+                Ok(grant.agent_in)
+            } else {
+                Err(RuleError::new(Code::Unauthenticated, "ask your admin"))
+            }
+        })
     }
 
     fn org<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, OrgId> {
-        Box::pin(async move {
-            if self.ask("org", principal)?.org_known {
-                Ok(OrgId::main())
-            } else {
-                Err(RuleError::new(Code::Internal, "the database is away"))
-            }
-        })
+        Box::pin(async move { Ok(self.ask("org", principal)?.org) })
     }
 
     fn newcomer_owner<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, UserId> {
@@ -269,6 +331,7 @@ fn echo(call: ToolCall<'_>) -> kkt_api_agent::Result<ToolOutput> {
 }
 
 struct Product {
+    db: kkt_rules::Db,
     rules: Rules,
     access: Arc<Access>,
     log: Arc<CapturedLog>,
@@ -289,12 +352,11 @@ impl Product {
         let clock = Arc::new(FixedClock::new(
             Time::from_parts(2026, 12, 16, 0, 0, 0).unwrap(),
         ));
-        let rules = kkt_rules::testing::memory(kkt_rules::testing::Memory::new(
-            clock,
-            Arc::new(SeqEntropy::new(1)),
-        ))
-        .await
-        .expect("rules over a new database");
+        let db = kkt_rules::testing::database().expect("a new database");
+        let memory = kkt_rules::testing::Memory::new(clock, Arc::new(SeqEntropy::new(1)));
+        let rules = kkt_rules::testing::rules_on(db.clone(), memory)
+            .await
+            .expect("rules over a new database");
         Swarms::create_swarm(&rules, other())
             .await
             .expect("a second swarm");
@@ -302,6 +364,7 @@ impl Product {
         let log = Arc::new(CapturedLog::default());
         let router = router(&rules, &access, &log, agents, admin(&access)).expect("the tools");
         Product {
+            db,
             rules,
             access,
             log,
@@ -332,15 +395,39 @@ impl Product {
 
     async fn post(&self, path: &str, bearer: &str, method: &str, params: Value) -> Reply {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let mut request = Request::post(path)
+        self.send("POST", path, Some(bearer), body.to_string())
+            .await
+    }
+
+    /// One HTTP request, as admission passes it on for `bearer`.
+    async fn send(
+        &self,
+        verb: &str,
+        path: &str,
+        bearer: Option<&str>,
+        request_body: String,
+    ) -> Reply {
+        let mut request = Request::builder()
+            .method(verb)
+            .uri(path)
             .header("host", "localhost")
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .body(Body::from(body.to_string()))
+            .body(Body::from(request_body.clone()))
             .expect("a request");
-        request
-            .extensions_mut()
-            .insert(Principal::Bearer(BearerToken::new(bearer)));
+        // What a request with metadata of its own is sent with.
+        if serde_json::from_str::<Value>(&request_body)
+            .is_ok_and(|body| body["params"]["_meta"].is_object())
+        {
+            let headers = request.headers_mut();
+            headers.insert("mcp-protocol-version", HeaderValue::from_static(NEWEST));
+            headers.insert("mcp-method", HeaderValue::from_static("server/discover"));
+        }
+        if let Some(bearer) = bearer {
+            request
+                .extensions_mut()
+                .insert(Principal::Bearer(BearerToken::new(bearer)));
+        }
         let response = self
             .router
             .clone()
@@ -1041,29 +1128,213 @@ async fn each_admin_tool_needs_what_its_rule_asks_for() {
 
 // ---- A refused credential ----
 
-#[tokio::test]
-async fn a_credential_not_known_is_challenged_whatever_it_asks() {
-    let product = Product::new().await;
-    let hello = json!({
+/// The protocol version `server/discover` came with.
+const NEWEST: &str = "2026-07-28";
+
+fn hello() -> Value {
+    json!({
         "protocolVersion": "2025-06-18",
         "capabilities": {},
         "clientInfo": { "name": "test", "version": "1" },
-    });
-    let channels = json!({ "name": "list_channels", "arguments": { "swarm": "sw_main" } });
-    let lanes = json!({ "name": "list_lanes", "arguments": {} });
-    let register = json!({ "name": "register", "arguments": {} });
-    for (path, metadata, method, params) in [
-        ("/mcp", AGENT_METADATA, "initialize", hello.clone()),
-        ("/mcp", AGENT_METADATA, "tools/list", json!({})),
-        ("/mcp", AGENT_METADATA, "tools/call", channels.clone()),
-        ("/mcp", AGENT_METADATA, "tools/call", lanes),
-        ("/mcp", AGENT_METADATA, "tools/call", register),
-        ("/mcp-admin", ADMIN_METADATA, "initialize", hello),
-        ("/mcp-admin", ADMIN_METADATA, "tools/list", json!({})),
-        ("/mcp-admin", ADMIN_METADATA, "tools/call", channels),
+    })
+}
+
+const BOTH: [(&str, &str, &str); 2] = [
+    ("/mcp", AGENT_METADATA, "org"),
+    ("/mcp-admin", ADMIN_METADATA, "operator"),
+];
+
+/// Whatever is sent with it, even what is no request at all, and after the
+/// one question.
+#[tokio::test]
+async fn a_credential_not_known_is_challenged_whatever_it_sends() {
+    let product = Product::with(vec![tool("paint", READS, echo)], |_| {
+        vec![tool("paint", READS_A_SWARM, echo), tool("me", READS, echo)]
+    })
+    .await;
+    let call = |tool: &str, arguments: Value| {
+        (
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        )
+    };
+    let mut sent: Vec<(&str, Value)> = vec![
+        ("initialize", hello()),
+        ("no/such/method", json!({})),
+        ("completion/complete", json!({})),
+        ("prompts/get", json!({ "name": "x" })),
+        ("resources/read", json!({ "uri": "x:y" })),
+        ("logging/setLevel", json!({ "level": "info" })),
+        call("list_channels", json!({ "swarm": "sw_main" })),
+        call("list_channels", json!({})),
+        call("list_channels", json!({ "swarm": 7 })),
+        call("get_server_announcement", json!({ "swarm": "sw_main" })),
+        call("paint", json!({})),
+        call("me", json!({ "swarm": "sw_main" })),
+        call("hide_agent", json!({})),
+        call("no_such_tool", json!({})),
+        call("list_lanes", json!({})),
+        call("register", json!({})),
+        call("reclaim", json!({})),
+        call("whoami", json!({ "token": 7 })),
+    ];
+    for method in [
+        "server/discover",
+        "tools/list",
+        "ping",
+        "prompts/list",
+        "resources/list",
+        "resources/templates/list",
     ] {
-        let reply = product.post(path, "unknown", method, params).await;
-        reply.challenged(metadata);
+        sent.push((method, json!({})));
+    }
+    for (path, metadata, question) in BOTH {
+        for (method, params) in &sent {
+            let reply = product.post(path, "unknown", method, params.clone()).await;
+            reply.challenged(metadata);
+            assert_eq!(product.access.asked(), [question], "{path} {method}");
+        }
+        let notice = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        for (verb, body) in [
+            ("POST", notice.to_string()),
+            ("POST", "not JSON".into()),
+            ("GET", String::new()),
+            ("DELETE", String::new()),
+        ] {
+            let reply = product.send(verb, path, Some("unknown"), body).await;
+            reply.challenged(metadata);
+            assert_eq!(product.access.asked(), [question], "{path} {verb}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_endpoint_challenges_a_credential_that_is_good_only_at_the_other() {
+    let product = Product::new().await;
+    let lanes = json!({ "name": "list_lanes", "arguments": { "swarm": "sw_main" } });
+    for (path, metadata, theirs, others) in [
+        ("/mcp", AGENT_METADATA, AN_AGENTS, A_PERSONS),
+        ("/mcp-admin", ADMIN_METADATA, A_PERSONS, AN_AGENTS),
+    ] {
+        for (method, params) in [
+            ("initialize", hello()),
+            ("ping", json!({})),
+            ("tools/list", json!({})),
+            ("tools/call", lanes.clone()),
+        ] {
+            let reply = product.post(path, theirs, method, params.clone()).await;
+            assert!(reply.json()["result"].is_object(), "{path} {method}");
+            let reply = product.post(path, others, method, params).await;
+            reply.challenged(metadata);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_live_user_with_no_role_gets_a_tool_error_and_no_challenge() {
+    let product = Product::new().await;
+    product.seeded(main(), "apples").await;
+    product.access.change(|grant| grant.role = false);
+    for (tool, arguments) in [
+        ("list_channels", json!({ "swarm": "sw_main" })),
+        ("get_server_announcement", json!({})),
+    ] {
+        let reply = product.admin(tool, arguments).await;
+        assert!(reply.refused("unauthenticated").contains("no admin here"));
+    }
+    let reply = product
+        .post("/mcp-admin", "good", "tools/list", json!({}))
+        .await;
+    assert_eq!(reply.json()["error"]["message"], "you are no admin here");
+
+    // And when the role is lost during a call.
+    product.access.change(|grant| grant.role = true);
+    product.access.change_in_call(|grant| grant.role = false);
+    let reply = product
+        .admin("list_channels", json!({ "swarm": "sw_main" }))
+        .await;
+    assert!(!reply.refused("unauthenticated").contains("apples"));
+    assert!(product.log.entries().is_empty());
+}
+
+/// `initialize` carries the server announcement, and the others the tools.
+#[tokio::test]
+async fn a_credential_revoked_while_a_reply_is_made_does_not_get_it() {
+    let product = Product::new().await;
+    let discover = json!({ "_meta": {
+        "io.modelcontextprotocol/protocolVersion": NEWEST,
+        "io.modelcontextprotocol/clientCapabilities": {},
+    } });
+    for (path, metadata, question) in BOTH {
+        for (method, params) in [
+            ("initialize", hello()),
+            ("server/discover", discover.clone()),
+            ("tools/list", json!({})),
+        ] {
+            let reply = product.post(path, "good", method, params.clone()).await;
+            assert!(reply.json()["result"].is_object(), "{path} {method}");
+            assert_eq!(product.access.asked(), [question, question]);
+
+            product.access.change_after(1, |grant| grant.good = false);
+            let reply = product.post(path, "good", method, params.clone()).await;
+            reply.challenged(metadata);
+            product.access.change(|grant| grant.good = true);
+
+            product.access.change_after(1, |grant| grant.known = false);
+            let reply = product.post(path, "good", method, params).await;
+            assert_eq!(reply.json()["error"]["message"], UNCHECKED);
+            product.access.change(|grant| grant.known = true);
+            product.access.asked();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_whose_credential_cannot_be_checked_fails_and_is_logged() {
+    let product = Product::new().await;
+    product.access.change(|grant| grant.known = false);
+    for (path, _, _) in BOTH {
+        let reply = product.post(path, "good", "ping", json!({})).await;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!((reply.challenge, reply.body.as_str()), (None, UNCHECKED));
+    }
+    let logged = format!("{:?}", product.log.entries());
+    assert_eq!(logged.matches("the database is away").count(), 2);
+
+    // Nor is one that admission did not pass on, which is asked of no one.
+    product.access.asked();
+    let reply = product.send("POST", "/mcp", None, String::new()).await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(product.access.asked().is_empty());
+    assert_eq!(product.log.entries().len(), 3);
+}
+
+#[tokio::test]
+async fn a_path_that_is_neither_endpoint_asks_nothing() {
+    let product = Product::new().await;
+    let reply = product
+        .send("GET", "/elsewhere", Some("unknown"), String::new())
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert!(product.access.asked().is_empty());
+}
+
+/// A good credential may still not let its holder register or reclaim.
+#[tokio::test]
+async fn a_newcomer_refused_under_a_good_credential_gets_a_tool_error() {
+    let product = Product::new().await;
+    let reclaim = json!({ "handle": "no-one", "recovery_code": "no-code" });
+    for (tool, arguments) in [("register", json!({})), ("reclaim", reclaim)] {
+        product.access.change(|grant| grant.newcomers = false);
+        let reply = product.agent(tool, arguments.clone()).await;
+        assert!(reply.refused("unauthenticated").contains("ask your admin"));
+        assert_eq!(reply.challenge, None);
+
+        // The credential ends right after it is refused.
+        product.access.change_in_call(|grant| grant.good = false);
+        let reply = product.agent(tool, arguments).await;
+        reply.challenged(AGENT_METADATA);
+        product.access.change(|grant| grant.good = true);
     }
 }
 
@@ -1083,7 +1354,7 @@ async fn a_credential_ended_during_a_call_is_challenged_and_the_result_dropped()
     );
     for (path, metadata) in [("/mcp", AGENT_METADATA), ("/mcp-admin", ADMIN_METADATA)] {
         product.access.change(|grant| grant.good = true);
-        product.access.change_after_next(|grant| grant.good = false);
+        product.access.change_in_call(|grant| grant.good = false);
         product
             .call(path, "read", read.clone())
             .await
@@ -1096,7 +1367,7 @@ async fn a_credential_ended_during_a_call_is_challenged_and_the_result_dropped()
         ("get_message", json!({ "token": token, "message_id": 99 })),
     ] {
         product.access.change(|grant| grant.good = true);
-        product.access.change_after_next(|grant| grant.good = false);
+        product.access.change_in_call(|grant| grant.good = false);
         product
             .agent(tool, arguments)
             .await
@@ -1111,10 +1382,7 @@ async fn a_message_sent_after_access_ended_is_not_given_to_a_wait() {
     let wait = json!({ "token": token, "after_id": 1, "timeout_s": 5 });
     let rules = product.rules.clone();
     let late = async {
-        // Until the wait has been let in.
-        while product.access.asked.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
+        product.access.identified().await;
         product.access.change(|grant| grant.good = false);
         let sender = rules.register().await.expect("another avatar").token;
         let sender = rules.authenticate(Some(&sender)).await.expect("itself");
@@ -1158,16 +1426,17 @@ async fn a_token_refused_without_a_lookup_is_a_tool_error_too() {
     mine_is(&token);
     product
         .access
-        .change_after_next(|grant| grant.only_token = Some("act_mine".into()));
+        .change_in_call(|grant| grant.only_token = Some("act_mine".into()));
     let reply = product.agent("read", read).await;
     assert_eq!(reply.challenge, None);
     assert!(!reply.refused("unauthenticated").contains("apples"));
 }
 
+/// By then there is a refusal to give, so the caller gets that.
 #[tokio::test]
-async fn a_credential_that_cannot_be_checked_is_not_challenged_and_the_log_says_so() {
+async fn a_refusal_stands_if_the_credential_cannot_be_checked_after_it() {
     let product = Product::new().await;
-    product.access.change(|grant| grant.org_known = false);
+    product.access.change_in_call(|grant| grant.known = false);
     let wrong = json!({ "token": "act_none" });
     let reply = product.agent("whoami", wrong).await;
     assert_eq!(reply.challenge, None);
@@ -1177,11 +1446,121 @@ async fn a_credential_that_cannot_be_checked_is_not_challenged_and_the_log_says_
             .contains("missing or unknown token")
     );
     let logged = format!("{:?}", product.log.entries());
-    assert!(
-        logged.contains("could not check the credential"),
-        "{logged}"
-    );
+    assert!(logged.contains("could not check a caller"), "{logged}");
     assert!(logged.contains("the database is away"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_token_that_is_no_text_is_an_invalid_argument() {
+    let product = Product::with(vec![tool("paint", READS, echo)], |_| Vec::new()).await;
+    for tool in ["paint", "whoami"] {
+        for token in [json!(7), json!(["act_x"]), json!(true)] {
+            let reply = product.agent(tool, json!({ "token": token })).await;
+            assert!(reply.refused("invalid_argument").contains("`token`"));
+        }
+        let none = product.agent(tool, json!({ "token": null })).await;
+        none.refused("unauthenticated");
+    }
+}
+
+#[tokio::test]
+async fn kkts_tools_act_for_the_caller_the_result_is_checked_against() {
+    let product = Product::new().await;
+    let (token, _) = product.seeded(main(), "apples").await;
+    product.agent("whoami", json!({ "token": token })).await;
+    assert_eq!(product.access.asked(), ["org", "avatar", "avatar"]);
+    product
+        .admin("list_channels", json!({ "swarm": "sw_main" }))
+        .await;
+    assert_eq!(
+        product.access.asked(),
+        ["operator", "operator_in", "operator_in"]
+    );
+}
+
+/// The avatar it comes to act for has the same handle, in another org.
+#[tokio::test]
+async fn a_credential_that_moves_to_a_namesake_in_another_org_gets_nothing() {
+    let product = Product::new().await;
+    let (org, user) = (OrgId::new("org_far"), UserId::new("user_far"));
+    let far = SwarmId::new("sw_far");
+    let via = || Via("a test".into());
+    let server = Operator::new(
+        Permissions::of(&[Permission::Change], Scope::Server, UserId::main(), None),
+        Audit::WebPage,
+    );
+    Orgs::create_org(&product.rules, Actor::Operator(server), via(), org.clone())
+        .await
+        .expect("an org");
+    Users::create_user(
+        &product.rules,
+        None,
+        via(),
+        org,
+        user.clone(),
+        Some(far.clone()),
+    )
+    .await
+    .expect("its user and swarm");
+    let mut tokens = Vec::new();
+    for (swarm, owner) in [(main(), UserId::main()), (far.clone(), user)] {
+        let made = product
+            .rules
+            .in_swarm(swarm)
+            .register_owned(owner, None, Some("namesake".into()), None)
+            .await;
+        tokens.push(made.expect("an avatar").token);
+    }
+    let theirs = tokens.pop();
+    let mine = json!({ "token": tokens.pop() });
+    product.access.change_in_call(move |grant| {
+        grant.agent_in = far;
+        grant.agent_is = theirs;
+    });
+    let reply = product.agent("whoami", mine).await;
+    assert!(!reply.refused("not_found").contains("namesake"));
+}
+
+#[tokio::test]
+async fn what_comes_with_no_avatar_is_dropped_if_the_caller_changed() {
+    let product = Product::new().await;
+    // After both questions `register` starts from.
+    product
+        .access
+        .change_after(3, |grant| grant.user = UserId::new("user_else"));
+    let reply = product.agent("register", json!({})).await;
+    let said = reply.refused("unauthenticated");
+    assert!(said.contains("no longer acts") && !said.contains("token: "));
+    product.access.change(|grant| grant.user = UserId::main());
+
+    let made = product.rules.register().await.expect("an avatar");
+    product
+        .access
+        .change_in_call(|grant| grant.agent_in = other());
+    let reclaim = json!({ "handle": made.handle, "recovery_code": made.recovery_code });
+    let reply = product.agent("reclaim", reclaim).await;
+    assert!(!reply.refused("not_found").contains("token: "));
+
+    product
+        .access
+        .change_in_call(|grant| grant.org = OrgId::new("org_far"));
+    let reply = product.agent("list_lanes", json!({})).await;
+    assert!(reply.refused("unauthenticated").contains("no longer acts"));
+}
+
+/// The old token is gone by then, so the new one must not be lost.
+#[tokio::test]
+async fn a_reclaim_gives_its_token_though_the_announcements_cannot_be_read() {
+    let product = Product::new().await;
+    let made = product.rules.register().await.expect("an avatar");
+    kkt_rules::testing::fail_next_read(&product.db, "org_announcements").expect("a test database");
+    let reclaim = json!({ "handle": made.handle, "recovery_code": made.recovery_code });
+    let said = product.agent("reclaim", reclaim).await.text();
+    let token = said.lines().find_map(|line| line.strip_prefix("token: "));
+    let token = token.unwrap_or_else(|| panic!("no token in {said}"));
+    assert!(product.rules.authenticate(Some(token)).await.is_ok());
+    let logged = format!("{:?}", product.log.entries());
+    assert!(logged.contains("failed on purpose"), "{logged}");
 }
 
 #[tokio::test]
@@ -1197,9 +1576,7 @@ async fn a_wait_whose_token_is_reclaimed_ends_with_a_tool_error() {
         .expect("joined");
     let wait = json!({ "token": me.token, "after_id": 1, "timeout_s": 5 });
     let late = async {
-        while product.access.asked.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
+        product.access.identified().await;
         reclaimed(&product, &me).await;
         Messages::send(&rules, &sender, channel, "secret".into())
             .await
@@ -1255,7 +1632,7 @@ async fn a_wrong_avatar_token_is_a_tool_error_only_under_a_good_credential() {
     // The token is good when the call starts, and not when it ends.
     product
         .access
-        .change_after_next(|grant| grant.agent_is = Some("act_none".into()));
+        .change_in_call(|grant| grant.agent_is = Some("act_none".into()));
     let reply = product.agent("read", read(json!(token))).await;
     assert_eq!(reply.challenge, None);
     assert!(!reply.refused("unauthenticated").contains("apples"));
@@ -1271,9 +1648,7 @@ async fn a_wait_whose_credential_comes_to_act_for_another_avatar_gives_it_nothin
     let someone = rules.register().await.expect("another avatar").token;
     let wait = json!({ "token": token, "after_id": 1, "timeout_s": 5 });
     let late = async {
-        while product.access.asked.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
+        product.access.identified().await;
         let sender = rules.authenticate(Some(&someone)).await.expect("itself");
         product
             .access
@@ -1297,20 +1672,20 @@ async fn losing_the_swarm_a_call_is_for_drops_its_result_though_another_is_kept(
     let read = json!({ "token": token, "channel_id": channel, "swarm": "sw_main" });
     product
         .access
-        .change_after_next(|grant| grant.operates = vec![other()]);
+        .change_in_call(|grant| grant.operates = vec![other()]);
     let reply = product.admin("read", read.clone()).await;
     assert!(!reply.refused("not_found").contains("apples"));
 
     // An agent's credential that now lets it into another swarm only.
     product
         .access
-        .change_after_next(|grant| grant.agent_in = other());
+        .change_in_call(|grant| grant.agent_in = other());
     let reply = product.agent("list_lanes", json!({})).await;
     assert_eq!(reply.status, StatusCode::OK);
     product.access.change(|grant| grant.agent_in = main());
     product
         .access
-        .change_after_next(|grant| grant.agent_in = other());
+        .change_in_call(|grant| grant.agent_in = other());
     let reply = product.agent("register", json!({})).await;
     assert!(!reply.refused("not_found").contains("token: "));
 }
@@ -1330,14 +1705,14 @@ async fn losing_the_level_a_result_was_read_at_drops_it() {
     );
     product
         .access
-        .change_after_next(|grant| grant.scope = Scope::Swarm);
+        .change_in_call(|grant| grant.scope = Scope::Swarm);
     let reply = product.admin("get_lane", lane).await;
     assert!(!reply.refused("unauthenticated").contains("Break it."));
 
     product.access.change(|grant| grant.scope = Scope::Server);
     product
         .access
-        .change_after_next(|grant| grant.scope = Scope::Org);
+        .change_in_call(|grant| grant.scope = Scope::Org);
     let text = json!({ "text": "News." });
     let reply = product.admin("set_server_announcement", text).await;
     assert!(!reply.refused("unauthenticated").contains("News."));
@@ -1349,7 +1724,7 @@ async fn a_credential_that_becomes_another_users_gets_nothing_of_the_first() {
     let (_, channel) = product.seeded(main(), "apples").await;
     product
         .access
-        .change_after_next(|grant| grant.user = UserId::new("user_else"));
+        .change_in_call(|grant| grant.user = UserId::new("user_else"));
     let read = json!({ "channel_id": channel, "swarm": "sw_main" });
     let reply = product.admin("read", read).await;
     assert!(!reply.refused("unauthenticated").contains("apples"));
@@ -1395,11 +1770,70 @@ async fn a_list_of_swarms_is_checked_in_one_read() {
     let check = {
         let access = access.clone();
         // After the caller is identified, and again after the next question.
-        move |_: &mut Grant| access.change_after_next(|grant| grant.operates = vec![main()])
+        move |_: &mut Grant| access.change_after(1, |grant| grant.operates = vec![main()])
     };
-    access.change_after_next(check);
+    access.change_in_call(check);
     let reply = product.admin("my_swarms", json!({})).await;
     reply.refused("not_found");
-    let asked = access.asked.lock().unwrap().clone();
-    assert_eq!(asked, ["operator", "operator", "operators_in"]);
+    assert_eq!(
+        access.asked(),
+        ["operator", "operator", "operator", "operators_in"]
+    );
+}
+
+/// An `Identify` that answers for another swarm than it was asked about is
+/// not believed, at the start, at the check or for a list.
+#[tokio::test]
+async fn an_answer_for_another_swarm_than_the_one_named_is_refused() {
+    let product = Product::with(Vec::new(), |access| vec![lists_then(access, None)]).await;
+    product.seeded(main(), "apples").await;
+    product.seeded(other(), "pears").await;
+    let here = json!({ "swarm": "sw_main" });
+    product
+        .access
+        .change(|grant| grant.answers_in = Some(other()));
+    let reply = product.admin("list_channels", here.clone()).await;
+    assert!(!reply.refused("not_found").contains("pears"));
+    let reply = product.admin("my_swarms", json!({})).await;
+    assert!(!reply.refused("not_found").contains("sw_main"));
+
+    product.access.change(|grant| grant.answers_in = None);
+    product
+        .access
+        .change_in_call(|grant| grant.answers_in = Some(other()));
+    let reply = product.admin("list_channels", here).await;
+    assert!(!reply.refused("not_found").contains("apples"));
+}
+
+#[tokio::test]
+async fn a_list_of_swarms_is_dropped_if_its_caller_may_not_read_one() {
+    let product = Product::with(Vec::new(), |access| vec![lists_then(access, None)]).await;
+    product
+        .access
+        .change(|grant| grant.powerless_in = Some(other()));
+    let reply = product.admin("my_swarms", json!({})).await;
+    assert!(!reply.refused("unauthenticated").contains("sw_other"));
+}
+
+#[tokio::test]
+async fn losing_the_permission_a_change_needs_drops_its_result() {
+    let product = Product::new().await;
+    product
+        .access
+        .change_in_call(|grant| grant.permissions = vec![Permission::Read]);
+    let lane = json!({
+        "swarm": "sw_main", "lane": "tester", "description": "Tests.", "text": "Break it.",
+    });
+    let reply = product.admin("set_lane", lane).await;
+    assert!(!reply.refused("unauthenticated").contains("Break it."));
+}
+
+#[tokio::test]
+async fn whoami_says_whose_announcements_it_gives() {
+    let product = Product::new().await;
+    let tools = product.tools("/mcp").await;
+    let said = named(&tools, "whoami")["description"]
+        .as_str()
+        .expect("text");
+    assert!(said.contains("your org's and your avatar's owner's"));
 }

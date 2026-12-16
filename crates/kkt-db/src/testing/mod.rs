@@ -121,6 +121,7 @@ impl Faults {
 pub struct FaultyBackend {
     inner: Arc<dyn Backend>,
     faults: Faults,
+    select_faults: Faults,
     text: Arc<AtomicU64>,
 }
 
@@ -129,6 +130,7 @@ impl FaultyBackend {
         FaultyBackend {
             inner,
             faults: Faults::default(),
+            select_faults: Faults::default(),
             text: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -145,10 +147,22 @@ impl FaultyBackend {
         self.faults.schedule(table);
     }
 
+    /// Makes the next select from `table`, through this backend or its
+    /// clones, fail as [`FaultyBackend::fail_next_change_to`] makes a change.
+    pub fn fail_next_select_from(&self, table: &'static str) {
+        self.select_faults.schedule(table);
+    }
+
     fn wrap(&self, work: Work) -> Work {
         let (faults, text) = (self.faults.clone(), self.text.clone());
+        let select_faults = self.select_faults.clone();
         Box::new(move |connection| {
-            let faulty = Faulty::new(connection.backend(), &faults, &text);
+            let faulty = Faulty {
+                inner: connection.backend(),
+                faults: &faults,
+                select_faults: &select_faults,
+                text: &text,
+            };
             work(&faulty.connection(connection.schema()))
         })
     }
@@ -168,22 +182,11 @@ impl Backend for FaultyBackend {
 struct Faulty<'a> {
     inner: &'a dyn BackendConnection,
     faults: &'a Faults,
+    select_faults: &'a Faults,
     text: &'a AtomicU64,
 }
 
-impl<'a> Faulty<'a> {
-    fn new(
-        inner: &'a dyn BackendConnection,
-        faults: &'a Faults,
-        text: &'a AtomicU64,
-    ) -> Faulty<'a> {
-        Faulty {
-            inner,
-            faults,
-            text,
-        }
-    }
-
+impl Faulty<'_> {
     fn check(&self, table: &str) -> Result<(), DbError> {
         if self.faults.take(table) {
             return Err(DbError::Backend(format!(
@@ -196,6 +199,12 @@ impl<'a> Faulty<'a> {
 
 impl BackendConnection for Faulty<'_> {
     fn select(&self, select: &Select) -> Result<Vec<Row>, DbError> {
+        if self.select_faults.take(select.table) {
+            return Err(DbError::Backend(format!(
+                "a select from {} failed on purpose",
+                select.table
+            )));
+        }
         let rows = self.inner.select(select)?;
         let text: usize = rows
             .iter()
