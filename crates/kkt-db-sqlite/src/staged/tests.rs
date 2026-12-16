@@ -1026,6 +1026,33 @@ fn a_backup_and_an_upgrade_are_made_under_one_lock() {
     db.assert_upgraded();
 }
 
+/// Each upgrade under one lock starts from what the last one left.
+#[test]
+fn a_second_upgrade_under_one_lock_starts_from_what_the_first_left() {
+    let db = Database::new("twice");
+    let before = db.bytes();
+    let lock = db.place().lock_for_upgrade().expect("lock");
+    let failing = plans_moving(|_| Err(DbError::Backend("refused".into())));
+    let failed = lock.upgrade(|copy| copy.migrate_plans(&failing).map(drop));
+    assert!(
+        matches!(failed, Err(UpgradeError::NotChanged { .. })),
+        "{failed:?}"
+    );
+    assert!(!staging_path(&db.path).exists());
+
+    let plans = plans_moving(|_| Ok(()));
+    let upgrade = || lock.upgrade(|copy| copy.migrate_plans(&plans).map(drop));
+    upgrade().expect("after a failure");
+    assert!(db.bytes() != before);
+    assert!(lock.pending_plans(&plans).expect("pending").is_empty());
+    upgrade().expect("after a success");
+    assert!(db.place().open_plans(&plans).is_err(), "still locked");
+    drop(lock);
+
+    drop(db.place().open_plans(&plans).expect("open"));
+    db.assert_upgraded();
+}
+
 /// A lock given up leaves the database as it was, and free.
 #[test]
 fn a_lock_given_up_changes_nothing() {

@@ -63,8 +63,8 @@ a million messages, and the log has a line when it starts and one when it
 ends. Together, the backup and the copy need free space of about 2.4 times
 the database's size; the log has a warning if the disk looks too small.
 
-Once the upgrade has succeeded, the server keeps the newest 5 of these
-backups and removes older ones; set `upgrade_backups_kept` (or
+Once the upgrade has succeeded, the server keeps 5 of these backups, the one
+it has just made and the newest others, and removes the rest; set `upgrade_backups_kept` (or
 `--upgrade-backups-kept`) to keep a different number. Backups you make with
 `kkt backup` are never removed.
 
@@ -81,7 +81,9 @@ did not finish has a file named `upgrade-unfinished` in it, and is not
 counted or removed as an older backup while the file is there. The next start
 removes that backup only if its own new one holds exactly the same. Otherwise
 it keeps it, and removes the file once its own upgrade has succeeded. From
-the next upgrade on, it counts as any other.
+the next upgrade on, it counts as any other. A start with nothing to upgrade
+also removes the file, unless another server has the database open; then a
+later start does.
 
 The upgrade needs a disk that supports file locks (`flock`). On one that
 does not, as some network disks do not, the server says so and changes
@@ -97,9 +99,9 @@ at once, hide it on the running server's web page, which revokes it too.
 A service upgrade makes a full backup before restarting the service. The
 running server may accept more messages after that copy. The new server
 therefore also takes the database-only copy immediately before migrating.
-The upgrade prints the path of each new migration backup that is there. If startup
-is still copying, the upgrade names the directory and `kkt service logs`
-shows the exact path when it finishes. Recording the optional highest ID
+`kkt upgrade` prints that copy's path if the database upgrade has succeeded by
+then. If it is still running, or failed, `kkt upgrade` names the folder, and
+`kkt service logs` shows the path and how the upgrade ended. Recording the optional highest ID
 on the migration copy runs independently of the migration.
 
 A managed Docker upgrade runs the backup command inside the old image.

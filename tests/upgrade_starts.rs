@@ -372,7 +372,7 @@ async fn signal(server: &Child, signal: &str) {
     assert!(sent.await.expect("run kill").success());
 }
 
-/// The first start is stopped once its upgrade is live, a second runs to its
+/// The first start is stopped as it prunes, its upgrade live, a second runs to its
 /// end, and then the first goes on. It still knows which backup an earlier
 /// start left, so it does not prune it.
 #[cfg(unix)]
@@ -397,7 +397,7 @@ async fn a_start_between_an_upgrade_and_its_pruning_takes_no_mark_off() {
     let before = inode();
     let mut first = install.this_version().spawn().expect("start kkt");
     within(async {
-        while inode() == before {
+        while older[0].exists() {
             assert!(first.try_wait().expect("ask").is_none(), "it ended first");
             tokio::task::yield_now().await;
         }
@@ -405,8 +405,20 @@ async fn a_start_between_an_upgrade_and_its_pruning_takes_no_mark_off() {
     .await;
     signal(&first, "-STOP").await;
     assert!(older[1_999].exists(), "stopped too late");
+    assert_ne!(inode(), before, "the upgrade is not live");
 
-    let said = install.fails().await;
+    // At an address in use, so it ends even if it is let in.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("an address");
+    let mut second = install.serve(Path::new(KKT), &install.db);
+    second
+        .arg("--bind")
+        .arg(taken.local_addr().expect("it").to_string());
+    let out = within(second.output()).await.expect("run kkt");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         said.contains("another kkt process is upgrading this database"),
         "{said}"
