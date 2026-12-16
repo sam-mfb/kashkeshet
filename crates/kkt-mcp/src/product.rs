@@ -22,6 +22,8 @@ mod admin;
 mod agents;
 mod held;
 #[cfg(test)]
+mod orgs_tests;
+#[cfg(test)]
 mod tests;
 
 pub use admin::admin_endpoint_for_product;
