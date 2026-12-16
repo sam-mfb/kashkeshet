@@ -123,6 +123,35 @@ impl MemoryPlace {
         }))
     }
 
+    #[cfg(test)]
+    pub(super) fn postings_visited(&self, table: &str) -> usize {
+        self.lock()
+            .unwrap()
+            .data
+            .get(table)
+            .map_or(0, |data| data.partitions.postings_visited())
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_search_fixture(
+        &self,
+        name: &str,
+        rows: impl IntoIterator<Item = Vec<Value>>,
+    ) {
+        let mut state = self.lock().unwrap();
+        let table = state.schema.require(name).unwrap();
+        let text = position(table, table.search.unwrap()).unwrap();
+        let partition = position(table, state.schema.search_partition(name).unwrap()).unwrap();
+        let data = state.data.get_mut(name).unwrap();
+        data.rows.extend(rows);
+        // Backfill once, so the slow stand-in does not copy and validate
+        // the whole fixture anew for each of its ten thousand rows.
+        data.rowids.clear();
+        data.partitions = PartitionIndex::default();
+        data.backfill_partitions(partition, text).unwrap();
+        check_all(&state).unwrap();
+    }
+
     /// Brings the database up to date with plans and opens it.
     pub fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
         self.migrate_plans(plans)?;

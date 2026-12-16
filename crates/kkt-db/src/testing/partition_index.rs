@@ -6,18 +6,22 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct PartitionIndex(HashMap<String, BTreeMap<i64, Option<Words>>>);
+pub(super) struct PartitionIndex {
+    partitions: HashMap<String, BTreeMap<i64, Option<Words>>>,
+    #[cfg(test)]
+    visited: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl PartitionIndex {
     pub(super) fn put(&mut self, partition: &str, row: i64, words: Option<Words>) {
-        self.0
+        self.partitions
             .entry(partition.into())
             .or_default()
             .insert(row, words);
     }
 
     pub(super) fn remove(&mut self, partition: &str, row: i64) {
-        if let Some(rows) = self.0.get_mut(partition) {
+        if let Some(rows) = self.partitions.get_mut(partition) {
             rows.remove(&row);
         }
     }
@@ -27,11 +31,14 @@ impl PartitionIndex {
         partition: &str,
         terms: &'a Terms,
     ) -> impl Iterator<Item = i64> + 'a {
-        self.0
+        self.partitions
             .get(partition)
             .into_iter()
             .flat_map(|rows| rows.iter())
             .filter_map(move |(&row, words)| {
+                #[cfg(test)]
+                self.visited
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 words
                     .as_ref()
                     .filter(|words| words.matches(terms))
@@ -48,21 +55,26 @@ impl PartitionIndex {
         for (partition, row) in rows {
             total += 1;
             if !self
-                .0
+                .partitions
                 .get(partition)
                 .is_some_and(|entries| entries.contains_key(&row))
             {
                 return Err(inconsistent(table));
             }
         }
-        if self.0.values().map(BTreeMap::len).sum::<usize>() != total {
+        if self.partitions.values().map(BTreeMap::len).sum::<usize>() != total {
             return Err(inconsistent(table));
         }
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn postings_visited(&self) -> usize {
+        self.visited.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn corrupt(&mut self, corruption: IndexCorruption) -> Result<(), DbError> {
-        let Some((partition, row, words)) = self.0.iter().find_map(|(partition, rows)| {
+        let Some((partition, row, words)) = self.partitions.iter().find_map(|(partition, rows)| {
             rows.first_key_value()
                 .map(|(&row, words)| (partition.clone(), row, words.clone()))
         }) else {

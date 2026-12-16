@@ -91,6 +91,17 @@ impl FastPlace {
         }))
     }
 
+    #[cfg(test)]
+    pub(super) fn postings_visited(&self, table: &str) -> usize {
+        lock(&self.inner)
+            .unwrap()
+            .words
+            .borrow()
+            .partitioned
+            .get(table)
+            .map_or(0, PartitionIndex::postings_visited)
+    }
+
     /// Brings the database up to date with plans and opens it.
     pub fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
         self.migrate_plans(plans)?;

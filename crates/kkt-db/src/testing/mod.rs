@@ -233,6 +233,39 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn the_memory_database_visits_only_its_partitions_postings() {
+        let place = MemoryPlace::new();
+        partitioned::visits_own_postings(
+            &place,
+            || place.postings_visited("new_notes"),
+            |_| async {
+                place.load_search_fixture(
+                    "new_notes",
+                    partitioned::OTHER_IDS.map(|id| {
+                        vec![
+                            id.into(),
+                            partitioned::OTHER_PARTITION.into(),
+                            partitioned::OTHER_TEXT.into(),
+                        ]
+                    }),
+                );
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_fast_database_visits_only_its_partitions_postings() {
+        let place = FastPlace::new().expect("a fast database");
+        partitioned::visits_own_postings(
+            &place,
+            || place.postings_visited("new_notes"),
+            partitioned::write_other_partition,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn the_memory_database_keeps_the_partitioned_contract() {
         conformance_partitioned(|| Box::new(MemoryPlace::new())).await;
     }
