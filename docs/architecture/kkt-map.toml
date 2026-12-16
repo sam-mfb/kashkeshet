@@ -12027,11 +12027,11 @@ kkt serve receives the Rules that kkt_rules::start builds and hands them, as the
 `kashkeshet::machine::database::open` uses `kkt-rules::store::schema::plan`, as shown by the cited source routes.
 kkt serve receives the Rules that kkt_rules::start builds and hands them, as the implementation of the kkt-api contracts, to kkt-server's Parts; it also constructs kkt-rules' DefaultWording and the Db (Db::new over the opened backend) and hands them back into kkt-rules' Startup, DirectAccess and the operator commands' Databases.
 Takes the role full injection from judged routes route:traced:184, route:traced:583, route:traced:587, route:traced:651, route:traced:652, route:traced:653, route:traced:654, route:traced:655, route:traced:656, route:traced:657, route:traced:658, route:traced:660, route:traced:662, route:traced:663, route:traced:664, route:traced:665, route:traced:667, route:traced:668, route:traced:669, route:traced:670, route:traced:671, route:traced:672, route:traced:673, route:traced:674, route:traced:680, route:traced:735, route:traced:736 and route:traced:737, which travel along this dependency.
-Takes the role wires from judged routes route:traced:224, route:traced:466, route:traced:467, route:traced:471, route:traced:474, route:traced:477, route:traced:489, route:traced:517, route:traced:520, route:traced:524 and route:traced:864, which travel along this dependency."""
+Takes the role wires from judged routes route:traced:466, route:traced:467, route:traced:471, route:traced:474, route:traced:477, route:traced:489, route:traced:517, route:traced:520, route:traced:524 and route:traced:864, which travel along this dependency."""
 role = "direct-use"
 other_roles = ["wires", "full-injection"]
 primary = "route:route:3652"
-supporting = ["route:route:4891", "route:route:5146", "route:route:5165", "route:route:6218", "route:route:6410", "route:route:6443", "route:route:7953", "route:route:8109", "route:route:8153", "route:route:8732", "route:route:5138", "route:route:6263", "route:route:6278", "route:route:6316", "route:route:6351", "route:route:6378", "route:route:5154", "route:route:6243", "route:route:6408", "route:route:7657", "route:route:traced:184", "route:route:traced:224", "route:route:traced:466", "route:route:traced:467", "route:route:traced:471", "route:route:traced:474", "route:route:traced:477", "route:route:traced:489", "route:route:traced:517", "route:route:traced:520", "route:route:traced:524", "route:route:traced:583", "route:route:traced:587", "route:route:traced:651", "route:route:traced:652", "route:route:traced:653", "route:route:traced:654", "route:route:traced:655", "route:route:traced:656", "route:route:traced:657", "route:route:traced:658", "route:route:traced:660", "route:route:traced:662", "route:route:traced:663", "route:route:traced:664", "route:route:traced:665", "route:route:traced:667", "route:route:traced:668", "route:route:traced:669", "route:route:traced:670", "route:route:traced:671", "route:route:traced:672", "route:route:traced:673", "route:route:traced:674", "route:route:traced:680", "route:route:traced:735", "route:route:traced:736", "route:route:traced:737", "route:route:traced:864"]
+supporting = ["route:route:4891", "route:route:5146", "route:route:5165", "route:route:6218", "route:route:6410", "route:route:6443", "route:route:7953", "route:route:8109", "route:route:8153", "route:route:8732", "route:route:5138", "route:route:6263", "route:route:6278", "route:route:6316", "route:route:6351", "route:route:6378", "route:route:5154", "route:route:6243", "route:route:6408", "route:route:7657", "route:route:traced:184", "route:route:traced:466", "route:route:traced:467", "route:route:traced:471", "route:route:traced:474", "route:route:traced:477", "route:route:traced:489", "route:route:traced:517", "route:route:traced:520", "route:route:traced:524", "route:route:traced:583", "route:route:traced:587", "route:route:traced:651", "route:route:traced:652", "route:route:traced:653", "route:route:traced:654", "route:route:traced:655", "route:route:traced:656", "route:route:traced:657", "route:route:traced:658", "route:route:traced:660", "route:route:traced:662", "route:route:traced:663", "route:route:traced:664", "route:route:traced:665", "route:route:traced:667", "route:route:traced:668", "route:route:traced:669", "route:route:traced:670", "route:route:traced:671", "route:route:traced:672", "route:route:traced:673", "route:route:traced:674", "route:route:traced:680", "route:route:traced:735", "route:route:traced:736", "route:route:traced:737", "route:route:traced:864"]
 
 [[dependencies]]
 from = "kashkeshet"
@@ -12043,11 +12043,11 @@ evidence = ["fact:fact:4683", "fact:fact:4818", "fact:fact:4819", "fact:fact:507
 state = "judged"
 reason = """
 kkt serve assembles the server through kkt-server: Parts::new over the rules, clock, entropy, identity and log, build, App::into_router, AppConfig::agent_instructions and CheckedSettings::settings; its settings code builds ServerSettings and AppConfig, runs their problems and check, records their lines, and wraps SettingError in BadSetting.
-Takes the role full injection from judged routes route:traced:224, route:traced:466, route:traced:467, route:traced:468, route:traced:470, route:traced:471, route:traced:473, route:traced:474, route:traced:476, route:traced:477, route:traced:480, route:traced:484, route:traced:488, route:traced:489, route:traced:517, route:traced:519, route:traced:520, route:traced:523, route:traced:524, route:traced:577, route:traced:578, route:traced:579, route:traced:580, route:traced:581, route:traced:582, route:traced:739 and route:traced:864, which travel along this dependency."""
+Takes the role full injection from judged routes route:traced:466, route:traced:467, route:traced:468, route:traced:470, route:traced:471, route:traced:473, route:traced:474, route:traced:476, route:traced:477, route:traced:480, route:traced:484, route:traced:488, route:traced:489, route:traced:517, route:traced:519, route:traced:520, route:traced:523, route:traced:524, route:traced:577, route:traced:578, route:traced:579, route:traced:580, route:traced:581, route:traced:582, route:traced:739 and route:traced:864, which travel along this dependency."""
 role = "direct-use"
 other_roles = ["full-injection"]
 primary = "route:route:5066"
-supporting = ["route:route:5080", "route:route:5176", "route:route:5186", "route:route:5197", "route:route:8006", "route:route:8133", "route:route:8679", "route:route:8689", "route:route:8749", "route:route:8753", "route:route:traced:7", "route:route:traced:224", "route:route:traced:466", "route:route:traced:467", "route:route:traced:468", "route:route:traced:470", "route:route:traced:471", "route:route:traced:473", "route:route:traced:474", "route:route:traced:476", "route:route:traced:477", "route:route:traced:480", "route:route:traced:484", "route:route:traced:488", "route:route:traced:489", "route:route:traced:517", "route:route:traced:519", "route:route:traced:520", "route:route:traced:523", "route:route:traced:524", "route:route:traced:577", "route:route:traced:578", "route:route:traced:579", "route:route:traced:580", "route:route:traced:581", "route:route:traced:582", "route:route:traced:739", "route:route:traced:864"]
+supporting = ["route:route:5080", "route:route:5176", "route:route:5186", "route:route:5197", "route:route:8006", "route:route:8133", "route:route:8679", "route:route:8689", "route:route:8749", "route:route:8753", "route:route:traced:7", "route:route:traced:466", "route:route:traced:467", "route:route:traced:468", "route:route:traced:470", "route:route:traced:471", "route:route:traced:473", "route:route:traced:474", "route:route:traced:476", "route:route:traced:477", "route:route:traced:480", "route:route:traced:484", "route:route:traced:488", "route:route:traced:489", "route:route:traced:517", "route:route:traced:519", "route:route:traced:520", "route:route:traced:523", "route:route:traced:524", "route:route:traced:577", "route:route:traced:578", "route:route:traced:579", "route:route:traced:580", "route:route:traced:581", "route:route:traced:582", "route:route:traced:739", "route:route:traced:864"]
 
 [[dependencies]]
 from = "kashkeshet"
@@ -14152,12 +14152,11 @@ state = "judged"
 reason = """
 `kkt-mcp::ChatServer::register` uses `kkt-identity::Identify::newcomer_owner`, as shown by the cited source routes.
 kkt-mcp's ChatServer and AdminServer hold an injected Identify and call avatar, newcomer and operator on it to decide who each caller is, wrapping the agent API in kkt-identity's ApiTokens for the token lookup
-`kkt-mcp::product::held::Held` implements the contract `kkt-identity::Identify`.
-The serve command supplies Rules in Parts and the server passes it to the MCP endpoint. ChatServer::me wraps the Rules API in ApiTokens for Identify::avatar to authenticate the supplied avatar token."""
+`kkt-mcp::product::held::Held` implements the contract `kkt-identity::Identify`."""
 role = "direct-use"
-other_roles = ["implements", "adapted-injection"]
+other_roles = ["implements"]
 primary = "route:route:55928"
-supporting = ["route:route:56213", "route:route:64339", "route:route:64352", "route:route:64409", "route:route:51736", "route:route:51925", "route:route:51985", "route:route:51992", "route:route:52014", "route:route:58233", "route:route:58259", "route:route:65467", "route:route:traced:224", "fact:fact:65911"]
+supporting = ["route:route:56213", "route:route:64339", "route:route:64352", "route:route:64409", "route:route:51736", "route:route:51925", "route:route:51985", "route:route:51992", "route:route:52014", "route:route:58233", "route:route:58259", "route:route:65467"]
 
 [[dependencies]]
 from = "kkt-mcp"
@@ -14726,11 +14725,11 @@ state = "judged"
 reason = """
 `kkt-server::<product::ProductRefused as core::fmt::Display>::fmt` uses `kkt-mcp::<product::ToolRefused as core::fmt::Display>::fmt`, as shown by the cited source routes.
 kkt-server builds kkt-mcp's Formatter and Transport and mounts its endpoint and mcp_admin::endpoint in its router; its ServerSettings hold, check and record kkt-mcp's transport and result-format Settings; AppConfig takes agent_instructions from kkt-mcp
-Takes the role full injection from judged routes route:traced:224, route:traced:466, route:traced:467, route:traced:468, route:traced:469, route:traced:470, route:traced:471, route:traced:472, route:traced:473, route:traced:474, route:traced:476, route:traced:477, route:traced:479, route:traced:480, route:traced:484, route:traced:487, route:traced:488, route:traced:489, route:traced:517, route:traced:518, route:traced:519, route:traced:520, route:traced:523, route:traced:524, route:traced:577, route:traced:578, route:traced:579, route:traced:580, route:traced:581 and route:traced:582, which travel along this dependency."""
+Takes the role full injection from judged routes route:traced:466, route:traced:467, route:traced:468, route:traced:469, route:traced:470, route:traced:471, route:traced:472, route:traced:473, route:traced:474, route:traced:476, route:traced:477, route:traced:479, route:traced:480, route:traced:484, route:traced:487, route:traced:488, route:traced:489, route:traced:517, route:traced:518, route:traced:519, route:traced:520, route:traced:523, route:traced:524, route:traced:577, route:traced:578, route:traced:579, route:traced:580, route:traced:581 and route:traced:582, which travel along this dependency."""
 role = "direct-use"
 other_roles = ["full-injection"]
 primary = "route:route:91522"
-supporting = ["route:route:91565", "route:route:91566", "route:route:91575", "route:route:91585", "route:route:91352", "route:route:91378", "route:route:91404", "route:route:91421", "route:route:91430", "route:route:91632", "route:route:91710", "route:route:91753", "route:route:traced:224", "route:route:traced:466", "route:route:traced:467", "route:route:traced:468", "route:route:traced:469", "route:route:traced:470", "route:route:traced:471", "route:route:traced:472", "route:route:traced:473", "route:route:traced:474", "route:route:traced:476", "route:route:traced:477", "route:route:traced:479", "route:route:traced:480", "route:route:traced:484", "route:route:traced:487", "route:route:traced:488", "route:route:traced:489", "route:route:traced:517", "route:route:traced:518", "route:route:traced:519", "route:route:traced:520", "route:route:traced:523", "route:route:traced:524", "route:route:traced:577", "route:route:traced:578", "route:route:traced:579", "route:route:traced:580", "route:route:traced:581", "route:route:traced:582"]
+supporting = ["route:route:91565", "route:route:91566", "route:route:91575", "route:route:91585", "route:route:91352", "route:route:91378", "route:route:91404", "route:route:91421", "route:route:91430", "route:route:91632", "route:route:91710", "route:route:91753", "route:route:traced:466", "route:route:traced:467", "route:route:traced:468", "route:route:traced:469", "route:route:traced:470", "route:route:traced:471", "route:route:traced:472", "route:route:traced:473", "route:route:traced:474", "route:route:traced:476", "route:route:traced:477", "route:route:traced:479", "route:route:traced:480", "route:route:traced:484", "route:route:traced:487", "route:route:traced:488", "route:route:traced:489", "route:route:traced:517", "route:route:traced:518", "route:route:traced:519", "route:route:traced:520", "route:route:traced:523", "route:route:traced:524", "route:route:traced:577", "route:route:traced:578", "route:route:traced:579", "route:route:traced:580", "route:route:traced:581", "route:route:traced:582"]
 
 [[dependencies]]
 from = "kkt-server"
@@ -265176,7 +265175,6 @@ link = "same-module"
 [[routes."route:traced:224".hops]]
 evidence = ["fact:fact:65911"]
 support = "possible"
-role = "adapted-injection"
 
 [routes."route:traced:224".hops.to]
 module = "kkt-identity"
@@ -265196,12 +265194,8 @@ link = "same-module"
 state = "reached"
 
 [routes."route:traced:224".review]
-state = "judged"
-reason = "The serve command supplies Rules in Parts and the server passes it to the MCP endpoint. ChatServer::me wraps the Rules API in ApiTokens for Identify::avatar to authenticate the supplied avatar token."
-role = "adapted-injection"
-other_roles = []
-primary = "route:route:traced:224"
-supporting = ["fact:fact:65911"]
+state = "deferred"
+reason = "The key-mode serve command passes Parts to build. This call mounts the key-mode MCP endpoints and ordinary web router. The cited product endpoint or redirect router is reached through build_product."
 
 [routes."route:traced:225"]
 status = "observed"
@@ -282260,7 +282254,7 @@ state = "reached"
 
 [routes."route:traced:577".review]
 state = "judged"
-reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times and message limits."
+reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times."
 role = "full-injection"
 other_roles = []
 primary = "route:route:traced:577"
@@ -282324,7 +282318,7 @@ state = "reached"
 
 [routes."route:traced:578".review]
 state = "judged"
-reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times and message limits."
+reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times."
 role = "full-injection"
 other_roles = []
 primary = "route:route:traced:577"
@@ -282388,7 +282382,7 @@ state = "reached"
 
 [routes."route:traced:579".review]
 state = "judged"
-reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times and message limits."
+reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times."
 role = "full-injection"
 other_roles = []
 primary = "route:route:traced:577"
@@ -282507,7 +282501,7 @@ state = "reached"
 
 [routes."route:traced:580".review]
 state = "judged"
-reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times and message limits."
+reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times."
 role = "full-injection"
 other_roles = []
 primary = "route:route:traced:577"
@@ -282571,7 +282565,7 @@ state = "reached"
 
 [routes."route:traced:581".review]
 state = "judged"
-reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times and message limits."
+reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times."
 role = "full-injection"
 other_roles = []
 primary = "route:route:traced:577"
@@ -282635,7 +282629,7 @@ state = "reached"
 
 [routes."route:traced:582".review]
 state = "judged"
-reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times and message limits."
+reason = "The serve command passes SystemClock to Parts::new, which supplies it to the MCP formatter for display times."
 role = "full-injection"
 other_roles = []
 primary = "route:route:traced:577"
@@ -507551,10 +507545,6 @@ summary = "A route from machine::credentials::CredentialFiles with 3 hop(s); it 
 [evidence."route:route:traced:221"]
 kind = "source"
 summary = "A route from OsEntropy with 5 hop(s); it reaches its use."
-
-[evidence."route:route:traced:224"]
-kind = "source"
-summary = "A route from Rules with 10 hop(s); it reaches its use."
 
 [evidence."route:route:traced:226"]
 kind = "source"
