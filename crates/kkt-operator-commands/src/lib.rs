@@ -56,7 +56,20 @@ pub trait Paths {
 /// The local database chosen by the program, opened only after its path is checked.
 pub trait Databases {
     fn exists(&self, path: &Path) -> bool;
-    fn open(&self, path: &Path) -> Result<kkt_rules::Db, PartError>;
+    /// Opens it, bringing an older version's tables up to date first.
+    fn open(&self, path: &Path) -> Result<kkt_rules::Db, OpenFailure>;
+}
+
+/// Why [`Databases::open`] did not open the database, with the program's own
+/// error.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenFailure {
+    /// Its tables are an older version's, and they cannot be brought up to
+    /// date while another program, such as a running server, has it open.
+    #[error(transparent)]
+    InUse(PartError),
+    #[error(transparent)]
+    Other(PartError),
 }
 
 /// Command output, with standard output and standard error kept separate.

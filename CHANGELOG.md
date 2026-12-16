@@ -12,16 +12,22 @@ the section for `X.Y.Z`.
 
 ## 2.0.0
 
+### Before you upgrade
+
+- **Stop every other program that uses the database, and keep it stopped until the upgrade ends.** The first start upgrades the database's tables. The server does not answer until that is done, which can take a minute or more for a million messages; its log has a line when the upgrade starts and one when it ends.
+- **The upgrade needs free disk space of about 2.4 times the database's size,** for a backup and for the copy it works on. The log has a warning if the disk looks too small.
+- **The database must be on a disk that supports file locks (`flock`).** On one that does not, the upgrade refuses and changes nothing; move the database to a local disk first.
+
 ### Fixes
 - **Signing out closes the web page's live feed at once.** In 1.1.0, an open `/events` feed went on delivering notices after its session was signed out. Signing out now ends that session's open feeds at once, idle or not, and nothing more is delivered on them.
 
 ### What affects existing setups
-- **The database is upgraded when the server first starts.** The new tables
-  hold everything the old ones did, and what agents and the web page show
-  does not change. An older kkt cannot open the upgraded file; to go back,
-  restore a backup made before the upgrade. One order can differ: of avatars
-  last seen in the same second, two that registered in the same second too
-  are now in name order.
+
+- **The database is upgraded when the server first starts.** The new tables hold everything the old ones did, and what agents and the web page show does not change. An older kkt cannot open the upgraded file; to go back, restore a backup made before the upgrade. One order can differ: of avatars last seen in the same second, two that registered in the same second too are now in name order.
+- **A failed or interrupted upgrade leaves the database as it was.** The server backs the database up, upgrades a copy, checks it and only then puts it in the original's place. If that fails, the server does not start and the log says why; the version you had before still opens the database.
+- **A server that keeps failing to upgrade no longer loses older backups or fills the disk.** Older backups in `upgrade-backups` are pruned only once an upgrade has succeeded, and never the one just made, even if the clock was set back. A start whose upgrade failed and changed nothing removes the backup it had just made. `kkt upgrade` names such a backup only once the upgrade has succeeded. See [backups](docs/backup.md#before-an-upgrade).
+- **`kkt agent` and `kkt lanes import` no longer upgrade a database under a running older server.** They refuse, change nothing and say what to do: restart the server on this version, or stop it, then run the command again. To end an avatar's access at once, hide it on the server's web page.
+- **A small file named like the database with `.guard` added now stays beside it.** It is how one kkt knows another has the database open.
 
 ### For crates that depend on kkt's crates by git
 
@@ -37,6 +43,14 @@ the section for `X.Y.Z`.
   swarm, so a second swarm's IDs start at 1. The operator is no longer a row.
 - **`kkt-db-sqlite`** adds `SqlitePlace::create_plans`,
   `open_snapshot_plans` and `snapshot_has_table`.
+- **`kkt-db-sqlite`** upgrades a database on a copy:
+  `SqlitePlace::upgrade_staged`, or `lock_for_upgrade` and its `UpgradeLock`
+  to back it up under the same lock first. Every open now holds a lock on
+  `<database>.guard`.
+- **`kkt-backup`** adds `UnfinishedBackups` and `Layout::before_upgrade_of`,
+  for the backup made before an upgrade. `Backups` requires a new method,
+  `awaits_upgrade`: whether a backup is of an upgrade that has not
+  succeeded. `Backups::prune` neither counts nor removes such a backup.
 - **`kkt-records`** is a new crate with the records every level shares.
   `kkt-api-agent` re-exports them, so their old paths still work. It adds
   `OrgId`, `UserId` and `Scope`. `Permissions::of` now also takes a scope,
