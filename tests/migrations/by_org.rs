@@ -121,10 +121,13 @@ async fn fixture_in(place: &dyn CheckedPlace) -> Arc<dyn Backend> {
     db
 }
 
+/// An old table, its replacement, and what to read from each.
+type Same = (&'static str, &'static str, Vec<(Operand, Operand)>);
+
 /// Each old table's rows, as these operands, and the operands that must say
 /// the same in the new one: an avatar or a lane by its name, reached
 /// through its ID. The operator, who is no avatar, has no name there.
-fn the_same() -> Vec<(&'static str, &'static str, Vec<(Operand, Operand)>)> {
+fn the_same() -> Vec<Same> {
     let kept = |names: &[&'static str]| names.iter().map(|&n| (col(n), col(n))).collect::<Vec<_>>();
     let and = |mut kept: Vec<_>, more: Vec<_>| {
         kept.extend(more);
