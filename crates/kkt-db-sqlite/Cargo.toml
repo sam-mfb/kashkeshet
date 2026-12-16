@@ -15,6 +15,7 @@ rusqlite.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }
 kkt-db = { path = "../kkt-db", features = ["testing"] }
 kkt-scratch = { path = "../kkt-scratch" }
 # The differential tests: SQLite's own word splitting (FTS5) against the
