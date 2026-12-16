@@ -9,3 +9,4 @@ publish = false
 
 [dependencies]
 thiserror.workspace = true
+url.workspace = true

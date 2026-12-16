@@ -1416,6 +1416,7 @@ name = "kkt-hosts"
 version = "1.1.0"
 dependencies = [
  "thiserror",
+ "url",
 ]
 
 [[package]]
