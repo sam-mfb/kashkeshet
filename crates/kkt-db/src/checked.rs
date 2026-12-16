@@ -3,18 +3,29 @@
 
 use crate::{Connection, Count, DbError, Evolve, Group, Row, Schema, Select, Step, Upgrade};
 
+mod plans;
+mod schema;
+
+pub use plans::{migrate_plans, pending_plans};
+pub use schema::Replacement;
+
 #[derive(Clone, Debug)]
 pub struct Pair {
     pub old: &'static str,
     pub new: &'static str,
+    /// Fills the replacement. When carrying the key counter, an insert
+    /// into this replacement may give the old row's key explicitly. It
+    /// must be positive, unique, and no higher than `Connection::last_key`.
     pub copy: fn(&Connection) -> Result<(), DbError>,
+    /// Confirms the replacement after every copy and backend check, while
+    /// both tables are still readable. Returning an error rolls back.
     pub check: fn(&ReadOnly) -> Result<(), DbError>,
     /// Preserve the high water mark even if the last row was deleted.
     pub carry_key: bool,
 }
 
 /// Applied to newly created tables before copying rows.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CheckedStep {
     AddUnique {
@@ -22,6 +33,7 @@ pub enum CheckedStep {
         columns: Vec<&'static str>,
     },
     /// Each local column must agree with its counterpart in the referenced row.
+    /// `reference` names the local column that contains the reference.
     AddMatching {
         table: &'static str,
         reference: &'static str,
@@ -71,24 +83,39 @@ impl Plan {
 }
 
 /// The check sees uncommitted rows but has no write operations.
-pub struct ReadOnly<'a>(&'a Connection<'a>);
+pub struct ReadOnly<'a> {
+    connection: &'a Connection<'a>,
+    last_key: Option<i64>,
+}
 
 impl<'a> ReadOnly<'a> {
     pub fn new(connection: &'a Connection<'a>) -> Self {
-        Self(connection)
+        Self {
+            connection,
+            last_key: None,
+        }
     }
+    /// The old table's high-water mark in a check that carries its counter.
+    pub fn last_key(&self) -> Result<i64, DbError> {
+        self.last_key.ok_or_else(no_last_key)
+    }
+
     pub fn select(&self, select: &Select) -> Result<Vec<Row>, DbError> {
-        self.0.select(select)
+        self.connection.select(select)
     }
     pub fn first(&self, select: &Select) -> Result<Option<Row>, DbError> {
-        self.0.first(select)
+        self.connection.first(select)
     }
     pub fn count(&self, count: &Count) -> Result<i64, DbError> {
-        self.0.count(count)
+        self.connection.count(count)
     }
     pub fn group(&self, group: &Group) -> Result<Vec<Row>, DbError> {
-        self.0.group(group)
+        self.connection.group(group)
     }
+}
+
+pub(crate) fn no_last_key() -> DbError {
+    DbError::Schema("last_key requires a replacement carrying its key counter".into())
 }
 
 pub trait EvolveChecked: Evolve {
@@ -105,7 +132,13 @@ pub trait EvolveChecked: Evolve {
         after: &Schema,
         migration: &CheckedMigration,
     ) -> Result<(), DbError>;
+    /// Reports the upgrades the plans would make, without applying them.
+    /// An ordinary `Evolve::pending` call with an older set refuses a file
+    /// already upgraded to a newer plan version.
     fn pending_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError>;
+
+    /// Brings the database to the plans' latest versions and reports the
+    /// upgrades it applied. Each migration uses its own transaction.
     fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError>;
 }
 

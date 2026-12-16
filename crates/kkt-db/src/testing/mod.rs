@@ -4,28 +4,55 @@
 //! [`FaultyBackend`], which wraps a backend and makes a change fail on
 //! purpose.
 
+mod checked;
 mod conformance;
 #[cfg(test)]
 mod differential;
 mod fast;
 mod memory;
 
+pub use checked::{CheckedPlace, conformance_checked};
 pub use conformance::{Place, conformance};
 pub use fast::FastPlace;
 pub use memory::MemoryPlace;
 
 use crate::search::{Found, Reindex, Terms};
 use crate::{
-    Backend, BackendConnection, Count, DbError, Delete, Done, Group, Insert, Row, Select, Update,
-    Work,
+    Backend, BackendConnection, Count, DbError, Delete, Done, Group, Insert, Pair, Row, Select,
+    Update, Work,
 };
 use std::sync::{Arc, Mutex};
+
+fn counter_not_carried(pair: &Pair) -> DbError {
+    DbError::Backend(format!(
+        "{} did not carry {}'s key counter",
+        pair.new, pair.old
+    ))
+}
 
 /// The tables whose next change fails, shared by a backend's clones.
 #[derive(Clone, Default)]
 struct Faults(Arc<Mutex<Vec<&'static str>>>);
 
+fn drop_failure(table: &str) -> DbError {
+    DbError::Backend(format!("dropping {table} failed on purpose"))
+}
+
 impl Faults {
+    fn schedule(&self, table: &'static str) {
+        if let Ok(mut tables) = self.0.lock() {
+            tables.push(table);
+        }
+    }
+
+    fn dropping(&self, table: &str) -> Result<(), DbError> {
+        if self.take(table) {
+            Err(drop_failure(table))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether a change to `table` fails now; if so, only this once.
     fn take(&self, table: &str) -> bool {
         let Ok(mut tables) = self.0.lock() else {
@@ -61,9 +88,7 @@ impl FaultyBackend {
     /// write through this backend or its clones, fail with
     /// [`DbError::Backend`], as if the database had failed.
     pub fn fail_next_change_to(&self, table: &'static str) {
-        if let Ok(mut tables) = self.faults.0.lock() {
-            tables.push(table);
-        }
+        self.faults.schedule(table);
     }
 
     fn wrap(&self, work: Work) -> Work {
@@ -152,6 +177,16 @@ impl BackendConnection for Faulty<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_memory_database_keeps_the_checked_contract() {
+        conformance_checked(|| Box::new(MemoryPlace::new())).await;
+    }
+
+    #[tokio::test]
+    async fn the_fast_database_keeps_the_checked_contract() {
+        conformance_checked(|| Box::new(FastPlace::new().expect("a fast database"))).await;
+    }
 
     #[tokio::test]
     async fn the_memory_database_keeps_the_contract() {

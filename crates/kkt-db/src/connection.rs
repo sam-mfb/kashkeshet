@@ -120,7 +120,17 @@ impl<'a> Connection<'a> {
             .collect())
     }
 
+    /// The high-water mark of the old table in this replacement callback.
+    /// Refused outside a pair that carries its increasing key counter.
+    pub fn last_key(&self) -> Result<i64, DbError> {
+        self.schema
+            .old_counter()
+            .ok_or_else(crate::checked::no_last_key)
+    }
+
     /// Adds the row. Returns its increasing key if the table has one.
+    /// During a copy that carries a key counter, the replacement's key may
+    /// be given explicitly, up to the old table's high-water mark.
     pub fn insert(&self, insert: &Insert) -> Result<Option<i64>, DbError> {
         self.backend.insert(insert, &self.added(insert))
     }
