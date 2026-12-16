@@ -6014,6 +6014,23 @@ async fn an_operator_is_refused_what_is_beyond_its_scope_and_nothing_else() {
     }
 }
 
+/// It is not one of [`every_operation`], as this database no longer has the
+/// table it reads: the refusal must come before the database is asked.
+#[tokio::test]
+async fn the_highest_message_id_before_orgs_needs_a_reach_of_the_server() {
+    let w = world().await;
+    let elsewhere = Some(SwarmId::new("sw_other"));
+    for (scope, swarm, expected) in [
+        (Scope::Swarm, None, Code::Unauthenticated),
+        (Scope::Org, None, Code::Unauthenticated),
+        (Scope::Server, elsewhere, Code::NotFound),
+    ] {
+        let operator = reaching(scope, swarm);
+        let answer = w.operator.highest_message_id_before_orgs(&operator).await;
+        assert_eq!(code(answer), expected, "{scope:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_operator_bound_to_another_swarm_finds_nothing_and_changes_nothing() {
     let (w, room, handle) = world_to_operate().await;

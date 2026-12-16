@@ -1152,6 +1152,37 @@ async fn nothing_is_tied_to_another_org() {
         w.set_owner(&s, "ch_open", Some("away"))
     })
     .await;
+    let s = home.clone();
+    refused_as_outside(&db, "another org's avatar as a note's editor", move |w| {
+        let edit = NoteEditRecord {
+            text: "hello".into(),
+            editor: "away".into(),
+            at: T.into(),
+            run_id: WORLD_RUN,
+        };
+        w.set_note(&s, "ch_open", &edit)
+    })
+    .await;
+    let s = home.clone();
+    let lane = db
+        .write(move |w| {
+            let org = OrgId::new("org_other");
+            w.insert_lane(&org, "their-lane", T, WORLD_RUN)?;
+            let taken = TakenLaneRecord {
+                lane: "their-lane".into(),
+                version: 1,
+                taken_at: T.into(),
+                run_id: WORLD_RUN,
+            };
+            // The store's own refusal, before the database is asked.
+            Ok::<_, StoreError>(w.set_agent_lane(&s, "a", Some(&taken)))
+        })
+        .await
+        .expect("a lane of the other org");
+    assert!(
+        matches!(&lane, Err(StoreError::Database(m)) if m == "no lane their-lane in org org_main"),
+        "{lane:?}"
+    );
     for (swarm, user) in [
         (&home, "user_other"),
         (&other, "user_main"),

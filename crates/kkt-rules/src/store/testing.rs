@@ -766,6 +766,19 @@ fn changes_aimed_across(
             .map(|_| ()),
     )?;
     refused(
+        "a note by another swarm's avatar",
+        store.set_note(
+            s,
+            mine_channel,
+            &NoteEditRecord {
+                text: "across".into(),
+                editor: away_agent.clone(),
+                at: AT.into(),
+                run_id,
+            },
+        ),
+    )?;
+    refused(
         "memory for another swarm's avatar",
         store.save_memory_entry(
             s,
