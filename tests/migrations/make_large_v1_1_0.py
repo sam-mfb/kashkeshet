@@ -415,8 +415,16 @@ def check_destinations(output: Path, summary_json: Path | None, force: bool) -> 
                     f"--summary-json ({summary_json}) must not alias output or its SQLite sidecars ({db_target})"
                 )
 
+    for sidecar in sqlite_sidecars(output):
+        if os.path.lexists(sidecar):
+            raise SystemExit(
+                f"refusing destination SQLite sidecar {sidecar}; "
+                "checkpoint or close the existing database so no -wal, -shm or -journal file is present"
+            )
+
     if not force:
-        for target in all_targets:
+        replaceable = (output, summary_json) if summary_json is not None else (output,)
+        for target in replaceable:
             if os.path.lexists(target):
                 raise SystemExit(f"{target} already exists; pass --force to replace it")
 
@@ -987,7 +995,7 @@ def main() -> None:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite existing output, SQLite sidecars and summary file if present.",
+        help="Overwrite existing output database and summary file if present (destination SQLite sidecars are always refused).",
     )
     args = parser.parse_args()
 
@@ -1186,20 +1194,15 @@ def main() -> None:
         }
         summary_text = json.dumps(summary, indent=2) + "\n"
 
-        # Re-check destinations immediately before publication and publish without clobbering
-        # unless `--force` was explicitly requested.
+        # Re-check destinations immediately before publication (always refusing any
+        # destination SQLite sidecar) and publish without clobbering unless `--force`
+        # was explicitly requested.
         check_destinations(output, args.summary_json, args.force)
         if args.force:
-            for sidecar in sqlite_sidecars(output):
-                if os.path.lexists(sidecar):
-                    sidecar.unlink()
             os.replace(staged_db, output)
             if args.summary_json is not None:
                 write_text_destination(args.summary_json, summary_text, force=True)
         else:
-            for sidecar in sqlite_sidecars(output):
-                if os.path.lexists(sidecar):
-                    raise SystemExit(f"{sidecar} already exists; pass --force to replace it")
             if args.summary_json is not None:
                 write_text_destination(args.summary_json, summary_text, force=False)
             try:
