@@ -29,7 +29,7 @@ use kkt_identity_keymode::KeyMode;
 use kkt_keys::AccessKey;
 use kkt_keys::{KeyFiles as _, KeyText, SelectedKeys};
 use kkt_keys_os::OsKeyFiles;
-use kkt_log::Level;
+use kkt_log::{Level, Log};
 use kkt_provenance::{Build, RunSettings, ServerRun};
 use kkt_rules::Db;
 use kkt_server::{self as app, AppConfig, Parts, ServerSettings};
@@ -384,9 +384,17 @@ fn open(path: &Path) -> Result<Db, String> {
     let unopened = |e| format!("could not open {}: {e}", path.display());
     let pending = place.pending_plans(&plans).map_err(unopened)?;
     if pending.iter().any(|upgrade| upgrade.from > 0) {
-        place
+        let not_kept = place
             .upgrade_staged(|copy| copy.migrate_plans(&plans).map(drop))
             .map_err(|e| format!("could not upgrade {}: {e}", path.display()))?;
+        for attribute in not_kept {
+            kkt_log_tracing::TracingLog.record(
+                Level::Warn,
+                module_path!(),
+                format_args!("{attribute}"),
+                &[],
+            );
+        }
     }
     place
         .migrate_plans(&plans)

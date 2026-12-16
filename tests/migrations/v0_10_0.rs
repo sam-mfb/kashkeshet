@@ -813,6 +813,23 @@ async fn a_new_database_has_the_one_swarm_and_new_rows_join_it() {
     );
 }
 
+#[test]
+fn opening_without_an_upgrade_refuses_a_0_10_0_database() {
+    let dir = temp_dir("v0_10_0-open-only");
+    let path = dir.join("v0_10_0.db");
+    make(&path);
+    let before = std::fs::read(&path).expect("read the database");
+
+    let error = kashkeshet::machine::database::open(&path)
+        .err()
+        .expect("adoption requires a backup and upgrade");
+    assert!(
+        error.to_string().contains("needs a plan migration"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).expect("read the database"), before);
+}
+
 /// A 0.10.0 database with something kkt does not declare, a table or a
 /// column, or a reference to no row, is refused, unchanged: adopting keeps
 /// nothing it cannot account for.

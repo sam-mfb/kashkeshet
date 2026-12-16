@@ -33,7 +33,10 @@ impl Report {
     fn log(self, level: Level, said: Arguments<'_>) {
         match self {
             Self::Server => TracingLog.record(level, module_path!(), said, &[]),
-            Self::Command => Terminal.errors(format_args!("{said}\n")),
+            Self::Command => {
+                // A diagnostic write must never interrupt the upgrade.
+                let _ = Terminal.try_errors(format_args!("{said}\n"));
+            }
         }
     }
 
@@ -215,8 +218,12 @@ async fn upgrade(
             pending.from, pending.to
         ),
     );
-    if let Err(source) = locked.upgrade() {
-        return Err(failed(own, pending, source, report).await);
+    let not_kept = match locked.upgrade() {
+        Ok(not_kept) => not_kept,
+        Err(source) => return Err(failed(own, pending, source, report).await),
+    };
+    for attribute in not_kept {
+        report.log(Level::Warn, format_args!("{attribute}"));
     }
     report.log(
         Level::Info,

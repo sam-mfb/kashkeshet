@@ -563,7 +563,9 @@ pub fn upgrade_at(
     work: impl FnOnce(&Path) -> Result<(), DbError>,
     at: &mut dyn FnMut(Point) -> Result<(), StepError>,
 ) -> Result<(), UpgradeError> {
-    super::super::upgrade_at(&lock(db, locking)?, work, at)
+    let not_kept = super::super::upgrade_at(&lock(db, locking)?, work, at)?;
+    assert!(not_kept.is_empty(), "{not_kept:?}");
+    Ok(())
 }
 
 /// What a child does, as its environment says; nothing in a test run that

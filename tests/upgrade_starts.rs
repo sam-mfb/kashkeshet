@@ -740,6 +740,77 @@ fn assert_upgrade_notice(out: &std::process::Output) {
     );
 }
 
+async fn list_with_unwritable_upgrade_notices(test: &str, stderr: std::process::Stdio) {
+    let install = Install::new(test);
+    let agent = install.agent();
+    let list = || {
+        let mut command = install.command(Path::new(KKT));
+        command.args(["agent", "list", "--db"]).arg(&install.db);
+        command
+    };
+    let child = list()
+        .stdout(std::process::Stdio::piped())
+        .stderr(stderr)
+        .spawn()
+        .expect("run kkt with the test stderr");
+    let out = within(child.wait_with_output())
+        .await
+        .expect("wait for kkt");
+    assert!(
+        out.status.success(),
+        "listing the agents failed with status {}",
+        out.status
+    );
+    let actual = passed(&out);
+    assert!(
+        actual.lines().any(|line| line.starts_with(&agent)),
+        "{actual}"
+    );
+    assert_eq!(actual, passed(&output(&mut list()).await));
+    assert_eq!(install.messages(), 27);
+    assert_eq!(install.names(|_| true).len(), 1);
+    assert!(install.completed_backup().is_file());
+}
+
+#[tokio::test]
+async fn local_upgrade_completes_when_the_stderr_pipe_is_closed() {
+    let (reader, writer) = std::io::pipe().expect("stderr pipe");
+    drop(reader);
+    list_with_unwritable_upgrade_notices("closed-stderr", writer.into()).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_upgrade_completes_when_stderr_returns_an_error() {
+    let full = std::fs::File::options()
+        .write(true)
+        .open("/dev/full")
+        .expect("a device that fails every write");
+    list_with_unwritable_upgrade_notices("full-stderr", full.into()).await;
+}
+
+#[tokio::test]
+async fn agent_list_on_a_current_database_ignores_a_missing_config_with_explicit_db() {
+    let install = Install::new("current-without-config");
+    install.serves(Path::new(KKT), &install.db).await;
+    let before = everything(&install.folder());
+    let list = || {
+        let mut command = install.command(Path::new(KKT));
+        command.args(["agent", "list", "--db"]).arg(&install.db);
+        command
+    };
+    let expected = output(&mut list()).await;
+    let actual = output(
+        list()
+            .arg("--config")
+            .arg(install.home.join("missing.toml")),
+    )
+    .await;
+    assert_eq!(passed(&actual), passed(&expected));
+    assert!(actual.stderr.is_empty(), "{actual:?}");
+    assert_eq!(everything(&install.folder()), before);
+}
+
 #[tokio::test]
 async fn local_commands_keep_1_1_0_backups_and_stdout() {
     let old = std::env::var_os(OLD_KKT).map(PathBuf::from);

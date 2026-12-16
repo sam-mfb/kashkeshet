@@ -5,7 +5,9 @@
 pub mod upgrade;
 
 use kkt_db::{DbError, Upgrade};
-use kkt_db_sqlite::{Options, SqlitePlace, UpgradeError, UpgradeLock, copy_database};
+use kkt_db_sqlite::{
+    AttributeNotKept, Options, SqlitePlace, UpgradeError, UpgradeLock, copy_database,
+};
 use kkt_rules::Db;
 use std::path::{Path, PathBuf};
 
@@ -132,8 +134,8 @@ impl Locked {
     }
 
     /// Brings the tables up to date on a copy, which then takes the file's
-    /// place.
-    pub fn upgrade(&self) -> Result<(), UpgradeError> {
+    /// place. Returns the extended attributes the new file does not have.
+    pub fn upgrade(&self) -> Result<Vec<AttributeNotKept>, UpgradeError> {
         self.lock
             .upgrade(|copy| copy.migrate_plans(&[kkt_rules::plan()]).map(drop))
     }

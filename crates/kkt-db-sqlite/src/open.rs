@@ -5,7 +5,7 @@ use crate::Options;
 use crate::adopt::{adopt, adopt_steps};
 use crate::conn::{SqliteConnection, db_error, index_words};
 use crate::guard::{Guard, IfMissing, Locking};
-use crate::staged::{self, UpgradeError};
+use crate::staged::{self, AttributeNotKept, UpgradeError};
 use crate::{MANAGED, ddl, replacement, sql};
 use kkt_db::Legacy;
 use kkt_db::{
@@ -608,10 +608,13 @@ impl UpgradeLock {
     /// left it: as it was, after one that did not change it, and upgraded,
     /// after one that succeeded, where migrations already made are not made
     /// again.
+    ///
+    /// Returns the extended attributes the new file does not have, for the
+    /// caller to report.
     pub fn upgrade(
         &self,
         upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,
-    ) -> Result<(), UpgradeError> {
+    ) -> Result<Vec<AttributeNotKept>, UpgradeError> {
         staged::upgrade(&self.locked, |copy| upgrade(&self.place.at(copy)))
     }
 }
@@ -757,13 +760,15 @@ impl SqlitePlace {
     /// none, it is refused before anything is written, though the database
     /// still opens as usual.
     ///
-    /// The new file has the old one's owner and permissions. The folder
-    /// needs room for a second copy of the database and for what upgrading
-    /// it adds.
+    /// The new file has the old one's owner, permissions and access list
+    /// (ACL), or the upgrade is refused. It has the old one's other extended
+    /// attributes too, on Linux, but for those returned. The folder needs
+    /// room for a second copy of the database and for what upgrading it
+    /// adds.
     pub fn upgrade_staged(
         &self,
         upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,
-    ) -> Result<(), UpgradeError> {
+    ) -> Result<Vec<AttributeNotKept>, UpgradeError> {
         self.lock_for_upgrade()?.upgrade(upgrade)
     }
 
