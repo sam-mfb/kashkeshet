@@ -5,7 +5,7 @@ use crate::search::{Excerpt, Search};
 use crate::{
     Backend, BackendExt, CheckedMigration, CheckedStep, Column, Condition, Connection,
     ConstraintKind, Count, DbError, Delete, Evolve, EvolveChecked, Insert, Migration, Pair, Plan,
-    ReadOnly, Schema, Select, Set, Sort, Step, Table, Update, Upgrade, col,
+    ReadOnly, Schema, Select, Set, Sort, Step, Table, Update, Upgrade, Value, col,
 };
 use std::sync::Arc;
 
@@ -29,6 +29,7 @@ pub async fn conformance_checked(make: impl Fn() -> Box<dyn CheckedPlace>) {
         empty_replacement(make(), initial).await;
     }
     checked_constraints(make()).await;
+    matching_changes(make()).await;
     constraint_copy_failure(make(), ConstraintKind::Unique).await;
     constraint_copy_failure(make(), ConstraintKind::Reference).await;
     check_failure(make()).await;
@@ -497,6 +498,109 @@ async fn checked_constraints(place: Box<dyn CheckedPlace>) {
             );
         }
         assert_eq!(c.count(&count("new_entries"))?, 5);
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+}
+
+/// Every way a change can leave a row at odds with the row it refers to is
+/// refused: the row's own change, alone or among rows that still agree, a
+/// change to the row it refers to, and either in a table that refers to
+/// itself.
+async fn matching_changes(place: Box<dyn CheckedPlace>) {
+    let labelled = |name, references| {
+        Table::new(
+            name,
+            vec![
+                Column::int("id"),
+                Column::int("owner").nullable().references(references, "id"),
+                Column::text("label"),
+            ],
+            vec!["id"],
+        )
+    };
+    let matching = |table| CheckedStep::AddMatching {
+        table,
+        reference: "owner",
+        columns: vec![("label", "label")],
+    };
+    let db = place
+        .open_plans(&[Plan {
+            name: "matched",
+            migrations: vec![Migration::Checked(CheckedMigration {
+                steps: vec![
+                    Step::AddTable(labelled("tree", "tree")),
+                    Step::AddTable(labelled("leaves", "tree")),
+                ],
+                checked: vec![matching("tree"), matching("leaves")],
+                pairs: vec![],
+            })],
+        }])
+        .unwrap();
+    let row = |table, id: i64, owner: Option<i64>, label: &str| {
+        Insert::new(table)
+            .value("id", id)
+            .value("owner", owner)
+            .value("label", label)
+    };
+    BackendExt::write(&*db, move |c| {
+        c.insert(&row("tree", 1, None, "blue"))?;
+        c.insert(&row("tree", 2, Some(1), "blue"))?;
+        c.insert(&row("tree", 3, None, "green"))?;
+        c.insert(&row("leaves", 1, Some(3), "green"))?;
+        c.insert(&row("leaves", 2, None, "red"))?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    let id = |id: i64| Condition::Eq(col("id"), id.into());
+    let relabel = |table, rows| Update::new(table, rows).set("label", "red");
+    for (what, table, change) in [
+        ("a row's own label", "leaves", relabel("leaves", id(1))),
+        (
+            "one row among others",
+            "leaves",
+            relabel("leaves", Condition::True),
+        ),
+        (
+            "the row it refers to",
+            "leaves",
+            Update::new("leaves", id(2)).set("owner", 3),
+        ),
+        (
+            "the label of a row referred to",
+            "leaves",
+            relabel("tree", id(3)),
+        ),
+        (
+            "a row's own, in its own table",
+            "tree",
+            relabel("tree", id(2)),
+        ),
+        (
+            "the label of a row its own table refers to",
+            "tree",
+            relabel("tree", id(1)),
+        ),
+    ] {
+        let refused = BackendExt::write(&*db, move |c| c.update(&change).map(drop)).await;
+        assert_eq!(
+            refused,
+            Err(DbError::Constraint {
+                table: table.into(),
+                column: Some("owner".into()),
+                kind: ConstraintKind::Reference,
+            }),
+            "{what}"
+        );
+    }
+    // A change that leaves every row in agreement is allowed.
+    BackendExt::write(&*db, move |c| {
+        c.update(&relabel("leaves", id(2)))?;
+        c.update(&Update::new("leaves", id(1)).set("owner", Value::Null))?;
+        c.update(&relabel("tree", id(3)))?;
         Ok::<_, DbError>(())
     })
     .await
