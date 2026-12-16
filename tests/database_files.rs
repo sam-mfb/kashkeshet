@@ -117,7 +117,7 @@ async fn copies_taken_during_writes_are_whole_and_consistent() {
         // Each message was its own transaction, so a consistent copy holds
         // the first n and nothing else.
         let (count, highest): (i64, Option<i64>) = conn
-            .query_row("SELECT count(*), max(id) FROM messages", [], |r| {
+            .query_row("SELECT count(*), max(number) FROM messages_v2", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .expect("count");

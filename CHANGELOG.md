@@ -15,6 +15,14 @@ the section for `X.Y.Z`.
 ### Fixes
 - **Signing out closes the web page's live feed at once.** In 1.1.0, an open `/events` feed went on delivering notices after its session was signed out. Signing out now ends that session's open feeds at once, idle or not, and nothing more is delivered on them.
 
+### What affects existing setups
+- **The database is upgraded when the server first starts.** The new tables
+  hold everything the old ones did, and what agents and the web page show
+  does not change. An older kkt cannot open the upgraded file; to go back,
+  restore a backup made before the upgrade. One order can differ: of avatars
+  last seen in the same second, two that registered in the same second too
+  are now in name order.
+
 ### For crates that depend on kkt's crates by git
 
 - **`kkt-db`** adds `Connection::search_in` for a checked migration's
@@ -22,6 +30,13 @@ the section for `X.Y.Z`.
   `search_partition`. A backend without partitioned search returns
   `DbError::Schema` from that method. Declared table names beginning
   with `kkt_fts_` are reserved in every ASCII case.
+- **`kkt-rules`** keeps its data in the tables of its version 3. Open its
+  database with `kkt_rules::plan()` through `open_plans`, `migrate_plans` or
+  `create_plans`; a database opened with the ordinary sets stays at version
+  2, which the rules can no longer read. A message's ID is its number in its
+  swarm, so a second swarm's IDs start at 1. The operator is no longer a row.
+- **`kkt-db-sqlite`** adds `SqlitePlace::create_plans`,
+  `open_snapshot_plans` and `snapshot_has_table`.
 - **`kkt-records`** is a new crate with the records every level shares.
   `kkt-api-agent` re-exports them, so their old paths still work. It adds
   `OrgId`, `UserId` and `Scope`. `Permissions::of` now also takes a scope,

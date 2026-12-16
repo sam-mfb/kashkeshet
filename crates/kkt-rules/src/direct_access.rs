@@ -58,12 +58,23 @@ impl DirectAccess {
 
     /// The highest message ID in the whole database, across every swarm,
     /// if it has any messages: for a backup's about file, since a backup
-    /// is of the whole database and message IDs are unique across the
-    /// server. Needs Read.
+    /// is of the whole database. With several swarms, whose messages are each
+    /// numbered from 1, it is the highest of the keys that count them all.
+    /// Needs Read.
     pub async fn highest_message_id(&self, operator: &Operator) -> Result<Option<i64>> {
         self.may(operator, Permission::Read, Scope::Server)?;
         self.db
             .read(|store, _swarm| Ok(store.highest_message_id()?))
+            .await
+    }
+
+    /// As [`DirectAccess::highest_message_id`], in a database without
+    /// [`MESSAGES_BY_ORG`](crate::MESSAGES_BY_ORG), such as the backup made
+    /// before an upgrade.
+    pub async fn highest_message_id_before_orgs(&self, operator: &Operator) -> Result<Option<i64>> {
+        self.may(operator, Permission::Read, Scope::Server)?;
+        self.db
+            .read(|store, _swarm| Ok(store.highest_message_id_before_orgs()?))
             .await
     }
 

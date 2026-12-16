@@ -13,6 +13,8 @@ use kkt_db::{
     Plan, Schema, Set, Step, Upgrade, Work,
 };
 use rusqlite::{Connection, TransactionBehavior};
+#[cfg(any(test, feature = "testing"))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -650,6 +652,15 @@ impl SqlitePlace {
         )
     }
 
+    /// As [`SqlitePlace::create`], with checked migration plans.
+    pub fn create_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, CreateError> {
+        if self.path.exists() {
+            return Err(CreateError::Exists);
+        }
+        self.migrate_plans(plans).map_err(CreateError::Open)?;
+        self.open_plans(plans).map_err(CreateError::Open)
+    }
+
     /// Upgrades the file on a copy, which then takes its place: for an
     /// upgrade that drops or rebuilds tables, so that nothing short of a
     /// whole, checked upgrade ever reaches the original. `upgrade` is given
@@ -812,6 +823,16 @@ impl SqlitePlace {
     /// a column absent from the copy fails at read time. It uses the guard as
     /// [`SqlitePlace::open_read_only`] does.
     pub fn open_snapshot(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
+        self.snapshot(Schema::latest(sets)?)
+    }
+
+    /// As [`SqlitePlace::open_snapshot`], with the tables and columns of
+    /// `plans` at their latest versions.
+    pub fn open_snapshot_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        self.snapshot(Schema::latest_plans(plans)?)
+    }
+
+    fn snapshot(&self, schema: Schema) -> Result<Arc<dyn Backend>, DbError> {
         let guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
         let conn = immutable(&self.path)?;
         conn.busy_timeout(Duration::ZERO).map_err(failed)?;
@@ -819,9 +840,21 @@ impl SqlitePlace {
             writer: Arc::new(Mutex::new(conn)),
             readers: Vec::new(),
             next_reader: AtomicUsize::new(0),
-            schema: Schema::latest(sets)?,
+            schema,
             _guard: guard,
         }))))
+    }
+
+    /// Whether a finished, immutable copy has `table`, so a caller can tell
+    /// which of a product's tables to read. It asks the file alone, whatever
+    /// version it is at and whether or not it could be upgraded. SQLite
+    /// creates no file beside it.
+    pub fn snapshot_has_table(&self, table: &str) -> Result<bool, DbError> {
+        // Declared first, so dropped after the connection.
+        let _guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
+        let conn = immutable(&self.path)?;
+        conn.busy_timeout(Duration::ZERO).map_err(failed)?;
+        conn.table_exists(None::<&str>, table).map_err(failed)
     }
 
     /// The upgrades opening the file with `sets` would make. Changes
@@ -975,6 +1008,24 @@ impl MemoryPlace {
 
     pub fn pending(&self, sets: &[Set]) -> Result<Vec<Upgrade>, DbError> {
         Evolver { conn: &self.conn }.pending(sets)
+    }
+
+    /// Counts the steps SQLite takes on this database from now on. The same
+    /// question over the same rows takes the same steps, so a test can tell
+    /// how the work grows with no clock.
+    pub fn count_steps(&self) -> Result<Arc<AtomicU64>, DbError> {
+        let steps = Arc::new(AtomicU64::new(0));
+        let counted = steps.clone();
+        lock(&self.conn)?
+            .progress_handler(
+                1,
+                Some(move || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .map_err(failed)?;
+        Ok(steps)
     }
 }
 

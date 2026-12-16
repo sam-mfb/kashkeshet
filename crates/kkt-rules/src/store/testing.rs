@@ -107,7 +107,7 @@ pub async fn rules_on(db: Db, memory: Memory) -> Result<Rules, StoreError> {
 /// tests: for a program that starts its own rules, or for the operator's
 /// [`crate::DirectAccess`].
 pub fn database() -> Result<Db, StoreError> {
-    let backend = FastPlace::new()?.open(&[schema()])?;
+    let backend = FastPlace::new()?.open_plans(&[plan()])?;
     let faults = FaultyBackend::new(backend);
     let mut db = Db::new(Arc::new(faults.clone()));
     db.faults = Some(faults);
@@ -163,23 +163,30 @@ pub(crate) fn swarms_stay_apart(store: &Writer<'_>) -> Result<(), String> {
             instructions_sha256: "test".into(),
         })
         .map_err(fail)?;
-    store.insert_lane("shared-lane", AT, run_id).map_err(fail)?;
     store
-        .append_lane_version(&NewLaneVersionRecord {
-            lane: "shared-lane".into(),
-            description: "A lane".into(),
-            text: "Do the work.".into(),
-            saved_at: AT.into(),
-            run_id,
-            saved_by_admin: None,
-            source: None,
-        })
+        .insert_lane(&OrgId::main(), "shared-lane", AT, run_id)
+        .map_err(fail)?;
+    store
+        .append_lane_version(
+            &OrgId::main(),
+            &NewLaneVersionRecord {
+                lane: "shared-lane".into(),
+                description: "A lane".into(),
+                text: "Do the work.".into(),
+                saved_at: AT.into(),
+                run_id,
+                saved_by_admin: None,
+                source: None,
+            },
+        )
         .map_err(fail)?;
 
     let home = SwarmId::new("sw_home");
     let away = SwarmId::new("sw_away");
     for swarm in [&home, &away] {
-        store.insert_swarm(swarm, AT, run_id).map_err(fail)?;
+        store
+            .insert_swarm(&OrgId::main(), swarm, AT, run_id)
+            .map_err(fail)?;
     }
     let home_rows = seed(store, &home, "home", run_id).map_err(fail)?;
     let mut ids = AllIds::default();
@@ -191,7 +198,8 @@ pub(crate) fn swarms_stay_apart(store: &Writer<'_>) -> Result<(), String> {
         messages: Vec::new(),
     };
     ids.add(&away_names);
-    // Message IDs the second swarm will take.
+    // The second swarm's messages are numbered from 1 too, so the first's
+    // message IDs name some of them; this asks about IDs past both.
     let next = home_rows.messages.iter().max().copied().unwrap_or(0);
     ids.messages.extend(next + 1..next + 40);
 
@@ -260,9 +268,10 @@ fn seed(store: &Writer<'_>, swarm: &SwarmId, tag: &str, run_id: i64) -> StoreRes
     for name in &agents {
         store.insert_agent(
             swarm,
+            &UserId::main(),
             &NewAgentRecord {
                 name: name.clone(),
-                token_hash: format!("token of {name}").into_bytes(),
+                token_hash: Some(format!("token of {name}").into_bytes()),
                 recovery_hash: Some(format!("code of {name}").into_bytes()),
                 created_at: AT.into(),
                 last_seen: Some(AT.into()),

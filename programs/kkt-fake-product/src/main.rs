@@ -45,7 +45,7 @@ async fn run(args: &[std::ffi::OsString]) -> Result<(), String> {
     };
     let path = PathBuf::from(path);
     let place = SqlitePlace::new(&path, Options::DEFAULT)
-        .create(&[kkt_rules::schema()])
+        .create_plans(&[kkt_rules::plan()])
         .map_err(|error| match error {
             CreateError::Exists => format!("{} exists; give a new file", path.display()),
             CreateError::Open(error) => format!("could not open {}: {error}", path.display()),

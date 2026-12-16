@@ -33,7 +33,12 @@ pub fn legacy(too_old: String) -> Legacy {
     }
 }
 
-/// The core's tables, at versions 1 and 2, which the store works on.
+/// The table messages are in from the core's version 3 on, when every row
+/// belongs to an org. A database without it is from before then.
+pub const MESSAGES_BY_ORG: &str = "messages_v2";
+
+/// The core's tables, at versions 1 and 2: those of a database without
+/// [`MESSAGES_BY_ORG`]. The store works on [`plan`]'s.
 pub fn schema() -> Set {
     Set {
         name: CORE,
@@ -42,8 +47,7 @@ pub fn schema() -> Set {
 }
 
 /// The core's tables, at every version, for a backend that can run a
-/// checked migration. The store does not work on version 3's tables yet:
-/// only tests migrate a database with this.
+/// checked migration. The store works on these.
 pub fn plan() -> Plan {
     let mut migrations: Vec<_> = schema()
         .migrations
