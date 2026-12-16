@@ -1,55 +1,118 @@
 //! Versioned announcements made by a user or their org's administrator.
 
-use crate::{Rules, org_announcements::check_length, store::NewChange};
-use kkt_api_admin::Via;
-use kkt_api_agent::{Actor, Code, Permission, Result, RuleError, Scope, UserAnnouncement, UserId};
+use crate::{Rules, org_announcements::check_length, orgs::require_org, store::NewChange};
+use kkt_api_admin::{Users, Via};
+use kkt_api_agent::{
+    Actor, Answer, Code, OrgId, Permission, RuleError, Scope, SwarmId, UserAnnouncement, UserId,
+};
 
-impl Rules {
-    pub(crate) async fn save_user_announcement(
+impl Users for Rules {
+    fn create_user(
+        &self,
+        by: Option<Actor>,
+        via: Via,
+        org: OrgId,
+        user: UserId,
+        personal: Option<SwarmId>,
+    ) -> Answer<'_, ()> {
+        Box::pin(async move {
+            let operator = match by {
+                Some(Actor::Operator(operator)) => {
+                    self.may(&operator, Permission::Change, Scope::Org)?;
+                    Some(operator)
+                }
+                Some(Actor::Avatar(_)) => return Err(RuleError::operator_only("create a user")),
+                None => None,
+            };
+            let at = self.inner.deps.clock.now();
+            let run_id = self.run_id();
+            let retention = self.inner.retention;
+            let surface = format!("product:{}", via.0);
+            self.db()
+                .write(move |store, swarm| {
+                    require_org(store, swarm, operator.as_ref(), &org)?;
+                    let time = at.to_text();
+                    if !store.insert_user(&org, &user, &time, run_id)? {
+                        return Err(RuleError::invalid("the user already exists"));
+                    }
+                    let change = NewChange {
+                        at,
+                        run_id: Some(run_id),
+                        user: Some(operator.as_ref().map_or(&user, |operator| operator.user())),
+                        avatar_id: None,
+                        org: Some(&org),
+                        swarm: None,
+                        surface: &surface,
+                        kind: "create_user",
+                        subject: user.as_str(),
+                    };
+                    store.record_change(change, retention)?;
+                    if let Some(personal) = personal {
+                        store.insert_swarm(&org, &personal, &time, run_id)?;
+                        store.record_change(
+                            NewChange {
+                                swarm: Some(&personal),
+                                kind: "create_swarm",
+                                subject: personal.as_str(),
+                                ..change
+                            },
+                            retention,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+        })
+    }
+
+    fn save_user_announcement(
         &self,
         actor: Actor,
         via: Via,
         user: UserId,
         text: String,
-    ) -> Result<UserAnnouncement> {
-        let Actor::Operator(operator) = actor else {
-            return Err(RuleError::operator_only("save a user announcement"));
-        };
-        let own = operator.user() == &user;
-        let level = if own { Scope::Swarm } else { Scope::Org };
-        self.may(&operator, Permission::Change, level)?;
-        check_length("user", &text, self.settings().max_server_announcement_chars)?;
-        let at = self.inner.deps.clock.now();
-        let run_id = self.run_id();
-        let retention = self.inner.retention;
-        let surface = format!("product:{}", via.0);
-        self.db()
-            .write(move |store, swarm| {
-                let missing = || RuleError::new(Code::NotFound, "no such user");
-                let org = store.user_org(&user)?.ok_or_else(missing)?;
-                if !own
-                    && operator.scope() != Scope::Server
-                    && store.swarm_org(swarm)?.as_ref() != Some(&org)
-                {
-                    return Err(missing());
-                }
-                let saved = store.append_user_announcement(user, text, &at.to_text(), run_id)?;
-                store.record_change(
-                    NewChange {
-                        at,
-                        run_id,
-                        user: Some(operator.user()),
-                        avatar_id: None,
-                        org: Some(&org),
-                        swarm: None,
-                        surface: &surface,
-                        kind: "save_user_announcement",
-                        subject: saved.user.as_str(),
-                    },
-                    retention,
-                )?;
-                Ok(saved)
-            })
-            .await
+    ) -> Answer<'_, UserAnnouncement> {
+        Box::pin(async move {
+            let Actor::Operator(operator) = actor else {
+                return Err(RuleError::operator_only("save a user announcement"));
+            };
+            let own = operator.user() == &user;
+            let level = if own { Scope::Swarm } else { Scope::Org };
+            self.may(&operator, Permission::Change, level)?;
+            check_length("user", &text, self.settings().max_server_announcement_chars)?;
+            let at = self.inner.deps.clock.now();
+            let run_id = self.run_id();
+            let retention = self.inner.retention;
+            let surface = format!("product:{}", via.0);
+            self.db()
+                .write(move |store, swarm| {
+                    let missing = || RuleError::new(Code::NotFound, "no such user");
+                    let org = store.user_org(&user)?.ok_or_else(missing)?;
+                    if !own
+                        && operator.scope() != Scope::Server
+                        && store.org_in(swarm)?.as_ref() != Some(&org)
+                    {
+                        return Err(missing());
+                    }
+                    let saved =
+                        store.append_user_announcement(user, text, &at.to_text(), run_id)?;
+                    store.record_change(
+                        NewChange {
+                            at,
+                            run_id: Some(run_id),
+                            user: Some(operator.user()),
+                            avatar_id: None,
+                            org: Some(&org),
+                            swarm: None,
+                            surface: &surface,
+                            kind: "save_user_announcement",
+                            subject: saved.user.as_str(),
+                        },
+                        retention,
+                    )?;
+                    Ok(saved)
+                })
+                .await
+        })
     }
 }

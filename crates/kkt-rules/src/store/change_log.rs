@@ -1,18 +1,26 @@
 //! Change log rows, scoped pages, and bounded removal of old rows.
 
-use super::{Reader, StoreResult, Writer};
+#[cfg(feature = "multi_org")]
+use super::Reader;
+use super::{StoreResult, Writer};
 use crate::ChangeLogRetention;
-use kkt_api_agent::{OrgId, Page, SwarmId, UserId};
+#[cfg(feature = "multi_org")]
+use kkt_api_agent::Page;
+use kkt_api_agent::{OrgId, SwarmId, UserId};
+#[cfg(feature = "multi_org")]
 use kkt_api_operator::ChangeRecord;
 use kkt_clock::Time;
-use kkt_db::{Condition, Count, Delete, Field, Insert, Row, Select, Sort, Value, col, through};
+use kkt_db::{Condition, Delete, Insert, Select, Sort, Value, col};
+#[cfg(feature = "multi_org")]
+use kkt_db::{Count, Field, Row, through};
 
 const TABLE: &str = "change_log";
 const PRUNE_BATCH: u64 = 100;
 
+#[derive(Clone, Copy)]
 pub(crate) struct NewChange<'a> {
     pub(crate) at: Time,
-    pub(crate) run_id: i64,
+    pub(crate) run_id: Option<i64>,
     pub(crate) user: Option<&'a UserId>,
     pub(crate) avatar_id: Option<i64>,
     pub(crate) org: Option<&'a OrgId>,
@@ -61,12 +69,14 @@ impl Writer<'_> {
     }
 }
 
+#[cfg(feature = "multi_org")]
 pub(crate) enum ChangeScope {
     Swarm(SwarmId),
     Org(OrgId),
     Server,
 }
 
+#[cfg(feature = "multi_org")]
 impl ChangeScope {
     fn filter(&self) -> Condition {
         match self {
@@ -79,11 +89,13 @@ impl ChangeScope {
 
 /// A row's time and its one-based place among rows at that time in scope.
 /// Counting from the oldest row keeps the position fixed as new rows arrive.
+#[cfg(feature = "multi_org")]
 pub(crate) struct ChangeCursor {
     at: String,
     ordinal: i64,
 }
 
+#[cfg(feature = "multi_org")]
 impl ChangeCursor {
     pub(crate) fn decode(text: &str) -> Option<Self> {
         let (at, ordinal) = text.rsplit_once('.')?;
@@ -100,6 +112,7 @@ impl ChangeCursor {
     }
 }
 
+#[cfg(feature = "multi_org")]
 impl Reader<'_> {
     /// The next page. `None` means the requested cursor position does not
     /// exist in this scope.
@@ -203,6 +216,7 @@ impl Reader<'_> {
     }
 }
 
+#[cfg(feature = "multi_org")]
 fn change_from_row(row: &Row) -> StoreResult<ChangeRecord> {
     Ok(ChangeRecord {
         at: row.get(1)?,

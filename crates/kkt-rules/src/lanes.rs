@@ -9,6 +9,7 @@
 //! version of, or dropping a lane is announced by the agent in every
 //! channel it is in; registering with one announces nothing.
 use super::*;
+use crate::audit::{ChangeAt, ChangeBy};
 use crate::{
     AgentLaneRecord, LaneRecord, LaneRetiredRecord, LaneSourceRecord, LaneVersionRecord,
     NewLaneVersionRecord, TakenLaneRecord,
@@ -164,7 +165,7 @@ enum LaneMustBe {
 
 /// The author stored for the operator's change, [`Audit::author`], or the
 /// refusal for an avatar: only the operator edits lanes.
-fn operator_name(actor: Actor, what: &str) -> Result<Option<String>> {
+fn operator_name(actor: &Actor, what: &str) -> Result<Option<String>> {
     match actor {
         Actor::Operator(operator) => Ok(operator.audit.author()),
         Actor::Avatar(_) => Err(RuleError::operator_only(what)),
@@ -277,7 +278,7 @@ impl Rules {
         must_be: Option<LaneMustBe>,
     ) -> Result<Lane> {
         self.may_change(&actor, Scope::Org)?;
-        let saved_by_admin = operator_name(actor, "save a lane")?;
+        let saved_by_admin = operator_name(&actor, "save a lane")?;
         let LaneSave {
             name,
             description,
@@ -287,7 +288,8 @@ impl Rules {
             self.settings().max_lane_description_chars,
             self.settings().max_lane_chars,
         )?;
-        let at = self.now_text();
+        let audit = self.change_audit();
+        let at = audit.at.to_text();
         let run_id = self.inner.deps.run_id;
         self.db()
             .write(move |s, swarm| {
@@ -315,10 +317,23 @@ impl Rules {
                         "the lane {name} is retired, so it cannot be changed"
                     ))),
                     LaneWrite::Unchanged(lane) => Ok(Lane::from(*lane)),
-                    LaneWrite::Saved { .. } => s
-                        .lane(&org, &name)?
-                        .map(Lane::from)
-                        .ok_or_else(|| RuleError::lane_not_found(&name)),
+                    LaneWrite::Saved { .. } => {
+                        let kind = match must_be {
+                            Some(LaneMustBe::New) => "create_lane",
+                            Some(LaneMustBe::Existing) => "update_lane",
+                            None => "save_lane",
+                        };
+                        audit.record(
+                            s,
+                            ChangeBy::from(&actor),
+                            ChangeAt::Org(&org),
+                            kind,
+                            &name,
+                        )?;
+                        s.lane(&org, &name)?
+                            .map(Lane::from)
+                            .ok_or_else(|| RuleError::lane_not_found(&name))
+                    }
                 }
             })
             .await
@@ -328,8 +343,9 @@ impl Rules {
     /// taken or changed. Retiring a retired lane changes nothing.
     pub async fn retire_lane(&self, actor: Actor, name: String) -> Result<Lane> {
         self.may_change(&actor, Scope::Org)?;
-        let by_admin = operator_name(actor, "retire a lane")?;
-        let at = self.now_text();
+        let by_admin = operator_name(&actor, "retire a lane")?;
+        let audit = self.change_audit();
+        let at = audit.at.to_text();
         let run_id = self.inner.deps.run_id;
         self.db()
             .write(move |s, swarm| {
@@ -347,6 +363,13 @@ impl Rules {
                             by_admin,
                         },
                     )?;
+                    audit.record(
+                        s,
+                        ChangeBy::from(&actor),
+                        ChangeAt::Org(&org),
+                        "retire_lane",
+                        &name,
+                    )?;
                 }
                 s.lane(&org, &name)?
                     .map(Lane::from)
@@ -363,13 +386,41 @@ impl Rules {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<Lane>> {
+        self.takeable_lanes(None, limit, cursor).await
+    }
+
+    /// A page of takeable lanes in the org named by the caller's identity.
+    pub async fn takeable_lanes_in(
+        &self,
+        org: OrgId,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Page<Lane>> {
+        self.takeable_lanes(Some(org), limit, cursor).await
+    }
+
+    async fn takeable_lanes(
+        &self,
+        org: Option<OrgId>,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Page<Lane>> {
         if let Some(c) = &cursor {
             names::check_lane_name(c, MAX_LANE_NAME_CHARS)
                 .map_err(|_| RuleError::invalid("cursor is not one list_lanes gave"))?;
         }
         self.db()
             .read(move |s, swarm| {
-                let org = s.org_of(swarm)?;
+                let org = match org {
+                    Some(org) if s.org_exists(&org)? => org,
+                    Some(org) => {
+                        return Err(RuleError::new(
+                            Code::NotFound,
+                            format!("no org {}", org.as_str()),
+                        ));
+                    }
+                    None => s.org_of(swarm)?,
+                };
                 let mut items: Vec<Lane> = s
                     .takeable_lanes_after(&org, cursor.as_deref(), limit + 1)?
                     .into_iter()
@@ -384,24 +435,6 @@ impl Rules {
                 Ok(Page { items, next_cursor })
             })
             .await
-    }
-
-    /// As [`Rules::takeable_lanes_page`], of the lanes an avatar of `org`
-    /// may take. The one org there is is `org_main`, which every lane is in;
-    /// any other is refused as `not_found`.
-    pub async fn takeable_lanes_in(
-        &self,
-        org: OrgId,
-        limit: usize,
-        cursor: Option<String>,
-    ) -> Result<Page<Lane>> {
-        if org != OrgId::main() {
-            return Err(RuleError::new(
-                Code::NotFound,
-                format!("no org {}", org.as_str()),
-            ));
-        }
-        self.takeable_lanes_page(limit, cursor).await
     }
 
     /// The lane `me` holds, with the instructions of the version it took,
@@ -425,11 +458,29 @@ impl Rules {
         }
         let rules = self.clone();
         let handle = me.handle.clone();
-        let at = self.now_text();
+        let audit = self.change_audit();
+        let at = audit.at.to_text();
         let (taking, notices) = self
             .db()
             .write(move |s, swarm| {
-                rules.take_lane_in(s, swarm, &handle, lane.as_deref(), &at, "Nothing changed.")
+                let result = rules.take_lane_in(
+                    s,
+                    swarm,
+                    &handle,
+                    lane.as_deref(),
+                    &at,
+                    "Nothing changed.",
+                )?;
+                if result.0.change != LaneChange::Unchanged {
+                    audit.record(
+                        s,
+                        ChangeBy::Avatar(&handle),
+                        ChangeAt::Swarm(swarm),
+                        "take_lane",
+                        &handle,
+                    )?;
+                }
+                Ok::<_, RuleError>(result)
             })
             .await?;
         for notice in &notices {

@@ -1,7 +1,7 @@
 //! The versioned announcement shared by an org's avatars.
 
 use crate::Rules;
-use crate::change_log::operator_surface;
+use crate::audit::operator_surface;
 use crate::store::NewChange;
 use kkt_api_agent::{Actor, Answer, Code, Operator, OrgAnnouncement, Permission, RuleError, Scope};
 use kkt_api_operator::OrgAnnouncements;
@@ -28,7 +28,7 @@ impl OrgAnnouncements for Rules {
             self.may(operator, Permission::Read, Scope::Org)?;
             self.db()
                 .read(|store, swarm| {
-                    let org = store.swarm_org(swarm)?.ok_or_else(no_swarm)?;
+                    let org = store.org_in(swarm)?.ok_or_else(no_swarm)?;
                     Ok(store.org_announcements(&org)?)
                 })
                 .await
@@ -48,12 +48,12 @@ impl OrgAnnouncements for Rules {
             let surface = operator_surface(&operator.audit);
             self.db()
                 .write(move |store, swarm| {
-                    let org = store.swarm_org(swarm)?.ok_or_else(no_swarm)?;
+                    let org = store.org_in(swarm)?.ok_or_else(no_swarm)?;
                     let saved = store.append_org_announcement(org, text, &at.to_text(), run_id)?;
                     store.record_change(
                         NewChange {
                             at,
-                            run_id,
+                            run_id: Some(run_id),
                             user: Some(operator.user()),
                             avatar_id: None,
                             org: Some(&saved.org),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::audit::{ChangeAt, ChangeBy};
 use kkt_names::{MAX_HANDLE_CHARS, MAX_LANE_NAME_CHARS};
 
 /// How many numbered handles to try before giving up on a drawn handle.
@@ -30,6 +31,21 @@ impl Rules {
         proposed: Option<String>,
         lane: Option<String>,
     ) -> Result<Registration> {
+        if self.inner.product {
+            return Err(RuleError::invalid("name the owner: register_owned"));
+        }
+        self.register_owned(UserId::main(), client, proposed, lane)
+            .await
+    }
+
+    /// As [`Rules::register_with_client`], for a named user of this swarm's org.
+    pub async fn register_owned(
+        &self,
+        owner: UserId,
+        client: Option<ClientInfo>,
+        proposed: Option<String>,
+        lane: Option<String>,
+    ) -> Result<Registration> {
         if let Some(handle) = &proposed {
             names::check_proposed_handle(handle, MAX_HANDLE_CHARS)
                 .map_err(|e| RuleError::invalid(e.to_string()))?;
@@ -48,34 +64,16 @@ impl Rules {
                 ),
             ));
         }
-        let registered = self.insert_new_agent(client, proposed, lane).await;
+        let registered = self.insert_new_agent(owner, client, proposed, lane).await;
         if registered.is_err() {
             self.inner.registrations.refund();
         }
         registered
     }
 
-    /// As [`Rules::register_with_client`], with the new avatar owned by
-    /// `owner`. The one user there is is `user_main`, who owns every avatar;
-    /// any other is refused as `not_found`, registering nothing.
-    pub async fn register_owned(
-        &self,
-        owner: UserId,
-        client: Option<ClientInfo>,
-        proposed: Option<String>,
-        lane: Option<String>,
-    ) -> Result<Registration> {
-        if owner != UserId::main() {
-            return Err(RuleError::new(
-                Code::NotFound,
-                format!("no user {}. Nothing was registered.", owner.as_str()),
-            ));
-        }
-        self.register_with_client(client, proposed, lane).await
-    }
-
     async fn insert_new_agent(
         &self,
+        owner: UserId,
         client: Option<ClientInfo>,
         proposed: Option<String>,
         lane: Option<String>,
@@ -90,12 +88,20 @@ impl Rules {
         let hash = auth::hash_token(&token);
         let recovery_code = auth::recovery_code(entropy.as_ref());
         let recovery_hash = auth::hash_token(&recovery_code);
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let created_at = now.clone();
         let run_id = self.inner.deps.run_id;
         let (handle, server_announcement, held) = self
             .db()
             .write(move |store, swarm| {
+                let org = store.org_of(swarm)?;
+                if store.user_org(&owner)?.as_ref() != Some(&org) {
+                    return Err(RuleError::new(
+                        Code::NotFound,
+                        format!("no user {}. Nothing was registered.", owner.as_str()),
+                    ));
+                }
                 let lane = lane
                     .map(|name| {
                         super::lanes::takeable_lane(store, swarm, &name, "Nothing was registered.")
@@ -127,7 +133,7 @@ impl Rules {
                         handle
                     }
                 };
-                store.insert_agent(swarm, &UserId::main(), &NewAgentRecord {
+                store.insert_agent(swarm, &owner, &NewAgentRecord {
                     name: handle.clone(),
                     token_hash: hash,
                     recovery_hash: Some(recovery_hash),
@@ -161,6 +167,7 @@ impl Rules {
                 let announcement = store
                     .current_server_announcement()?;
                 let held = super::lanes::held_lane(store, swarm, &handle)?;
+                audit.record(store, ChangeBy::Newcomer(&owner), ChangeAt::Swarm(swarm), "register", &handle)?;
                 Ok::<_, RuleError>((handle, announcement, held))
             })
             .await?;
@@ -203,7 +210,8 @@ impl Rules {
         let recovery_hash = auth::hash_token(&recovery_code);
         let token = auth::token(self.inner.deps.entropy.as_ref());
         let token_hash = auth::hash_token(&token);
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let self_run_id = self.inner.deps.run_id;
         let rules = self.clone();
         let (handle, server_announcement, held, notices, memory) = self
@@ -249,6 +257,13 @@ impl Rules {
                 };
                 let announcement = store.current_server_announcement()?;
                 let memory = super::memory::memory_summaries(store, swarm, &handle)?;
+                audit.record(
+                    store,
+                    ChangeBy::Avatar(&handle),
+                    ChangeAt::Swarm(swarm),
+                    "reclaim",
+                    &handle,
+                )?;
                 Ok::<_, RuleError>((handle, announcement, held, notices, memory))
             })
             .await?;
@@ -269,13 +284,24 @@ impl Rules {
     pub async fn set_description(&self, me: &Agent, text: String) -> Result<AgentInfo> {
         let description = clean_description(&text, self.settings().max_description_chars)?;
         let me = me.handle.clone();
+        let audit = self.change_audit();
         self.db()
             .write(move |store, swarm| {
                 store.set_description(swarm, &me, description.as_deref())?;
-                store
+                let agent = store
                     .agent(swarm, &me)?
                     .map(AgentInfo::from)
-                    .ok_or_else(|| RuleError::new(Code::Internal, format!("agent {me} vanished")))
+                    .ok_or_else(|| {
+                        RuleError::new(Code::Internal, format!("agent {me} vanished"))
+                    })?;
+                audit.record(
+                    store,
+                    ChangeBy::Avatar(&me),
+                    ChangeAt::Swarm(swarm),
+                    "set_description",
+                    &me,
+                )?;
+                Ok(agent)
             })
             .await
     }

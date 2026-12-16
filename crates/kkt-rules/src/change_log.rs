@@ -2,19 +2,8 @@
 
 use crate::Rules;
 use crate::store::{ChangeCursor, ChangeScope};
-use kkt_api_agent::{Answer, Audit, Code, Operator, Page, Permission, RuleError, Scope};
+use kkt_api_agent::{Answer, Code, Operator, Page, Permission, RuleError, Scope};
 use kkt_api_operator::{ChangeLog, ChangeRecord};
-
-pub(crate) fn operator_surface(audit: &Audit) -> String {
-    match audit {
-        Audit::WebPage => "page".into(),
-        Audit::AdminEndpoint {
-            key_name: Some(name),
-        } => format!("mcp-admin:{name}"),
-        Audit::AdminEndpoint { key_name: None } => "mcp-admin".into(),
-        Audit::CommandLine => "command-line".into(),
-    }
-}
 
 impl ChangeLog for Rules {
     fn changes<'a>(
@@ -30,6 +19,7 @@ impl ChangeLog for Rules {
                 RuleError::new(Code::Internal, "the change log retention was not set")
             })?;
             let cutoff = retention.cutoff(self.inner.deps.clock.now());
+            let limit = limit.min(self.settings().max_limit);
             let cursor = cursor
                 .as_deref()
                 .map(|cursor| ChangeCursor::decode(cursor).ok_or_else(bad_cursor))
@@ -40,7 +30,7 @@ impl ChangeLog for Rules {
                         Scope::Swarm => ChangeScope::Swarm(swarm.clone()),
                         Scope::Org => ChangeScope::Org(
                             store
-                                .swarm_org(swarm)?
+                                .org_in(swarm)?
                                 .ok_or_else(|| RuleError::new(Code::NotFound, "no such swarm"))?,
                         ),
                         Scope::Server => ChangeScope::Server,

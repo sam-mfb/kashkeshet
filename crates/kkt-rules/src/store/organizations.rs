@@ -1,8 +1,12 @@
 //! Org and user records and their versioned announcements.
 
-use super::{Reader, StoreError, StoreResult, Writer};
-use kkt_api_agent::{OrgAnnouncement, OrgId, SwarmId, UserAnnouncement, UserId};
-use kkt_db::{Condition, Insert, Row, Select, Sort, Value, col};
+use super::{Reader, StoreResult};
+#[cfg(feature = "multi_org")]
+use super::{StoreError, Writer};
+use kkt_api_agent::{OrgAnnouncement, OrgId, UserAnnouncement, UserId};
+#[cfg(feature = "multi_org")]
+use kkt_db::Insert;
+use kkt_db::{Condition, Row, Select, Sort, Value, col};
 
 fn equal(column: &'static str, value: impl Into<Value>) -> Condition {
     Condition::Eq(col(column), value.into())
@@ -22,15 +26,6 @@ impl Reader<'_> {
             .is_some())
     }
 
-    pub(crate) fn swarm_org(&self, swarm: &SwarmId) -> StoreResult<Option<OrgId>> {
-        let row = self
-            .0
-            .first(&Select::columns("swarms", &["org"]).filter(equal("id", swarm.as_str())))?;
-        row.map(|row| row.get::<String>(0).map(OrgId::new))
-            .transpose()
-            .map_err(Into::into)
-    }
-
     pub(crate) fn user_org(&self, user: &UserId) -> StoreResult<Option<OrgId>> {
         let row = self
             .0
@@ -40,6 +35,7 @@ impl Reader<'_> {
             .map_err(Into::into)
     }
 
+    #[cfg(feature = "multi_org")]
     pub(crate) fn org_announcements(&self, org: &OrgId) -> StoreResult<Vec<OrgAnnouncement>> {
         self.0
             .select(&announcement_versions(
@@ -103,6 +99,7 @@ fn user_announcement(user: &UserId, row: &Row) -> StoreResult<UserAnnouncement> 
     })
 }
 
+#[cfg(feature = "multi_org")]
 fn created(table: &'static str, id: &str, at: &str, run_id: i64) -> Insert {
     Insert::new(table)
         .value("id", id)
@@ -110,6 +107,7 @@ fn created(table: &'static str, id: &str, at: &str, run_id: i64) -> Insert {
         .value("run_id", run_id)
 }
 
+#[cfg(feature = "multi_org")]
 impl Writer<'_> {
     pub(crate) fn insert_org(&self, org: &OrgId, at: &str, run_id: i64) -> StoreResult<bool> {
         Ok(self

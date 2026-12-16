@@ -1,11 +1,16 @@
 use super::*;
 use crate::store::NewChange;
-use crate::{ChangeLogRetention, Db, DefaultWording, Deps, Settings, StoreError};
-use kkt_api_admin::Via;
-use kkt_api_agent::{Actor, OrgId, Permissions, SwarmId, UserId};
-use kkt_api_operator::OrgAnnouncements;
+use crate::{
+    ChangeLogRetention, Db, DefaultWording, Deps, DirectAccess, LaneImport, NewServerRun, Revoked,
+    Settings, Startup, StoreError,
+};
+use kkt_api_admin::{Orgs, Users, Via};
+use kkt_api_agent::{Actor, Api, Audit, OrgId, Permissions, SwarmId, UserId};
+use kkt_api_operator::{LaneSave, OrgAnnouncements};
 use kkt_clock::{Time, testing::FixedClock};
-use kkt_db::{Backend, BackendExt, Column, Condition, Count, Insert, Set, Step, Table};
+use kkt_db::{
+    Backend, BackendExt, Column, Condition, Count, Insert, Select, Set, Step, Table, col,
+};
 use kkt_entropy::testing::SeqEntropy;
 use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock};
@@ -32,7 +37,7 @@ fn rules(db: Db, retention: Option<ChangeLogRetention>) -> Rules {
         wording: Arc::new(DefaultWording),
     };
     match retention {
-        Some(retention) => Rules::build(deps, Some(retention)),
+        Some(retention) => Rules::build(deps, Some(retention), false),
         None => Rules::new(deps),
     }
 }
@@ -149,7 +154,7 @@ fn change<'a>(
     static OWNER: LazyLock<UserId> = LazyLock::new(UserId::main);
     NewChange {
         at,
-        run_id: 3,
+        run_id: Some(3),
         user: Some(&OWNER),
         avatar_id: Some(1),
         org: Some(org),
@@ -511,4 +516,396 @@ async fn user_announcement_can_be_saved_by_self_or_an_admin_in_scope() {
             .unwrap(),
         Some(saved)
     );
+}
+
+#[tokio::test]
+async fn first_sign_in_creates_a_user_and_personal_swarm_together() {
+    let (_, rules) = product_rules().await;
+    let org = OrgId::new("org_new");
+    let user = UserId::new("user_new");
+    let personal = SwarmId::new("sw_personal");
+    let server = operator(Scope::Server, Permission::Change);
+    let actor = Actor::Operator(server.clone());
+    rules
+        .create_org(actor, Via("orgs".into()), org.clone())
+        .await
+        .unwrap();
+
+    let existing = rules
+        .create_user(
+            None,
+            Via("sign_in".into()),
+            org.clone(),
+            user.clone(),
+            Some(SwarmId::main()),
+        )
+        .await;
+    assert!(existing.is_err(), "the swarm already exists");
+    let page = rules
+        .changes(&server, Scope::Server, 20, None)
+        .await
+        .unwrap();
+    assert!(
+        page.items
+            .iter()
+            .all(|row| row.user.as_ref() != Some(&user))
+    );
+
+    rules
+        .create_user(
+            None,
+            Via("sign_in".into()),
+            org.clone(),
+            user.clone(),
+            Some(personal.clone()),
+        )
+        .await
+        .unwrap();
+    let page = rules
+        .changes(&server, Scope::Server, 20, None)
+        .await
+        .unwrap();
+    let made = &page.items[..2];
+    assert_eq!(made[0].kind, "create_swarm");
+    assert_eq!(made[0].swarm.as_ref(), Some(&personal));
+    assert_eq!(made[1].kind, "create_user");
+    assert_eq!(made[1].swarm, None);
+    for row in made {
+        assert_eq!(row.user.as_ref(), Some(&user));
+        assert_eq!(row.org.as_ref(), Some(&org));
+        assert_eq!(row.surface, "product:sign_in");
+    }
+
+    let org_admin = Actor::Operator(operator(Scope::Org, Permission::Change));
+    let refused = rules
+        .create_swarm_in(
+            org_admin,
+            Via("orgs".into()),
+            org.clone(),
+            SwarmId::new("sw_forbidden"),
+        )
+        .await;
+    assert_eq!(refused.unwrap_err().code, Code::NotFound);
+
+    let personal_rules = rules.in_swarm(personal);
+    assert_eq!(
+        personal_rules.register().await.unwrap_err().code,
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        personal_rules
+            .register_owned(UserId::main(), None, None, None)
+            .await
+            .unwrap_err()
+            .code,
+        Code::NotFound
+    );
+    personal_rules
+        .register_owned(user, None, None, None)
+        .await
+        .unwrap();
+
+    let unbound = Operator::new(
+        Permissions::of(&[Permission::Read], Scope::Server, UserId::main(), None),
+        Audit::WebPage,
+    );
+    assert_eq!(
+        rules
+            .server_announcement_history(&unbound)
+            .await
+            .unwrap_err()
+            .code,
+        Code::NotFound
+    );
+}
+
+#[tokio::test]
+async fn an_avatar_uses_its_stored_owner_and_its_org_for_announcements() {
+    let (_, rules) = product_rules().await;
+    let org = OrgId::new("org_other");
+    let user = UserId::new("user_other");
+    let swarm = SwarmId::new("sw_other");
+    let server = Actor::Operator(operator(Scope::Server, Permission::Change));
+    rules
+        .create_org(server, Via("orgs".into()), org.clone())
+        .await
+        .unwrap();
+    rules
+        .create_user(
+            None,
+            Via("sign_in".into()),
+            org.clone(),
+            user.clone(),
+            Some(swarm.clone()),
+        )
+        .await
+        .unwrap();
+    let other = rules.in_swarm(swarm.clone());
+    let admin = Operator::new(
+        Permissions::of(&[Permission::Change], Scope::Org, user.clone(), Some(swarm)),
+        Audit::WebPage,
+    );
+    other
+        .save_org_announcement(Actor::Operator(admin.clone()), "org news".into())
+        .await
+        .unwrap();
+    other
+        .save_user_announcement(
+            Actor::Operator(admin.clone()),
+            Via("settings".into()),
+            user.clone(),
+            "person news".into(),
+        )
+        .await
+        .unwrap();
+    let newcomer = Api::reply_announcements(&other, None, &user).await.unwrap();
+    assert_eq!(newcomer.org.as_ref().unwrap().text, "org news");
+    assert_eq!(newcomer.user.as_ref().unwrap().text, "person news");
+
+    let made = other
+        .register_owned(user.clone(), None, Some("amber-falcon".into()), None)
+        .await
+        .unwrap();
+    other
+        .reclaim(made.handle.clone(), made.recovery_code)
+        .await
+        .unwrap();
+    let reclaimed = Api::reply_announcements(&other, Some(&made.handle), &UserId::main())
+        .await
+        .unwrap();
+    assert_eq!(reclaimed, newcomer);
+    assert_eq!(
+        Api::reply_announcements(&rules, None, &UserId::main())
+            .await
+            .unwrap(),
+        Default::default()
+    );
+
+    other
+        .save_user_announcement(
+            Actor::Operator(admin),
+            Via("settings".into()),
+            user,
+            String::new(),
+        )
+        .await
+        .unwrap();
+    let cleared = Api::reply_announcements(&other, Some(&made.handle), &UserId::main())
+        .await
+        .unwrap();
+    assert_eq!(cleared.org, newcomer.org);
+    assert_eq!(cleared.user, None);
+}
+
+#[tokio::test]
+async fn operator_lanes_and_agent_attribution_use_their_own_org() {
+    let (_, rules) = product_rules().await;
+    let org = OrgId::new("org_other");
+    let user = UserId::new("user_other");
+    let swarm = SwarmId::new("sw_other");
+    let server = operator(Scope::Server, Permission::Change);
+    rules
+        .create_org(
+            Actor::Operator(server.clone()),
+            Via("orgs".into()),
+            org.clone(),
+        )
+        .await
+        .unwrap();
+    rules
+        .create_user(
+            None,
+            Via("sign_in".into()),
+            org.clone(),
+            user.clone(),
+            Some(swarm.clone()),
+        )
+        .await
+        .unwrap();
+    let other = rules.in_swarm(swarm.clone());
+    let admin = Operator::new(
+        Permissions::of(
+            &[Permission::Change],
+            Scope::Org,
+            user.clone(),
+            Some(swarm.clone()),
+        ),
+        Audit::AdminEndpoint {
+            key_name: Some("review".into()),
+        },
+    );
+    let save = |name: &str| LaneSave {
+        name: name.into(),
+        description: "Review".into(),
+        text: "Review closely.".into(),
+    };
+    other
+        .save_lane(Actor::Operator(admin), save("reviewer"))
+        .await
+        .unwrap();
+    rules
+        .save_lane(Actor::Operator(server.clone()), save("writer"))
+        .await
+        .unwrap();
+    let lanes = rules
+        .takeable_lanes_in(org.clone(), 10, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        lanes
+            .items
+            .iter()
+            .map(|lane| lane.name.as_str())
+            .collect::<Vec<_>>(),
+        ["reviewer"]
+    );
+
+    let made = other
+        .register_owned(user.clone(), None, None, Some("reviewer".into()))
+        .await
+        .unwrap();
+    let agent = other.authenticate(Some(&made.token)).await.unwrap();
+    other
+        .remember(&agent, "private-name".into(), "Private text".into())
+        .await
+        .unwrap();
+    let rows = rules
+        .changes(&server, Scope::Server, 20, None)
+        .await
+        .unwrap()
+        .items;
+    let memory = rows.iter().find(|row| row.kind == "remember").unwrap();
+    assert_eq!(
+        (memory.subject.as_str(), memory.avatar.as_deref()),
+        (agent.handle.as_str(), Some(agent.handle.as_str()))
+    );
+    assert_eq!(
+        (
+            memory.org.as_ref(),
+            memory.swarm.as_ref(),
+            memory.user.as_ref()
+        ),
+        (Some(&org), Some(&swarm), Some(&user))
+    );
+    assert_eq!(memory.surface, "mcp");
+    let lane = rows.iter().find(|row| row.subject == "reviewer").unwrap();
+    assert_eq!(lane.surface, "mcp-admin:review");
+    assert_eq!(
+        (lane.org.as_ref(), lane.swarm.as_ref(), lane.user.as_ref()),
+        (Some(&org), None, Some(&user))
+    );
+}
+
+#[tokio::test]
+async fn direct_changes_have_no_run_and_a_revoke_needs_no_prior_run() {
+    let (db, rules) = product_rules().await;
+    let made = rules
+        .register_owned(UserId::main(), None, None, None)
+        .await
+        .unwrap();
+    let operator = Operator::new(
+        Permissions::of(&[Permission::Change], Scope::Server, UserId::main(), None),
+        Audit::CommandLine,
+    );
+    let clock = Arc::new(FixedClock::new(now()));
+    let direct = DirectAccess::new(db.clone(), SwarmId::main(), clock.clone());
+    direct.revoke(&operator, made.handle).await.unwrap();
+    direct
+        .import_lanes(
+            &operator,
+            LaneImport {
+                lanes: vec![LaneSave {
+                    name: "reviewer".into(),
+                    description: "Review".into(),
+                    text: "Review closely.".into(),
+                }],
+                source: kkt_api_agent::LaneSource {
+                    folder: "lanes".into(),
+                    commit: None,
+                },
+                retire_missing: false,
+                skipped_files: Vec::new(),
+                max_lane_chars: Settings::DEFAULT.max_lane_chars,
+            },
+        )
+        .await
+        .unwrap();
+    assert_direct_changes(&db, &["import_lane", "revoke"]).await;
+
+    let no_run = crate::testing::database().unwrap();
+    no_run
+        .write(move |w| {
+            w.0.insert(
+                &Insert::new("agents_v2")
+                    .value("id", 1_i64)
+                    .value("org", OrgId::main().as_str())
+                    .value("swarm", SwarmId::main().as_str())
+                    .value("owner", UserId::main().as_str())
+                    .value("name", "old-avatar")
+                    .value("token_hash", vec![17_u8; 32])
+                    .value("created_at", now().to_text()),
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let without_run = DirectAccess::new(no_run.clone(), SwarmId::main(), clock);
+    assert!(matches!(
+        without_run
+            .revoke(&operator, "old-avatar".into())
+            .await
+            .unwrap(),
+        Revoked::Now { .. }
+    ));
+    assert_direct_changes(&no_run, &["revoke"]).await;
+}
+
+async fn assert_direct_changes(db: &Db, kinds: &[&str]) {
+    let changes = db
+        .read(|r| {
+            let changes = r.0.select(
+                &Select::columns("change_log", &["kind", "run_id"])
+                    .filter(Condition::Eq(col("surface"), "command-line".into()))
+                    .order(kkt_db::Sort::asc(col("kind"))),
+            )?;
+            changes
+                .iter()
+                .map(|row| Ok((row.get::<String>(0)?, row.get::<Option<i64>>(1)?)))
+                .collect::<Result<Vec<_>, StoreError>>()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        changes,
+        kinds
+            .iter()
+            .map(|kind| (kind.to_string(), None))
+            .collect::<Vec<_>>()
+    );
+}
+
+async fn product_rules() -> (Db, Rules) {
+    let db = crate::testing::database().unwrap();
+    let rules = crate::startup::start_rules(
+        NewServerRun {
+            version: "test".into(),
+            git_commit: "test".into(),
+            settings: "test".into(),
+            instructions_sha256: "test".into(),
+        },
+        Startup {
+            db: db.clone(),
+            swarm: SwarmId::main(),
+            shutdown: kkt_shutdown::Shutdown::new(),
+            clock: Arc::new(FixedClock::new(now())),
+            entropy: Arc::new(SeqEntropy::new(1)),
+            settings: Settings::DEFAULT,
+            wording: Arc::new(DefaultWording),
+        },
+        retention(),
+        true,
+    )
+    .await
+    .unwrap();
+    (db, rules)
 }
