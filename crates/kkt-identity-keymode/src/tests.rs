@@ -71,7 +71,7 @@ async fn the_access_key_makes_no_operator() {
 }
 
 #[tokio::test]
-async fn newcomers_are_made_in_the_one_swarm_whoever_asks() {
+async fn newcomers_are_made_in_the_one_swarm_for_the_one_user_whoever_asks() {
     let mode = KeyMode::new(None);
     for principal in [
         Principal::Anyone,
@@ -82,6 +82,11 @@ async fn newcomers_are_made_in_the_one_swarm_whoever_asks() {
         assert_eq!(
             mode.newcomer(&principal).await.expect("allowed"),
             SwarmId::main()
+        );
+        assert_eq!(mode.org(&principal).await.expect("allowed"), OrgId::main());
+        assert_eq!(
+            mode.newcomer_owner(&principal).await.expect("allowed"),
+            UserId::main()
         );
     }
 }
@@ -154,6 +159,31 @@ async fn key_mode_refuses_a_bearer_everything() {
         .code,
         mode.newcomer(&bearer).await.expect_err("no newcomer").code,
         mode.operator(&bearer).await.expect_err("no operator").code,
+        mode.org(&bearer).await.expect_err("no org").code,
+        mode.newcomer_owner(&bearer)
+            .await
+            .expect_err("no owner")
+            .code,
     ];
-    assert_eq!(refusals, [Code::Unauthenticated; 3]);
+    assert_eq!(refusals, [Code::Unauthenticated; 5]);
+}
+
+/// Every operator key mode makes reaches the whole server, as the one user,
+/// bound to no swarm.
+#[tokio::test]
+async fn every_operator_reaches_the_server_as_the_one_user() {
+    let mode = KeyMode::new(Some(sentinel()));
+    let mut operators = vec![KeyMode::admin_operator(None)];
+    for principal in [
+        Principal::Anyone,
+        Principal::KeyHolder(ServerKey::Web),
+        Principal::KeyHolder(ServerKey::Admin),
+    ] {
+        operators.push(mode.operator(&principal).await.expect("an operator").actor);
+    }
+    for operator in operators {
+        assert_eq!(operator.scope(), Scope::Server);
+        assert_eq!(operator.user(), &UserId::main());
+        assert_eq!(operator.swarm(), None);
+    }
 }

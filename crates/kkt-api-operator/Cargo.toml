@@ -11,3 +11,8 @@ publish = false
 kkt-api-agent = { path = "../kkt-api-agent" }
 kkt-records = { path = "../kkt-records" }
 serde.workspace = true
+
+[features]
+# `multi_org`: what only a product with several orgs uses, `OrgAnnouncements`, `ChangeLog` and `ChangeRecord`.
+# Never on in kkt's release (check-release-packages.sh).
+multi_org = []

@@ -41,3 +41,6 @@ tokio = { workspace = true, features = ["time"] }
 # The scenarios, `testing::scenarios::run_all`, run on a fixed clock and
 # seeded entropy, and bound their waits in real time.
 testing = ["kkt-db/testing", "kkt-clock/testing", "kkt-entropy/testing", "dep:futures", "tokio/time"]
+# `multi_org`: what only a product with several orgs uses, in the contracts
+# these rules implement. Never on in kkt's release.
+multi_org = ["kkt-api-admin/multi_org", "kkt-api-operator/multi_org"]

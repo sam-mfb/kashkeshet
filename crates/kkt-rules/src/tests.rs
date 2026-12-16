@@ -4827,7 +4827,10 @@ async fn the_highest_message_id_is_the_whole_databases() {
         w.operator.highest_message_id(&operator).await.unwrap(),
         Some(9)
     );
-    let no_read = Operator::new(Permissions::of(&[]), Audit::CommandLine);
+    let no_read = Operator::new(
+        Permissions::of(&[], Scope::Server, UserId::main(), None),
+        Audit::CommandLine,
+    );
     assert!(w.operator.highest_message_id(&no_read).await.is_err());
 }
 
@@ -5268,7 +5271,12 @@ async fn an_operator_without_read_is_refused_every_operator_read() {
         .await
         .unwrap();
     let blind = Operator::new(
-        Permissions::of(&[Permission::Change, Permission::IssueRecoveryCodes]),
+        Permissions::of(
+            &[Permission::Change, Permission::IssueRecoveryCodes],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::WebPage,
     );
     let r = &w.rules;
@@ -5476,7 +5484,10 @@ async fn the_operators_notices_hear_every_channel_of_its_swarm_only() {
     let away: &dyn Views = &other;
     let mut home_notices: Box<dyn Notices> = home.subscribe(&web_page()).await.expect("home");
     let mut away_notices: Box<dyn Notices> = away.subscribe(&web_page()).await.expect("away");
-    let no_read = Operator::new(Permissions::of(&[]), Audit::WebPage);
+    let no_read = Operator::new(
+        Permissions::of(&[], Scope::Server, UserId::main(), None),
+        Audit::WebPage,
+    );
     assert_eq!(
         home.subscribe(&no_read).await.err().map(|e| e.code),
         Some(Code::Unauthenticated)
@@ -5578,7 +5589,10 @@ async fn the_operator_contract_is_the_rules_own_operations() {
         w.rules.lanes(&web).await.expect("lanes")
     );
     let views: &dyn Views = &w.rules;
-    let no_read = Operator::new(Permissions::of(&[]), Audit::WebPage);
+    let no_read = Operator::new(
+        Permissions::of(&[], Scope::Server, UserId::main(), None),
+        Audit::WebPage,
+    );
     assert_eq!(
         code(views.agent_view(&no_read, "nobody".into()).await),
         Code::Unauthenticated
@@ -5704,7 +5718,12 @@ async fn every_page_an_agent_or_an_admin_asks_for_is_capped_in_the_rules() {
 #[tokio::test]
 async fn lane_import_and_export_check_the_operators_permissions() {
     let w = world().await;
-    let only = |permission| Operator::new(Permissions::of(&[permission]), Audit::CommandLine);
+    let only = |permission| {
+        Operator::new(
+            Permissions::of(&[permission], Scope::Server, UserId::main(), None),
+            Audit::CommandLine,
+        )
+    };
     lacks(
         w.operator
             .import_lanes(
@@ -5730,7 +5749,12 @@ async fn lane_import_and_export_check_the_operators_permissions() {
 async fn lane_import_records_the_operators_author() {
     let w = world().await;
     let named = Operator::new(
-        Permissions::of(&[Permission::Read, Permission::Change]),
+        Permissions::of(
+            &[Permission::Read, Permission::Change],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::AdminEndpoint {
             key_name: Some("ops".into()),
         },
@@ -5766,7 +5790,12 @@ async fn lane_import_records_the_operators_author() {
 async fn direct_access_checks_the_operators_permissions() {
     let w = world().await;
     let a = w.agent().await;
-    let only = |permission| Operator::new(Permissions::of(&[permission]), Audit::CommandLine);
+    let only = |permission| {
+        Operator::new(
+            Permissions::of(&[permission], Scope::Server, UserId::main(), None),
+            Audit::CommandLine,
+        )
+    };
     lacks(
         w.operator
             .revoke(&only(Permission::Read), a.handle.clone())
@@ -5788,4 +5817,52 @@ async fn direct_access_checks_the_operators_permissions() {
             .map(|r| matches!(r, Revoked::Now { .. })),
         Ok(true)
     );
+}
+
+#[tokio::test]
+async fn an_avatar_is_registered_for_the_one_user_and_no_other() {
+    let w = world().await;
+    let refused = w
+        .rules
+        .register_owned(
+            UserId::new("user_other"),
+            None,
+            Some("amber-falcon".into()),
+            None,
+        )
+        .await
+        .expect_err("no such user");
+    assert_eq!(refused.code, Code::NotFound);
+    let agents = w.operator.agents(&command_line()).await.unwrap();
+    assert!(agents.is_empty(), "nothing was registered");
+
+    let made = w
+        .rules
+        .register_owned(UserId::main(), None, Some("amber-falcon".into()), None)
+        .await
+        .expect("registered");
+    assert_eq!(made.handle, "amber-falcon");
+    let announcements = Api::reply_announcements(&w.rules, Some(&made.handle), &UserId::main())
+        .await
+        .unwrap();
+    assert_eq!(announcements, ReplyAnnouncements::default());
+}
+
+#[tokio::test]
+async fn lanes_to_take_are_the_one_orgs_and_no_others() {
+    let w = world().await;
+    w.rules
+        .save_lane(Actor::Operator(web_page()), lane("reviewer", "d", "t"))
+        .await
+        .unwrap();
+    let names =
+        |page: Page<Lane>| -> Vec<String> { page.items.into_iter().map(|l| l.name).collect() };
+    let ours = w.rules.takeable_lanes_in(OrgId::main(), 10, None).await;
+    assert_eq!(names(ours.unwrap()), ["reviewer"]);
+    let refused = w
+        .rules
+        .takeable_lanes_in(OrgId::new("org_other"), 10, None)
+        .await
+        .expect_err("no such org");
+    assert_eq!(refused.code, Code::NotFound);
 }

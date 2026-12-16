@@ -11,12 +11,13 @@
 //! Each surface reads the principal off its own requests and passes it in.
 
 use kkt_admission::Principal;
-use kkt_api_agent::{Agent, Api, Operator, SwarmId};
+use kkt_api_agent::Api;
+use kkt_records::{Agent, Operator, OrgId, SwarmId, UserId};
 use std::future::Future;
 use std::pin::Pin;
 
 /// A future an [`Identify`] implementation returns.
-pub type Identifying<'a, T> = Pin<Box<dyn Future<Output = kkt_api_agent::Result<T>> + Send + 'a>>;
+pub type Identifying<'a, T> = Pin<Box<dyn Future<Output = kkt_records::Result<T>> + Send + 'a>>;
 
 /// What a caller was identified as: the swarm it acts in, and who acts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,7 +27,7 @@ pub struct Identified<A> {
 }
 
 /// How each caller becomes (swarm, actor), or a refusal. A refusal is a
-/// [`kkt_api_agent::RuleError`]; each surface gives it to the caller in its own way.
+/// [`kkt_records::RuleError`]; each surface gives it to the caller in its own way.
 pub trait Identify: Send + Sync {
     /// An agent tool call carrying `token`, from a caller admitted as
     /// `principal`: the avatar it acts as, and in which swarm. `tokens`
@@ -44,6 +45,15 @@ pub trait Identify: Send + Sync {
     /// swarm the avatar is registered or reclaimed in, or why neither may
     /// be done.
     fn newcomer<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, SwarmId>;
+
+    /// The org of a caller admitted as `principal` with no avatar token,
+    /// such as one listing the lanes it might take, or a refusal.
+    fn org<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, OrgId>;
+
+    /// `register`, from a caller admitted as `principal`: the user who will
+    /// own the new avatar, or a refusal. A user of the org of the swarm
+    /// [`Identify::newcomer`] names.
+    fn newcomer_owner<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, UserId>;
 
     /// The operator a caller admitted as `principal` acts as, and in which
     /// swarm, or why it is not an operator. Asked by the admin endpoint for
@@ -76,11 +86,12 @@ impl Tokens for ApiTokens<'_> {
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use super::*;
-    use kkt_api_agent::{Code, RuleError};
+    use kkt_records::{Code, RuleError};
 
     /// A stand-in [`Identify`] for tests: the avatar, swarm and operator
     /// each call is given, set up front. Every caller acts in the one
-    /// swarm; an agent call is the avatar given, whatever its token; a call
+    /// swarm, in `org_main`, and registers avatars for `user_main`; an agent
+    /// call is the avatar given, whatever its token; a call
     /// for an avatar or operator that was not given is refused as
     /// unauthenticated.
     pub struct FixedIdentify {
@@ -114,6 +125,14 @@ pub mod testing {
 
         fn newcomer<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, SwarmId> {
             Box::pin(async move { Ok(self.swarm.clone()) })
+        }
+
+        fn org<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, OrgId> {
+            Box::pin(async { Ok(OrgId::main()) })
+        }
+
+        fn newcomer_owner<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, UserId> {
+            Box::pin(async { Ok(UserId::main()) })
         }
 
         fn operator<'a>(

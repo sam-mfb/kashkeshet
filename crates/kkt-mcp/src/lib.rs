@@ -154,14 +154,11 @@ impl ChatServer {
         Ok((self.api.in_swarm(who.swarm), who.actor))
     }
 
-    /// The operations in the swarm `register` and `reclaim` act in,
-    /// through `identify`, or why they may not be used.
-    async fn newcomer(
-        &self,
-        context: &RequestContext<RoleServer>,
-    ) -> kkt_api_agent::Result<Arc<dyn Api>> {
-        let principal = principal(context, self.log.as_ref())?;
-        let swarm = self.identify.newcomer(&principal).await?;
+    /// The operations in the swarm `register` and `reclaim` act in for a
+    /// caller admitted as `principal`, through `identify`, or why they may
+    /// not be used.
+    async fn newcomer(&self, principal: &Principal) -> kkt_api_agent::Result<Arc<dyn Api>> {
+        let swarm = self.identify.newcomer(principal).await?;
         Ok(self.api.in_swarm(swarm))
     }
 
@@ -492,9 +489,11 @@ impl ChatServer {
             return self.respond(f, Err(refused));
         }
         let out = async {
-            let rules = self.newcomer(&context).await?;
+            let principal = principal(&context, self.log.as_ref())?;
+            let rules = self.newcomer(&principal).await?;
+            let owner = self.identify.newcomer_owner(&principal).await?;
             rules
-                .register_with_client(Self::client_info(&context), p.handle, p.lane)
+                .register_owned(owner, Self::client_info(&context), p.handle, p.lane)
                 .await
                 .map(|r| self.fmt.registration(f, &r))
         }
@@ -510,7 +509,8 @@ impl ChatServer {
     ) -> CallToolResult {
         let f = chosen(p.format);
         let out = async {
-            let rules = self.newcomer(&context).await?;
+            let principal = principal(&context, self.log.as_ref())?;
+            let rules = self.newcomer(&principal).await?;
             rules
                 .reclaim_with_client(
                     p.handle,
@@ -547,13 +547,21 @@ impl ChatServer {
     // ---- Lanes ----
 
     #[tool]
-    async fn list_lanes(&self, Parameters(p): Parameters<ListLanesParams>) -> CallToolResult {
+    async fn list_lanes(
+        &self,
+        Parameters(p): Parameters<ListLanesParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         let f = chosen(p.format);
-        let out = self
-            .api
-            .takeable_lanes_page(self.limit(p.limit), p.cursor)
-            .await
-            .map(|page| self.fmt.takeable_lanes(f, &page));
+        let out = async {
+            let principal = principal(&context, self.log.as_ref())?;
+            let org = self.identify.org(&principal).await?;
+            self.api
+                .takeable_lanes_in(org, self.limit(p.limit), p.cursor)
+                .await
+                .map(|page| self.fmt.takeable_lanes(f, &page))
+        }
+        .await;
         self.respond(f, out)
     }
 

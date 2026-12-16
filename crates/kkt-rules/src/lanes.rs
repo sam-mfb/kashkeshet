@@ -373,6 +373,24 @@ impl Rules {
             .await
     }
 
+    /// As [`Rules::takeable_lanes_page`], of the lanes an avatar of `org`
+    /// may take. The one org there is is `org_main`, which every lane is in;
+    /// any other is refused as `not_found`.
+    pub async fn takeable_lanes_in(
+        &self,
+        org: OrgId,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<Page<Lane>> {
+        if org != OrgId::main() {
+            return Err(RuleError::new(
+                Code::NotFound,
+                format!("no org {}", org.as_str()),
+            ));
+        }
+        self.takeable_lanes_page(limit, cursor).await
+    }
+
     /// The lane `me` holds, with the instructions of the version it took,
     /// or `None` if it holds none.
     pub async fn held_lane(&self, me: &Agent) -> Result<Option<HeldLane>> {

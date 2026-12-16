@@ -6,7 +6,7 @@ use crate::*;
 use axum::body::Body;
 use axum::http::Request as HttpRequest;
 use futures::future::BoxFuture;
-use kkt_api_agent::{Audit, Operator, Permissions, SwarmId};
+use kkt_api_agent::{Audit, Operator, Permissions, Scope, SwarmId, UserId};
 use kkt_api_operator::OperatorApi;
 use kkt_api_sim::{PREVIEW_SWARM, Preview, PreviewSettings};
 use kkt_clock::testing::FixedClock;
@@ -37,7 +37,10 @@ impl Named {
 fn viewer(name: &str) -> Viewer {
     Viewer {
         swarm: SwarmId::new(name),
-        operator: Operator::new(Permissions::of(&[]), Audit::WebPage),
+        operator: Operator::new(
+            Permissions::of(&[], Scope::Server, UserId::main(), None),
+            Audit::WebPage,
+        ),
     }
 }
 

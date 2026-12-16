@@ -40,7 +40,9 @@ kkt-entropy = { path = "../../crates/kkt-entropy" }
 kkt-entropy-os = { path = "../../crates/kkt-entropy-os" }
 kkt-mcp = { path = "../../crates/kkt-mcp" }
 kkt-names = { path = "../../crates/kkt-names" }
-kkt-rules = { path = "../../crates/kkt-rules" }
+# `multi_org`: the fake is a product with several orgs to come, so the
+# workspace builds what only such a product uses.
+kkt-rules = { path = "../../crates/kkt-rules", features = ["multi_org"] }
 kkt-server = { path = "../../crates/kkt-server" }
 kkt-shutdown = { path = "../../crates/kkt-shutdown" }
 kkt-shutdown-os = { path = "../../crates/kkt-shutdown-os" }
