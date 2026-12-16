@@ -84,6 +84,8 @@ The new product-facing APIs use `multi_org`, off by default, where noted.
   endpoint checks it with `operator`. A bare `unauthenticated` from that
   check rejects the credential for the endpoint. `operator` returns
   `LacksPermission` for a live user without a role.
+  For a product, `avatar` must check the caller's credential before looking
+  up an avatar token.
 - **`kkt-db`.** `BackendConnection::search_partition` is required. A
   backend without partitioned search can return `DbError::Schema` from it.
   `Connection::search_in` reads one search partition, and

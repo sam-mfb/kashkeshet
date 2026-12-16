@@ -80,8 +80,9 @@ flows. Every route has a relationship judgment or a recorded reason for
 setting it aside. Declaration locations for generated files outside the
 checkout are omitted.
 
-The `2.0.0-rc.1` map's `kkt-fake-product` entries predate its two-org,
-three-swarm assembly.
+The `2.0.0-rc.1` map was made at `e8014cd1`. The code that opens and
+upgrades the database, the product endpoints and `kkt-fake-product` have
+changed since, so its entries for them may be out of date.
 
 ## Layers and kinds
 
