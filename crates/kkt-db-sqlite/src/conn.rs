@@ -254,6 +254,15 @@ impl BackendConnection for SqliteConnection<'_> {
             .collect()
     }
 
+    fn search_partition(
+        &self,
+        _select: &Select,
+        _partition: &Value,
+        _terms: &Terms,
+    ) -> Result<Vec<Found>, DbError> {
+        Err(DbError::Schema("partitioned search is unavailable".into()))
+    }
+
     fn insert(&self, insert: &Insert, index: &Reindex) -> Result<Option<i64>, DbError> {
         self.writable()?;
         let sql = Statement::new(self.schema).insert(insert, OnConflict::Fail)?;
