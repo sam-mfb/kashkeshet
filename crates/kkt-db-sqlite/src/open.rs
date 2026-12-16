@@ -13,6 +13,8 @@ use kkt_db::{
     Plan, Schema, Set, Step, Upgrade, Work,
 };
 use rusqlite::{Connection, TransactionBehavior};
+#[cfg(any(test, feature = "testing"))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -1067,6 +1069,24 @@ impl MemoryPlace {
 
     pub fn pending(&self, sets: &[Set]) -> Result<Vec<Upgrade>, DbError> {
         Evolver { conn: &self.conn }.pending(sets)
+    }
+
+    /// Counts the steps SQLite takes on this database from now on. The same
+    /// question over the same rows takes the same steps, so a test can tell
+    /// how the work grows with no clock.
+    pub fn count_steps(&self) -> Result<Arc<AtomicU64>, DbError> {
+        let steps = Arc::new(AtomicU64::new(0));
+        let counted = steps.clone();
+        lock(&self.conn)?
+            .progress_handler(
+                1,
+                Some(move || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .map_err(failed)?;
+        Ok(steps)
     }
 }
 

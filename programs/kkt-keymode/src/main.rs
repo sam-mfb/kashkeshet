@@ -502,6 +502,28 @@ mod tests {
         first_problem(problems).expect("a problem").rule
     }
 
+    /// An older database is upgraded on a copy, which takes its place: the
+    /// file at its path is then another one. No backup is made.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_database_is_upgraded_on_a_copy_with_no_backup() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = kkt_scratch::Dir::new("keymode-upgrade");
+        let path = dir.join("kkt.db");
+        let old = include_bytes!("../../../tests/migrations/v1_1_0.sqlite");
+        std::fs::write(&path, old).expect("a 1.1.0 database");
+        let file = || std::fs::metadata(&path).expect("the database").ino();
+        let before = file();
+
+        drop(super::open(&path).expect("upgrade and open"));
+        let upgraded = file();
+        assert_ne!(upgraded, before);
+        assert!(!dir.join("upgrade-backups").exists());
+
+        drop(super::open(&path).expect("open again"));
+        assert_eq!(file(), upgraded);
+    }
+
     /// The order bad settings are reported in, pinned: given every kind of
     /// problem at once, last first, each report names the next in this list.
     #[test]

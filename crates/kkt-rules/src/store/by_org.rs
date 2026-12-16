@@ -261,11 +261,17 @@ fn replacements() -> Vec<Step> {
             ],
             vec!["id"],
         )
-        .index("messages_v2_by_number", vec!["swarm", "number"])
+        // A question names its swarm beside the channel, the avatar or the
+        // time, so each index holds the swarm too: without it a database
+        // may walk the whole swarm by number instead. The rule that a number
+        // is given once in a swarm makes the index on those two.
         .index("messages_v2_by_org", vec!["org", "id"])
-        .index("messages_v2_by_channel", vec!["channel_id", "number"])
-        .index("messages_v2_by_time", vec!["created_at"])
-        .index("messages_v2_by_agent", vec!["agent_id", "number"])
+        .index(
+            "messages_v2_by_channel",
+            vec!["channel_id", "swarm", "number"],
+        )
+        .index("messages_v2_by_time", vec!["swarm", "created_at", "number"])
+        .index("messages_v2_by_agent", vec!["agent_id", "swarm", "number"])
         .constraint(Constraint::Positive("number"))
         .constraint(Constraint::Fixed("number"))
         .constraint(Constraint::Fixed("org"))
@@ -314,7 +320,8 @@ fn records() -> Vec<Step> {
             vec![
                 Column::key("id"),
                 Column::text("at"),
-                run("run_id"),
+                // Null for a change made outside a server run.
+                run("run_id").nullable(),
                 // Null when the server acted on its own.
                 Column::text("user").nullable().references("users", "id"),
                 // What it acted on, each null where the change has none.

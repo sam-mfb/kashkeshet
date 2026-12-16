@@ -1492,6 +1492,7 @@ dependencies = [
  "kkt-names",
  "kkt-provenance",
  "kkt-rules",
+ "kkt-scratch",
  "kkt-server",
  "kkt-shutdown",
  "kkt-shutdown-os",

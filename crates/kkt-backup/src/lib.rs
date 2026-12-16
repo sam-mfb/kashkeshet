@@ -5,8 +5,8 @@
 //! which server a backup acts on ([`backup_of`], from where the caller
 //! says this machine's server is), which key files a local backup holds
 //! ([`backup_keys`]), and where backups go ([`upgrade_backup_folder`],
-//! [`service_backup_folder`]). [`UnfinishedBackups`] and the functions over
-//! it decide what becomes of the backups of upgrades that did not finish.
+//! [`service_backup_folder`]). [`UnfinishedBackups`] decides
+//! what becomes of the backups of upgrades that did not finish.
 
 mod error;
 mod folders;
@@ -22,7 +22,7 @@ pub use folders::{service_backup_folder, upgrade_backup_folder};
 pub use keys::{AccessKeyFrom, BackupKeys, FileThere, backup_keys};
 pub use settings::{Problem, Settings};
 pub use source::{BackupOf, ServerHere, backup_of};
-pub use unfinished::{Settled, UnfinishedBackups, remove_partial, settle_marked, unmark_all};
+pub use unfinished::{Settled, UnfinishedBackups};
 
 use kkt_clock::Time;
 use std::path::{Path, PathBuf};

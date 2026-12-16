@@ -108,7 +108,7 @@ fn back_up(
     };
     let database = named(path).map_err(failed)?;
     // Before the new backup, so that what killed starts leave cannot add up.
-    match backup::remove_partial(&BACKUPS, &folder, &database) {
+    match BACKUPS.remove_partial(&folder, &database) {
         Ok(removed) => log_removed("unfinished backup", &removed),
         Err(e) => log(
             Level::Warn,
@@ -139,7 +139,7 @@ fn back_up(
     );
     // This start has its backup now, so an earlier one left behind only
     // takes space.
-    match backup::settle_marked(&BACKUPS, &folder, &database, &written) {
+    match BACKUPS.settle_marked(&folder, &database, &written) {
         Ok(settled) => log_removed("backup of an unfinished upgrade", &settled.removed),
         Err(e) => log(
             Level::Warn,
@@ -185,7 +185,7 @@ async fn failed(own: Own, upgrade: PendingUpgrade, source: UpgradeError) -> Serv
 /// Once the database at `path` is open and up to date: its backups are like
 /// any others, and after an upgrade the oldest past `prune_to` go.
 fn keep_backups(path: &Path, folder: &Path, prune_to: Option<usize>) -> Result<(), BackupError> {
-    backup::unmark_all(&BACKUPS, folder, &named(path)?)?;
+    BACKUPS.unmark_all(folder, &named(path)?)?;
     if let Some(keep) = prune_to {
         let removed = BACKUPS.prune(folder, keep)?;
         log_removed("old backup", &removed);

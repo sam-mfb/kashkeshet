@@ -30,6 +30,53 @@ pub trait UnfinishedBackups: Backups {
     /// Removes a marked backup, finished or partial. If this is cut short,
     /// what is left is a partial backup that is still marked.
     fn remove_marked(&self, backup: &Path) -> Result<(), BackupError>;
+
+    /// Before a start makes its own backup: removes the partial ones marked for
+    /// `database`, which are of no use, so that starts that are killed while
+    /// they make one leave at most one.
+    fn remove_partial(&self, folder: &Path, database: &Path) -> Result<Vec<PathBuf>, BackupError> {
+        let partial = self.marked_partial(folder, database)?;
+        for backup in &partial {
+            self.remove_marked(backup)?;
+        }
+        Ok(partial)
+    }
+
+    /// Once a start has its own finished backup, `new`: removes each earlier one
+    /// marked for `database` that holds exactly the same. One that differs may
+    /// be the only copy of what it holds, as after the person restored an older
+    /// backup, so it loses its mark and stays.
+    fn settle_marked(
+        &self,
+        folder: &Path,
+        database: &Path,
+        new: &Path,
+    ) -> Result<Settled, BackupError> {
+        let mut settled = Settled::default();
+        for earlier in self.marked(folder, database)? {
+            if earlier == new {
+                continue;
+            }
+            if self.same_database(&earlier, new)? {
+                self.remove_marked(&earlier)?;
+                settled.removed.push(earlier);
+            } else {
+                self.unmark(&earlier)?;
+                settled.kept.push(earlier);
+            }
+        }
+        Ok(settled)
+    }
+
+    /// Once the database is up to date: takes the mark off every backup marked
+    /// for it, and returns them.
+    fn unmark_all(&self, folder: &Path, database: &Path) -> Result<Vec<PathBuf>, BackupError> {
+        let marked = self.marked(folder, database)?;
+        for backup in &marked {
+            self.unmark(backup)?;
+        }
+        Ok(marked)
+    }
 }
 
 /// What became of the backups earlier starts left marked.
@@ -38,59 +85,4 @@ pub struct Settled {
     pub removed: Vec<PathBuf>,
     /// No longer marked, and kept.
     pub kept: Vec<PathBuf>,
-}
-
-/// Before a start makes its own backup: removes the partial ones marked for
-/// `database`, which are of no use, so that starts that are killed while
-/// they make one leave at most one.
-pub fn remove_partial(
-    backups: &impl UnfinishedBackups,
-    folder: &Path,
-    database: &Path,
-) -> Result<Vec<PathBuf>, BackupError> {
-    let partial = backups.marked_partial(folder, database)?;
-    for backup in &partial {
-        backups.remove_marked(backup)?;
-    }
-    Ok(partial)
-}
-
-/// Once a start has its own finished backup, `new`: removes each earlier one
-/// marked for `database` that holds exactly the same. One that differs may
-/// be the only copy of what it holds, as after the person restored an older
-/// backup, so it loses its mark and stays.
-pub fn settle_marked(
-    backups: &impl UnfinishedBackups,
-    folder: &Path,
-    database: &Path,
-    new: &Path,
-) -> Result<Settled, BackupError> {
-    let mut settled = Settled::default();
-    for earlier in backups.marked(folder, database)? {
-        if earlier == new {
-            continue;
-        }
-        if backups.same_database(&earlier, new)? {
-            backups.remove_marked(&earlier)?;
-            settled.removed.push(earlier);
-        } else {
-            backups.unmark(&earlier)?;
-            settled.kept.push(earlier);
-        }
-    }
-    Ok(settled)
-}
-
-/// Once the database is up to date: takes the mark off every backup marked
-/// for it, and returns them.
-pub fn unmark_all(
-    backups: &impl UnfinishedBackups,
-    folder: &Path,
-    database: &Path,
-) -> Result<Vec<PathBuf>, BackupError> {
-    let marked = backups.marked(folder, database)?;
-    for backup in &marked {
-        backups.unmark(backup)?;
-    }
-    Ok(marked)
 }

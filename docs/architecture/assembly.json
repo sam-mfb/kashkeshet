@@ -152,25 +152,6 @@
    ],
    "wiring": [
     {
-     "impl": "kkt-backup-os::OsBackups",
-     "crate": "kkt-backup",
-     "to": [
-      {
-       "at": "remove_partial",
-       "param": "backups"
-      },
-      {
-       "at": "settle_marked",
-       "param": "backups"
-      },
-      {
-       "at": "unmark_all",
-       "param": "backups"
-      }
-     ],
-     "note": "what becomes of the backups of upgrades that did not finish"
-    },
-    {
      "own": "the core's migrations, as kkt-rules' plan lists them, applied to the copy",
      "suppliers": [
       {
