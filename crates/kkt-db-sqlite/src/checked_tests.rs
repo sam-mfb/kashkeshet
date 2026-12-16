@@ -350,6 +350,8 @@ async fn a_finished_copy_is_described_and_read_by_its_plan_and_left_alone() {
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "journal_mode", "wal").unwrap();
         drop(conn);
+        // The opens above made the guard; a copy comes with none.
+        std::fs::remove_file(scratch.join("copy.db.guard")).unwrap();
         let (files, bytes) = (files_in(&scratch), std::fs::read(&path).unwrap());
         assert_eq!(files, ["copy.db"]);
 
