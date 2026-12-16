@@ -194,6 +194,66 @@ fn first_line_difference(now: &str, pinned: &str) -> String {
     )
 }
 
+/// The fixture with every avatar last seen in the same second, and
+/// `old-wren` registered at `wren`: the order 1.1.0 lists the avatars in,
+/// asked as it asks, and the order this version does.
+async fn tied_orders(test: &str, wren: &str) -> (Vec<String>, Vec<String>) {
+    let dir = temp_dir(test);
+    let path = copy_fixture(dir.path(), "ties.sqlite");
+    let conn = Connection::open(&path).expect("open");
+    conn.execute_batch("UPDATE agents SET last_seen = '2026-11-20T00:00:00Z'")
+        .expect("the same last second");
+    conn.execute(
+        "UPDATE agents SET created_at = ?1 WHERE name = 'old-wren'",
+        [wren],
+    )
+    .expect("when it registered");
+    let before: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM agents WHERE hidden = 0 AND swarm = 'sw_main'
+             ORDER BY coalesce(last_seen, created_at) DESC",
+        )
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .expect("1.1.0's order");
+    drop(conn);
+
+    let access = kkt_rules::DirectAccess::new(
+        kashkeshet::machine::database::open(&path).expect("upgrade"),
+        kkt_api_agent::SwarmId::main(),
+        std::sync::Arc::new(kkt_clock_system::SystemClock),
+    );
+    let operator = kkt_api_agent::Operator::new(
+        kkt_api_agent::Permissions::of(
+            &[kkt_api_agent::Permission::Read],
+            kkt_api_agent::Scope::Server,
+            kkt_api_agent::UserId::main(),
+            None,
+        ),
+        kkt_api_agent::Audit::CommandLine,
+    );
+    let after = access.agents(&operator).await.expect("the avatars");
+    (
+        before,
+        after.into_iter().map(|agent| agent.handle).collect(),
+    )
+}
+
+/// Avatars last seen in the same second keep kkt 1.1.0's order, which is the
+/// order its table holds them in: that in which they registered. Where the
+/// times they registered at say otherwise, as after a clock was set back,
+/// this version goes by the times, which is all the new tables keep.
+#[tokio::test]
+async fn avatars_last_seen_together_are_in_the_order_they_registered() {
+    let (before, after) = tied_orders("v1_1_0-ties", "2026-09-05T00:00:00Z").await;
+    assert_eq!(before[..3], ["amber-falcon", "brave-otter", "old-wren"]);
+    assert_eq!(after, before);
+
+    let (before, after) = tied_orders("v1_1_0-set-back", "2026-08-15T07:30:00Z").await;
+    assert_eq!(before[..3], ["amber-falcon", "brave-otter", "old-wren"]);
+    assert_eq!(after[..3], ["old-wren", "amber-falcon", "brave-otter"]);
+    assert_eq!(after[3..], before[3..]);
+}
+
 #[test]
 fn the_v1_1_0_fixture_is_clean_and_has_counters_above_its_rows() {
     let dir = temp_dir("v1_1_0-inspect");

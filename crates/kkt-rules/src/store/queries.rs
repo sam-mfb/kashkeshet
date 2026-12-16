@@ -763,7 +763,8 @@ impl Reader<'_> {
         )
     }
 
-    /// Every agent, most recently seen first.
+    /// Every agent, most recently seen first. Times are whole seconds, so
+    /// several may share one: those are in the order they registered.
     pub fn agents_by_last_seen(&self, swarm: &SwarmId) -> StoreResult<Vec<AgentRecord>> {
         let select = agents_select()
             .filter(eq("hidden", false))
@@ -771,7 +772,8 @@ impl Reader<'_> {
             .order(Sort::Desc(OrderBy::FirstOf(
                 col("last_seen"),
                 col("created_at"),
-            )));
+            )))
+            .order(Sort::asc(col("id")));
         rows(self.select(&select)?, agent_from_row)
     }
 
@@ -982,7 +984,12 @@ impl Reader<'_> {
 
     /// Up to `limit` messages `filter` covers, oldest first.
     pub fn newer_messages(&self, filter: &NewerFilter, n: usize) -> StoreResult<Vec<Message>> {
-        self.messages_after(filter.after_id, self.places(filter)?, n)
+        self.messages_after(
+            filter.scope.swarm(),
+            filter.after_id,
+            self.places(filter)?,
+            n,
+        )
     }
 
     pub fn count_newer_messages(&self, filter: &NewerFilter) -> StoreResult<i64> {
@@ -1003,26 +1010,48 @@ impl Reader<'_> {
         Ok(in_each(filter.scope.swarm(), Some(&covered)))
     }
 
-    /// Up to `n` messages above `after_id` in `places`, which share none,
-    /// oldest first.
+    /// Up to `n` messages of `swarm` above `after_id` in `places`, which
+    /// share none, oldest first. Of several places, each gives only its
+    /// first numbers, and the messages are read once it is known which they
+    /// are: they may be long, and most of them not wanted.
     fn messages_after(
         &self,
+        swarm: &SwarmId,
         after_id: i64,
         places: Vec<Condition>,
         n: usize,
     ) -> StoreResult<Vec<Message>> {
-        let mut found: Vec<Message> = Vec::new();
-        for place in places {
-            let select = messages_select()
+        let first = |select: Select, place: Condition| {
+            select
                 .filter(place)
                 .filter(Condition::Gt(col("number"), after_id.into()))
                 .order(Sort::asc(col("number")))
-                .limit(limit(n));
-            found.extend(rows(self.select(&select)?, message_from_row)?);
+                .limit(limit(n))
+        };
+        let mut places = places;
+        if places.len() == 1
+            && let Some(place) = places.pop()
+        {
+            return rows(
+                self.select(&first(messages_select(), place))?,
+                message_from_row,
+            );
         }
-        found.sort_by_key(|message| message.id);
-        found.truncate(n);
-        Ok(found)
+        let mut numbers: Vec<i64> = Vec::new();
+        for place in places {
+            let select = first(Select::columns("messages_v2", &["number"]), place);
+            numbers.extend(rows(self.select(&select)?, |r| Ok(r.get::<i64>(0)?))?);
+            numbers.sort_unstable();
+            numbers.truncate(n);
+        }
+        let select = messages_select()
+            .filter(in_swarm(swarm))
+            .filter(Condition::OneOf(
+                col("number"),
+                numbers.into_iter().map(Value::from).collect(),
+            ))
+            .order(Sort::asc(col("number")));
+        rows(self.select(&select)?, message_from_row)
     }
 
     /// How many messages [`Reader::messages_after`] covers, with no limit.
@@ -1328,7 +1357,7 @@ impl Reader<'_> {
         channel_ids: Option<&[String]>,
         n: usize,
     ) -> StoreResult<Vec<Message>> {
-        self.messages_after(after_id, in_each(swarm, channel_ids), n)
+        self.messages_after(swarm, after_id, in_each(swarm, channel_ids), n)
     }
 
     /// How many messages [`Reader::any_newer_messages`] covers, with no limit.

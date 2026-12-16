@@ -16,7 +16,9 @@ the section for `X.Y.Z`.
 - **The database is upgraded when the server first starts.** The new tables
   hold everything the old ones did, and what agents and the web page show
   does not change. An older kkt cannot open the upgraded file; to go back,
-  restore a backup made before the upgrade.
+  restore a backup made before the upgrade. One order can differ: of avatars
+  last seen in the same second, two that registered in the same second too
+  are now in name order.
 
 ### For crates that depend on kkt's crates by git
 

@@ -393,6 +393,93 @@ async fn listed_channels_answer_as_one_question_over_them_all_would() {
     }
 }
 
+/// A page from many backlogged channels reads the bodies on that page and no
+/// others, however many channels are listed.
+#[tokio::test]
+async fn a_page_from_many_channels_reads_only_its_own_bodies() {
+    const CHANNELS: usize = 30;
+    const PAGE: usize = 10;
+    const BODY: usize = 1000;
+    let place = kkt_db::testing::FastPlace::new().expect("an in-memory database");
+    let backend = place.open_plans(&[plan()]).expect("the core's tables");
+    let counted = kkt_db::testing::FaultyBackend::new(backend);
+    let db = Db::new(std::sync::Arc::new(counted.clone()));
+    let ids: Vec<String> = (0..CHANNELS).map(|i| format!("ch_{i}")).collect();
+    let made = ids.clone();
+    db.write(move |w| {
+        let home = SwarmId::main();
+        w.insert_server_run(&run("1.0.0"))?;
+        w.insert_agent(&home, &UserId::main(), &avatar("a", ""))?;
+        for id in &made {
+            w.insert_channel(&home, &open_channel(id, "a"))?;
+            w.add_member(&home, id, "a", T)?;
+        }
+        for _ in 0..PAGE {
+            for id in &made {
+                let long = NewMessageRecord {
+                    body: "x".repeat(BODY),
+                    ..message(id, "a")
+                };
+                w.insert_message(&home, &long)?;
+            }
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .expect("a backlog in every channel");
+
+    for admin in [false, true] {
+        let before = counted.text_given();
+        let ids = ids.clone();
+        let page = db
+            .read(move |r| {
+                if admin {
+                    return r.any_newer_messages(&SwarmId::main(), 0, Some(&ids), PAGE);
+                }
+                let filter = NewerFilter {
+                    scope: joined("a"),
+                    after_id: 0,
+                    channel_ids: Some(ids),
+                };
+                r.newer_messages(&filter, PAGE)
+            })
+            .await
+            .expect("a page");
+        assert_eq!(page.len(), PAGE);
+        let given = counted.text_given() - before;
+        assert!(given >= (PAGE * BODY) as u64, "{given}");
+        assert!(
+            given < (2 * PAGE * BODY) as u64,
+            "{given} bytes for the page"
+        );
+    }
+}
+
+/// Several avatars last seen in the same second are in the order they
+/// registered, whatever their names or tokens.
+#[tokio::test]
+async fn avatars_last_seen_together_are_in_the_order_they_registered() {
+    let db = memory();
+    let names = ["mole", "wren", "ant", "toad", "bee"];
+    db.write(move |w| {
+        w.insert_server_run(&run("1.0.0"))?;
+        for (i, name) in names.iter().enumerate() {
+            let agent = avatar(name, &format!("{}", 9 - i));
+            w.insert_agent(&SwarmId::main(), &UserId::main(), &agent)?;
+        }
+        w.set_last_seen(&SwarmId::main(), "toad", "2026-10-24T00:00:00Z")?;
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .expect("avatars");
+    let order = db
+        .read(|r| r.agents_by_last_seen(&SwarmId::main()))
+        .await
+        .expect("avatars");
+    let order: Vec<_> = order.into_iter().map(|agent| agent.name).collect();
+    assert_eq!(order, ["toad", "mole", "wren", "ant", "bee"]);
+}
+
 #[tokio::test]
 async fn runs_are_listed_newest_first_and_stamp_what_they_create() {
     let db = world(&[("ch_open", "a", "hello")]).await;

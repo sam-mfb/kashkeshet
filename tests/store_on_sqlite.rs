@@ -172,9 +172,9 @@ async fn a_read_costs_the_same_however_many_messages_the_swarm_has() {
     for (&(name, few), &(_, many)) in few.iter().zip(&many) {
         let allowed = match name {
             "the front page" => (MANY - FEW) as u64 * FRONT_PAGE_STEPS_A_MESSAGE,
-            // A walk takes several steps a message. A search varies by less
-            // than this, with how its index is laid out.
-            _ => (MANY - FEW) as u64 / 4,
+            // How a search's index is laid out varies with what is in it.
+            "a rare word" => few / 5,
+            _ => few / 10,
         };
         assert!(
             many <= few + allowed,
