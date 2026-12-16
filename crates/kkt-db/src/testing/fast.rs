@@ -261,11 +261,11 @@ impl EvolveChecked for FastPlace {
     }
 
     fn pending_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
-        crate::pending_plans(self, plans)
+        super::pending_plans(self, plans)
     }
 
     fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
-        crate::migrate_plans(self, plans)
+        super::migrate_plans(self, plans)
     }
 }
 

@@ -6,7 +6,7 @@ use crate::{Connection, Count, DbError, Evolve, Group, Row, Schema, Select, Step
 mod plans;
 mod schema;
 
-pub use plans::{migrate_plans, pending_plans};
+pub use plans::{PlannedMigration, pending_plans, plan_migrations};
 pub use schema::Replacement;
 
 #[derive(Clone, Debug)]
@@ -28,12 +28,18 @@ pub struct Pair {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CheckedStep {
+    /// Makes the selected columns unique together. Rows with null in any
+    /// of the selected columns do not clash. A clash is
+    /// [`crate::ConstraintKind::Unique`] with no column.
     AddUnique {
         table: &'static str,
         columns: Vec<&'static str>,
     },
     /// Each local column must agree with its counterpart in the referenced row.
     /// `reference` names the local column that contains the reference.
+    /// A null reference or its declared exempt value has no row to compare.
+    /// For a reference to a row, null matches only null. A mismatch is a
+    /// [`crate::ConstraintKind::Reference`] error on the reference column.
     AddMatching {
         table: &'static str,
         reference: &'static str,

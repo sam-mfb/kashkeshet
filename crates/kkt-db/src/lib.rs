@@ -41,8 +41,8 @@ pub mod testing;
 
 pub use change::{Assign, Delete, Insert, Update};
 pub use checked::{
-    CheckedMigration, CheckedStep, EvolveChecked, Migration, Pair, Plan, ReadOnly, Replacement,
-    migrate_plans, pending_plans,
+    CheckedMigration, CheckedStep, EvolveChecked, Migration, Pair, Plan, PlannedMigration,
+    ReadOnly, Replacement, pending_plans, plan_migrations,
 };
 pub use connection::{Backend, BackendConnection, BackendExt, Connection, Done, Work};
 pub use migration::{Evolve, Legacy, Set, Step, Upgrade};

@@ -185,7 +185,13 @@ impl CheckedStep {
                         table.name
                     )));
                 }
-                for (local, remote) in columns {
+                for (i, (local, remote)) in columns.iter().enumerate() {
+                    if columns[..i].iter().any(|(a, b)| a == local || b == remote) {
+                        return Err(DbError::Schema(format!(
+                            "{}: matching names a column twice",
+                            table.name
+                        )));
+                    }
                     let local = table.require(local)?;
                     let remote = target.require(remote)?;
                     let kind = |ty| {

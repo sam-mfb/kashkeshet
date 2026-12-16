@@ -24,6 +24,9 @@ pub async fn conformance_checked(make: impl Fn() -> Box<dyn CheckedPlace>) {
     for initial in [0, 3] {
         empty_replacement(make(), initial).await;
     }
+    checked_constraints(make()).await;
+    constraint_copy_failure(make(), ConstraintKind::Unique).await;
+    constraint_copy_failure(make(), ConstraintKind::Reference).await;
     check_failure(make()).await;
     drop_failure(make()).await;
     with_an_existing_second_plan(make());
@@ -341,6 +344,205 @@ async fn empty_replacement(place: Box<dyn CheckedPlace>, total: i64) {
     assert_eq!(next, Some(total + 1));
 }
 
+fn constraint_steps() -> Vec<Step> {
+    vec![
+        Step::AddTable(Table::new(
+            "owners",
+            vec![Column::int("id"), Column::text("label").nullable()],
+            vec!["id"],
+        )),
+        Step::AddTable(entries("entries")),
+    ]
+}
+
+fn entries(name: &'static str) -> Table {
+    Table::new(
+        name,
+        vec![
+            Column::int("id"),
+            Column::int("owner")
+                .nullable()
+                .references("owners", "id")
+                .except(-1),
+            Column::text("label").nullable(),
+            Column::text("bucket").nullable(),
+            Column::text("name").nullable(),
+        ],
+        vec!["id"],
+    )
+}
+
+fn constraint_plan() -> Plan {
+    Plan {
+        name: "entries",
+        migrations: vec![
+            Migration::Ordinary(constraint_steps()),
+            Migration::Checked(CheckedMigration {
+                steps: vec![Step::AddTable(entries("new_entries"))],
+                checked: vec![
+                    CheckedStep::AddUnique {
+                        table: "new_entries",
+                        columns: vec!["bucket", "name"],
+                    },
+                    CheckedStep::AddMatching {
+                        table: "new_entries",
+                        reference: "owner",
+                        columns: vec![("label", "label")],
+                    },
+                ],
+                pairs: vec![Pair {
+                    old: "entries",
+                    new: "new_entries",
+                    copy: |c| {
+                        for row in c.select(
+                            &Select::columns(
+                                "entries",
+                                &["id", "owner", "label", "bucket", "name"],
+                            )
+                            .order(Sort::asc(col("id"))),
+                        )? {
+                            c.insert(&entry(
+                                "new_entries",
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get::<Option<String>>(2)?.as_deref(),
+                                row.get::<Option<String>>(3)?.as_deref(),
+                                row.get::<Option<String>>(4)?.as_deref(),
+                            ))?;
+                        }
+                        Ok(())
+                    },
+                    check: |c| {
+                        assert_eq!(c.count(&count("entries"))?, c.count(&count("new_entries"))?);
+                        Ok(())
+                    },
+                    carry_key: false,
+                }],
+            }),
+        ],
+    }
+}
+
+fn entry(
+    table: &'static str,
+    id: i64,
+    owner: Option<i64>,
+    label: Option<&str>,
+    bucket: Option<&str>,
+    name: Option<&str>,
+) -> Insert {
+    Insert::new(table)
+        .value("id", id)
+        .value("owner", owner)
+        .value("label", label)
+        .value("bucket", bucket)
+        .value("name", name)
+}
+
+fn open_constraint_db(place: &dyn CheckedPlace) -> Arc<dyn Backend> {
+    place
+        .open(&[Set {
+            name: "entries",
+            migrations: vec![constraint_steps()],
+        }])
+        .unwrap()
+}
+
+fn expected_constraint(kind: ConstraintKind) -> DbError {
+    DbError::Constraint {
+        table: "new_entries".into(),
+        column: (kind == ConstraintKind::Reference).then(|| "owner".into()),
+        kind,
+    }
+}
+
+async fn checked_constraints(place: Box<dyn CheckedPlace>) {
+    let db = open_constraint_db(&*place);
+    BackendExt::write(&*db, |c| {
+        c.insert(&Insert::new("owners").value("id", 1))?;
+        c.insert(&Insert::new("owners").value("id", 2).value("label", "blue"))?;
+        for row in [
+            entry("entries", 1, Some(1), None, None, Some("same")),
+            entry("entries", 2, Some(2), Some("blue"), None, Some("same")),
+            entry("entries", 3, None, Some("skipped"), Some("same"), None),
+            entry("entries", 4, Some(-1), Some("exempt"), Some("same"), None),
+            entry("entries", 5, Some(1), None, Some("one"), Some("two")),
+        ] {
+            c.insert(&row)?;
+        }
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    let db = place.open_plans(&[constraint_plan()]).unwrap();
+    BackendExt::write(&*db, |c| {
+        assert_eq!(c.count(&count("new_entries"))?, 5);
+        let insert =
+            |owner, label, bucket, name| entry("new_entries", 6, owner, label, bucket, name);
+        assert_eq!(
+            c.insert(&insert(None, None, Some("one"), Some("two"))),
+            Err(expected_constraint(ConstraintKind::Unique)),
+        );
+        for row in [
+            insert(Some(1), Some("blue"), None, None),
+            insert(Some(2), None, None, None),
+        ] {
+            assert_eq!(
+                c.insert(&row),
+                Err(expected_constraint(ConstraintKind::Reference))
+            );
+        }
+        assert_eq!(c.count(&count("new_entries"))?, 5);
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+}
+
+async fn constraint_copy_failure(place: Box<dyn CheckedPlace>, kind: ConstraintKind) {
+    let db = open_constraint_db(&*place);
+    BackendExt::write(&*db, move |c| {
+        c.insert(&Insert::new("owners").value("id", 1).value("label", "blue"))?;
+        c.insert(&entry(
+            "entries",
+            1,
+            Some(1),
+            Some("blue"),
+            Some("one"),
+            Some("two"),
+        ))?;
+        let (label, name) = if kind == ConstraintKind::Reference {
+            ("green", "three")
+        } else {
+            ("blue", "two")
+        };
+        c.insert(&entry(
+            "entries",
+            2,
+            Some(1),
+            Some(label),
+            Some("one"),
+            Some(name),
+        ))?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        place.migrate_plans(&[constraint_plan()]),
+        Err(expected_constraint(kind))
+    );
+    assert_eq!(place.version("entries").unwrap(), 1);
+    let db = open_constraint_db(&*place);
+    BackendExt::read(&*db, |c| {
+        assert_eq!(c.count(&count("entries"))?, 2);
+        schema_error(c.count(&count("new_entries")));
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+}
+
 async fn check_failure(place: Box<dyn CheckedPlace>) {
     let db = place.open(&[old()]).unwrap();
     insert_then_delete(&*db, 4, &[3]).await;
@@ -559,7 +761,49 @@ fn refused_declarations(place: Box<dyn CheckedPlace>) {
     });
     let mut duplicate = migration();
     duplicate.pairs.push(duplicate.pairs[0].clone());
-    for invalid in [kept_child, search, duplicate] {
+    let mut existing_replacement = migration();
+    existing_replacement.pairs[0].new = "child";
+    let mut missing_new_key = migration();
+    let Step::AddTable(table) = &mut missing_new_key.steps[0] else {
+        unreachable!("fixture starts with a table");
+    };
+    table.columns[0] = Column::int("id");
+    let mut invalid = vec![
+        kept_child,
+        search,
+        duplicate,
+        existing_replacement,
+        missing_new_key,
+    ];
+    for step in [
+        CheckedStep::AddUnique {
+            table: "new_child",
+            columns: vec![],
+        },
+        CheckedStep::AddUnique {
+            table: "new_child",
+            columns: vec!["name", "name"],
+        },
+        CheckedStep::AddUnique {
+            table: "new_child",
+            columns: vec!["missing"],
+        },
+        CheckedStep::AddUnique {
+            table: "child",
+            columns: vec!["name"],
+        },
+        matching("parent", vec![]),
+        matching("parent", vec![("label", "label"), ("label", "label")]),
+        matching("parent", vec![("missing", "label")]),
+        matching("parent", vec![("label", "missing")]),
+        matching("name", vec![("label", "label")]),
+        matching("parent", vec![("label", "id")]),
+    ] {
+        let mut migration = migration();
+        migration.checked = vec![step];
+        invalid.push(migration);
+    }
+    for invalid in invalid {
         schema_error(Schema::latest_plans(&plans(invalid.clone())));
         schema_error(place.pending_plans(&plans(invalid.clone())));
         schema_error(place.apply_checked("example", 2, &before, &before, &invalid));
@@ -568,4 +812,23 @@ fn refused_declarations(place: Box<dyn CheckedPlace>) {
     // table behind, even when the call goes straight to the backend.
     schema_error(place.apply_checked("example", 2, &before, &Schema::default(), &migration()));
     assert_eq!(place.version("example").unwrap(), 1);
+
+    let mut missing_old_key = plans(migration());
+    let Migration::Ordinary(steps) = &mut missing_old_key[0].migrations[0] else {
+        unreachable!("fixture starts with an ordinary migration");
+    };
+    let Step::AddTable(table) = &mut steps[0] else {
+        unreachable!("fixture starts with a table");
+    };
+    table.columns[0] = Column::int("id");
+    schema_error(Schema::latest_plans(&missing_old_key));
+    schema_error(place.pending_plans(&missing_old_key));
+}
+
+fn matching(reference: &'static str, columns: Vec<(&'static str, &'static str)>) -> CheckedStep {
+    CheckedStep::AddMatching {
+        table: "new_child",
+        reference,
+        columns,
+    }
 }

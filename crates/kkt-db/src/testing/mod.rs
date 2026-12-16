@@ -23,6 +23,47 @@ use crate::{
 };
 use std::sync::{Arc, Mutex};
 
+fn recorded_versions<'a>(
+    backend: &impl crate::EvolveChecked,
+    plans: &'a [crate::Plan],
+) -> Result<Vec<(&'a crate::Plan, u32)>, DbError> {
+    plans
+        .iter()
+        .map(|plan| Ok((plan, backend.version(plan.name)?)))
+        .collect()
+}
+
+fn pending_plans(
+    backend: &impl crate::EvolveChecked,
+    plans: &[crate::Plan],
+) -> Result<Vec<crate::Upgrade>, DbError> {
+    crate::pending_plans(&recorded_versions(backend, plans)?)
+}
+
+fn migrate_plans(
+    backend: &impl crate::EvolveChecked,
+    plans: &[crate::Plan],
+) -> Result<Vec<crate::Upgrade>, DbError> {
+    let (upgrades, migrations) = crate::plan_migrations(&recorded_versions(backend, plans)?)?;
+    for next in migrations {
+        match next.migration {
+            crate::Migration::Ordinary(steps) => {
+                backend.apply(next.set, next.version, &next.before, &next.after, steps)?;
+            }
+            crate::Migration::Checked(migration) => {
+                backend.apply_checked(
+                    next.set,
+                    next.version,
+                    &next.before,
+                    &next.after,
+                    migration,
+                )?;
+            }
+        }
+    }
+    Ok(upgrades)
+}
+
 fn counter_not_carried(pair: &Pair) -> DbError {
     DbError::Backend(format!(
         "{} did not carry {}'s key counter",
