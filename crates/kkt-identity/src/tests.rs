@@ -1,9 +1,12 @@
 use super::testing::FixedIdentify;
 use super::*;
-use kkt_api_agent::{Audit, Code, Permission, Permissions};
+use kkt_records::{Audit, Code, Permission, Permissions, Scope};
 
 fn reader() -> Operator {
-    Operator::new(Permissions::of(&[Permission::Read]), Audit::WebPage)
+    Operator::new(
+        Permissions::of(&[Permission::Read], Scope::Server, UserId::main(), None),
+        Audit::WebPage,
+    )
 }
 
 #[tokio::test]
@@ -16,6 +19,14 @@ async fn a_fixed_identity_gives_the_swarm_and_operator_it_was_given() {
     assert_eq!(
         fixed.newcomer(&Principal::Anyone).await.ok(),
         Some(SwarmId::new("sw_test"))
+    );
+    assert_eq!(
+        fixed.org(&Principal::Anyone).await.ok(),
+        Some(OrgId::main())
+    );
+    assert_eq!(
+        fixed.newcomer_owner(&Principal::Anyone).await.ok(),
+        Some(UserId::main())
     );
     let who = fixed
         .operator(&Principal::Anyone)

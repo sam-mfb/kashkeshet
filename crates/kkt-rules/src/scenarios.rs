@@ -122,11 +122,16 @@ pub(crate) const ACTIVITY_BUCKET: Duration = Duration::from_secs(10);
 /// The web page's operator: every permission.
 pub(crate) fn web_page() -> Operator {
     Operator::new(
-        Permissions::of(&[
-            Permission::Read,
-            Permission::Change,
-            Permission::IssueRecoveryCodes,
-        ]),
+        Permissions::of(
+            &[
+                Permission::Read,
+                Permission::Change,
+                Permission::IssueRecoveryCodes,
+            ],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::WebPage,
     )
 }
@@ -134,7 +139,12 @@ pub(crate) fn web_page() -> Operator {
 /// An admin agent under a named admin key: read and change.
 pub(crate) fn admin_named(name: names::AdminName) -> Operator {
     Operator::new(
-        Permissions::of(&[Permission::Read, Permission::Change]),
+        Permissions::of(
+            &[Permission::Read, Permission::Change],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::AdminEndpoint {
             key_name: Some(name.to_string()),
         },
@@ -144,7 +154,7 @@ pub(crate) fn admin_named(name: names::AdminName) -> Operator {
 /// An admin agent under an admin key with no name: read only.
 pub(crate) fn unnamed_admin() -> Operator {
     Operator::new(
-        Permissions::of(&[Permission::Read]),
+        Permissions::of(&[Permission::Read], Scope::Server, UserId::main(), None),
         Audit::AdminEndpoint { key_name: None },
     )
 }
@@ -601,11 +611,16 @@ pub(crate) fn lacks(result: Result<()>, permission: Permission) {
 /// permission, recorded as the command line.
 pub(crate) fn command_line() -> Operator {
     Operator::new(
-        Permissions::of(&[
-            Permission::Read,
-            Permission::Change,
-            Permission::IssueRecoveryCodes,
-        ]),
+        Permissions::of(
+            &[
+                Permission::Read,
+                Permission::Change,
+                Permission::IssueRecoveryCodes,
+            ],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::CommandLine,
     )
 }

@@ -6,7 +6,7 @@
 
 use super::AdmissionGate;
 use kkt_admission::{Admission, Principal, WebAdmission};
-use kkt_api_agent::{Actor, Agent, NewChannel, Operator, SwarmId};
+use kkt_api_agent::{Actor, Agent, NewChannel, Operator, OrgId, SwarmId, UserId};
 use kkt_api_operator::{LaneSave, OperatorApi};
 use kkt_clock::Span;
 use kkt_clock::testing::FixedClock;
@@ -49,6 +49,14 @@ impl Identify for InOther {
     }
 
     fn newcomer<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, SwarmId> {
+        unreachable!("the web page registers no one")
+    }
+
+    fn org<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, OrgId> {
+        unreachable!("the web page lists no lanes to take")
+    }
+
+    fn newcomer_owner<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, UserId> {
         unreachable!("the web page registers no one")
     }
 

@@ -55,6 +55,25 @@ impl Rules {
         registered
     }
 
+    /// As [`Rules::register_with_client`], with the new avatar owned by
+    /// `owner`. The one user there is is `user_main`, who owns every avatar;
+    /// any other is refused as `not_found`, registering nothing.
+    pub async fn register_owned(
+        &self,
+        owner: UserId,
+        client: Option<ClientInfo>,
+        proposed: Option<String>,
+        lane: Option<String>,
+    ) -> Result<Registration> {
+        if owner != UserId::main() {
+            return Err(RuleError::new(
+                Code::NotFound,
+                format!("no user {}. Nothing was registered.", owner.as_str()),
+            ));
+        }
+        self.register_with_client(client, proposed, lane).await
+    }
+
     async fn insert_new_agent(
         &self,
         client: Option<ClientInfo>,
@@ -335,15 +354,6 @@ fn clean_description(text: &str, max_chars: usize) -> Result<Option<String>> {
         )));
     }
     Ok(Some(text.to_string()))
-}
-
-/// Refuses a change from an operator without [`Permission::Change`].
-/// Each rule that makes a change calls this before anything else.
-pub(super) fn may_change(actor: &Actor) -> Result<()> {
-    match actor {
-        Actor::Avatar(_) => Ok(()),
-        Actor::Operator(operator) => operator.may(Permission::Change),
-    }
 }
 
 // Agents see revoked avatars like any other: their handles and messages stay.

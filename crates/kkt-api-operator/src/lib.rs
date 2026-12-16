@@ -4,6 +4,9 @@
 //! happen ([`Notice`], [`Notices`]). The records every level shares are
 //! kkt-records'.
 //!
+//! The feature `multi_org` adds what only a product with several orgs uses:
+//! the org's announcement and the change log.
+//!
 //! A contract crate: traits and plain values. kkt-rules implements it; each
 //! operation checks the operator's permissions itself. Every operation gives
 //! back kkt-records' `Answer`, a boxed future, so the traits work through
@@ -12,12 +15,16 @@
 mod changes;
 mod lanes;
 mod notices;
+#[cfg(feature = "multi_org")]
+mod orgs;
 mod stale;
 mod views;
 
 pub use changes::*;
 pub use lanes::*;
 pub use notices::*;
+#[cfg(feature = "multi_org")]
+pub use orgs::*;
 pub use stale::*;
 pub use views::*;
 

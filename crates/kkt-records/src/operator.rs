@@ -13,18 +13,63 @@ pub enum Permission {
     IssueRecoveryCodes,
 }
 
-/// The permissions an operator holds.
+/// How far an operator reaches from the swarm it acts in, and the level an
+/// operation belongs to. Ordered: `Swarm` < `Org` < `Server`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Scope {
+    /// The swarm the operator acts in: its channels, avatars, memberships,
+    /// memory and messages.
+    Swarm,
+    /// That swarm's org: its lanes and its announcement too.
+    Org,
+    /// The server: the server announcement and server runs too.
+    Server,
+}
+
+/// What an operator may do, how far it reaches, the user it acts as, and the
+/// swarm it was identified for.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Permissions(BTreeSet<Permission>);
+pub struct Permissions {
+    held: BTreeSet<Permission>,
+    scope: Scope,
+    user: UserId,
+    swarm: Option<SwarmId>,
+}
 
 impl Permissions {
-    /// Exactly the permissions listed.
-    pub fn of(list: &[Permission]) -> Permissions {
-        Permissions(list.iter().copied().collect())
+    /// Exactly the permissions listed, reaching as far as `scope`, for an
+    /// operator acting as `user`. `swarm` is the one swarm the operator was
+    /// identified for, which binds it: in any other swarm the rules refuse
+    /// it as `not_found`. `None` is an operator bound to no one swarm. The
+    /// caller states all four: none has a default.
+    pub fn of(
+        list: &[Permission],
+        scope: Scope,
+        user: UserId,
+        swarm: Option<SwarmId>,
+    ) -> Permissions {
+        Permissions {
+            held: list.iter().copied().collect(),
+            scope,
+            user,
+            swarm,
+        }
     }
 
     pub fn has(&self, permission: Permission) -> bool {
-        self.0.contains(&permission)
+        self.held.contains(&permission)
+    }
+
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    pub fn user(&self) -> &UserId {
+        &self.user
+    }
+
+    pub fn swarm(&self) -> Option<&SwarmId> {
+        self.swarm.as_ref()
     }
 }
 
@@ -66,23 +111,51 @@ impl Operator {
         Operator { permissions, audit }
     }
 
-    /// Refuses, as `unauthenticated`, an operator without `permission`.
-    /// The refusal is marked [`Refusal::LacksPermission`], so the edge that
-    /// admitted the operator can say how to get it.
+    /// The user this operator acts as.
+    pub fn user(&self) -> &UserId {
+        self.permissions.user()
+    }
+
+    /// How far this operator reaches.
+    pub fn scope(&self) -> Scope {
+        self.permissions.scope()
+    }
+
+    /// The swarm this operator was identified for, when it is bound to one.
+    pub fn swarm(&self) -> Option<&SwarmId> {
+        self.permissions.swarm()
+    }
+
+    /// As [`Operator::may_at`], at [`Scope::Server`]: a rule that names no
+    /// level is refused to an operator that reaches less than the server.
     pub fn may(&self, permission: Permission) -> Result<()> {
-        if self.permissions.has(permission) {
-            return Ok(());
-        }
+        self.may_at(permission, Scope::Server)
+    }
+
+    /// Refuses, as `unauthenticated`, an operator without `permission`, or
+    /// whose scope does not cover `level`, the level of what it asks for.
+    /// Either refusal is marked [`Refusal::LacksPermission`], so the edge
+    /// that admitted the operator can say how to get it.
+    pub fn may_at(&self, permission: Permission, level: Scope) -> Result<()> {
         let what = match permission {
             Permission::Read => "read",
             Permission::Change => "make changes",
             Permission::IssueRecoveryCodes => "issue recovery codes",
         };
-        Err(RuleError::new(
-            Code::Unauthenticated,
-            format!("this operator may not {what}"),
-        )
-        .because(Refusal::LacksPermission(permission)))
+        let message = if !self.permissions.has(permission) {
+            format!("this operator may not {what}")
+        } else if self.scope() < level {
+            let reach = match self.scope() {
+                Scope::Swarm => "swarm",
+                Scope::Org => "org",
+                Scope::Server => "server",
+            };
+            format!("this operator may not {what} beyond its {reach}")
+        } else {
+            return Ok(());
+        };
+        Err(RuleError::new(Code::Unauthenticated, message)
+            .because(Refusal::LacksPermission(permission)))
     }
 }
 
@@ -90,13 +163,17 @@ impl Operator {
 mod tests {
     use super::*;
 
+    fn key_mode(list: &[Permission]) -> Permissions {
+        Permissions::of(list, Scope::Server, UserId::main(), None)
+    }
+
     #[test]
     fn permissions_hold_exactly_what_was_listed() {
-        let read_only = Permissions::of(&[Permission::Read]);
+        let read_only = key_mode(&[Permission::Read]);
         assert!(read_only.has(Permission::Read));
         assert!(!read_only.has(Permission::Change));
         assert!(!read_only.has(Permission::IssueRecoveryCodes));
-        let none = Permissions::of(&[]);
+        let none = key_mode(&[]);
         assert!(!none.has(Permission::Read));
     }
 
@@ -111,5 +188,85 @@ mod tests {
             Some("admin-sentinel".to_string())
         );
         assert_eq!(Audit::AdminEndpoint { key_name: None }.author(), None);
+    }
+
+    const EVERY: [Permission; 3] = [
+        Permission::Read,
+        Permission::Change,
+        Permission::IssueRecoveryCodes,
+    ];
+    const LEVELS: [Scope; 3] = [Scope::Swarm, Scope::Org, Scope::Server];
+
+    #[test]
+    fn an_operator_reaches_its_own_level_and_those_below_it() {
+        for (scope, reached) in [
+            (Scope::Swarm, [true, false, false]),
+            (Scope::Org, [true, true, false]),
+            (Scope::Server, [true, true, true]),
+        ] {
+            let operator = Operator::new(
+                Permissions::of(&EVERY, scope, UserId::main(), None),
+                Audit::WebPage,
+            );
+            for permission in EVERY {
+                assert_eq!(
+                    LEVELS.map(|level| operator.may_at(permission, level).is_ok()),
+                    reached,
+                    "{permission:?} with {scope:?}"
+                );
+                assert_eq!(
+                    operator.may(permission).is_ok(),
+                    scope == Scope::Server,
+                    "`may` asks at the server's level"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_scope_is_marked_as_one_for_a_permission_is() {
+        let operator = |list: &[Permission], scope| {
+            Operator::new(
+                Permissions::of(list, scope, UserId::main(), None),
+                Audit::WebPage,
+            )
+        };
+        let lacks = operator(&[Permission::Read], Scope::Server)
+            .may_at(Permission::Change, Scope::Swarm)
+            .expect_err("no Change");
+        assert_eq!(lacks.message, "this operator may not make changes");
+        let short = operator(&EVERY, Scope::Swarm)
+            .may_at(Permission::Change, Scope::Org)
+            .expect_err("only its swarm");
+        assert_eq!(
+            short.message,
+            "this operator may not make changes beyond its swarm"
+        );
+        for refused in [lacks, short] {
+            assert_eq!(refused.code, Code::Unauthenticated);
+            assert_eq!(
+                refused.refusal,
+                Some(Refusal::LacksPermission(Permission::Change))
+            );
+        }
+    }
+
+    #[test]
+    fn an_operator_names_the_user_and_swarm_it_was_made_with() {
+        let bound = Operator::new(
+            Permissions::of(
+                &[],
+                Scope::Org,
+                UserId::new("user_a"),
+                Some(SwarmId::new("sw_a")),
+            ),
+            Audit::WebPage,
+        );
+        assert_eq!(bound.user().as_str(), "user_a");
+        assert_eq!(bound.scope(), Scope::Org);
+        assert_eq!(bound.swarm(), Some(&SwarmId::new("sw_a")));
+        let unbound = Operator::new(key_mode(&[]), Audit::WebPage);
+        assert_eq!(unbound.user().as_str(), "user_main");
+        assert_eq!(unbound.swarm(), None);
     }
 }

@@ -55,6 +55,15 @@ impl Api for Rules {
     fn current_server_announcement(&self) -> Answer<'_, Option<ServerAnnouncement>> {
         Box::pin(Rules::current_server_announcement(self))
     }
+
+    fn reply_announcements<'a>(
+        &'a self,
+        _handle: Option<&'a str>,
+        _owner: &'a UserId,
+    ) -> Answer<'a, ReplyAnnouncements> {
+        // No org or user announcement is stored yet.
+        Box::pin(async { Ok(ReplyAnnouncements::default()) })
+    }
 }
 
 impl Agents for Rules {
@@ -69,6 +78,16 @@ impl Agents for Rules {
         lane: Option<String>,
     ) -> Answer<'_, Registration> {
         Box::pin(Rules::register_with_client(self, client, proposed, lane))
+    }
+
+    fn register_owned(
+        &self,
+        owner: UserId,
+        client: Option<ClientInfo>,
+        proposed: Option<String>,
+        lane: Option<String>,
+    ) -> Answer<'_, Registration> {
+        Box::pin(Rules::register_owned(self, owner, client, proposed, lane))
     }
 
     fn reclaim_with_client(
@@ -282,6 +301,20 @@ impl kkt_api_agent::Lanes for Rules {
 
     fn take_lane<'a>(&'a self, me: &'a Agent, lane: Option<String>) -> Answer<'a, LaneTaking> {
         Box::pin(Rules::take_lane(self, me, lane))
+    }
+
+    fn takeable_lanes_in(
+        &self,
+        org: OrgId,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Answer<'_, Page<Lane>> {
+        Box::pin(Rules::takeable_lanes_in(
+            self,
+            org,
+            self.page_size(limit),
+            cursor,
+        ))
     }
 
     fn takeable_lanes_page(&self, limit: usize, cursor: Option<String>) -> Answer<'_, Page<Lane>> {
