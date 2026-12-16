@@ -34,9 +34,14 @@ impl Terminal {
     /// A failed write panics, as `eprint!` does, unless the error output
     /// was closed after [`end_on_closed_output`].
     pub fn errors(&self, text: fmt::Arguments<'_>) {
-        if let Err(error) = ended_if_closed(io::stderr().lock().write_fmt(text)) {
+        if let Err(error) = ended_if_closed(self.try_errors(text)) {
             panic!("failed printing to stderr: {error}");
         }
+    }
+
+    /// Writes to standard error and returns any I/O failure to the caller.
+    pub fn try_errors(&self, text: fmt::Arguments<'_>) -> io::Result<()> {
+        io::stderr().lock().write_fmt(text)
     }
 
     /// Flushes a prompt before the program waits for an answer.

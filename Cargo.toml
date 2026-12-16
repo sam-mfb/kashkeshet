@@ -51,6 +51,7 @@ members = [
     "crates/kkt-operator-commands",
     "crates/kkt-probe",
     "crates/kkt-provenance",
+    "crates/kkt-records",
     "crates/kkt-remote-access",
     "crates/kkt-remote-access-tailscale",
     "crates/kkt-rolling-file",
@@ -120,6 +121,7 @@ default-members = [
     "crates/kkt-operator-commands",
     "crates/kkt-probe",
     "crates/kkt-provenance",
+    "crates/kkt-records",
     "crates/kkt-remote-access",
     "crates/kkt-remote-access-tailscale",
     "crates/kkt-rolling-file",
@@ -144,7 +146,7 @@ resolver = "3"
 # Shared by every package: each takes these with `x.workspace = true`.
 # The release number lives here (see docs/releases.md).
 [workspace.package]
-version = "1.1.0"
+version = "2.0.0-rc.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/sam-mfb/kashkeshet"
@@ -284,6 +286,7 @@ kkt-container-docker = { path = "crates/kkt-container-docker", features = ["test
 kkt-hash = { path = "crates/kkt-hash" }
 kkt-api-admin = { path = "crates/kkt-api-admin" }
 kkt-scratch = { path = "crates/kkt-scratch" }
+kkt-db = { path = "crates/kkt-db", features = ["testing"] }
 kkt-db-sqlite = { path = "crates/kkt-db-sqlite", features = ["testing"] }
 kkt-rules = { path = "crates/kkt-rules", features = ["testing"] }
 kkt-setup = { path = "crates/kkt-setup", features = ["testing"] }
@@ -300,6 +303,9 @@ kkt-toml = { path = "crates/kkt-toml" }
 # Managed with dist 0.33.1. See docs/releases.md for workflow regeneration.
 [workspace.metadata.dist]
 cargo-dist-version = "0.33.1"
+# Build the released package on its own so it does not inherit features
+# from the workspace's development and product programs.
+precise-builds = true
 ci = ["github"]
 hosting = ["github"]
 force-latest = false

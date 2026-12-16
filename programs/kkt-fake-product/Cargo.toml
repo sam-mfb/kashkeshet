@@ -1,6 +1,6 @@
 [package]
 name = "kkt-fake-product"
-description = "A fake product with two swarms, assembled from the shared crates, to check that nothing of one swarm reaches the other; for development only, never released"
+description = "A fake product with two orgs and three swarms, assembled from the shared crates, to check that nothing of one reaches another; for development only, never released"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,8 +23,8 @@ dev-only = true
 
 [dependencies]
 kkt-admission = { path = "../../crates/kkt-admission" }
-# Making the second swarm (`Swarms::create_swarm`).
-kkt-api-admin = { path = "../../crates/kkt-api-admin" }
+# Making the second org, the swarms and their users.
+kkt-api-admin = { path = "../../crates/kkt-api-admin", features = ["multi_org"] }
 kkt-api-agent = { path = "../../crates/kkt-api-agent" }
 # The real clock, so agents' waits end on time.
 kkt-clock = { path = "../../crates/kkt-clock" }
@@ -38,10 +38,12 @@ kkt-identity = { path = "../../crates/kkt-identity" }
 kkt-identity-keymode = { path = "../../crates/kkt-identity-keymode" }
 kkt-entropy = { path = "../../crates/kkt-entropy" }
 kkt-entropy-os = { path = "../../crates/kkt-entropy-os" }
-kkt-mcp = { path = "../../crates/kkt-mcp" }
+kkt-mcp = { path = "../../crates/kkt-mcp", features = ["multi_org"] }
 kkt-names = { path = "../../crates/kkt-names" }
-kkt-rules = { path = "../../crates/kkt-rules" }
-kkt-server = { path = "../../crates/kkt-server" }
+# `multi_org`: the fake is a product with several orgs, so the workspace
+# builds what only such a product uses.
+kkt-rules = { path = "../../crates/kkt-rules", features = ["multi_org"] }
+kkt-server = { path = "../../crates/kkt-server", features = ["multi_org"] }
 kkt-shutdown = { path = "../../crates/kkt-shutdown" }
 kkt-shutdown-os = { path = "../../crates/kkt-shutdown-os" }
 kkt-web = { path = "../../crates/kkt-web" }
@@ -49,10 +51,15 @@ kkt-terminal = { path = "../../crates/kkt-terminal" }
 tokio.workspace = true
 
 [dev-dependencies]
+# The org announcement and the change log, as a product's own page has them.
+kkt-api-operator = { path = "../../crates/kkt-api-operator", features = ["multi_org"] }
 # The tests drive the running product over HTTP with kkt-agent-client-mcp's
 # client, an effect crate the product itself does not use. Tests should not;
 # this is a documented exception (.github/scripts/effect-exceptions.json).
 kkt-agent-client-mcp = { path = "../../crates/kkt-agent-client-mcp" }
+# The watch an agent runs, in a swarm that is not the server's first.
+kkt-agent-client = { path = "../../crates/kkt-agent-client" }
+kkt-watch = { path = "../../crates/kkt-watch" }
 futures.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true

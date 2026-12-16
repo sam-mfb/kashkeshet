@@ -12,7 +12,7 @@ use kkt_api_operator::LaneSave;
 use kkt_names::MAX_LANE_NAME_CHARS;
 use serde::Deserialize;
 
-pub(super) const LANES_PATH: &str = "/lanes";
+pub(crate) const LANES_PATH: &str = "/lanes";
 
 #[derive(Template)]
 #[template(path = "lanes.html")]
@@ -47,35 +47,43 @@ fn lane_path(name: &str) -> String {
 
 pub(super) async fn lanes(pages: Pages, headers: HeaderMap) -> Response {
     match pages.api.lanes(&pages.operator).await {
-        Ok(lanes) => page(
-            pages.log.as_ref(),
-            LanesPage {
-                lanes,
-                limits: pages.api.limits(),
-                max_name_chars: MAX_LANE_NAME_CHARS,
-                sign_out: pages.sign_out,
-                form_token: pages.form_token(&headers),
-            },
-        ),
+        Ok(lanes) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Org);
+            page(
+                pages.log.as_ref(),
+                LanesPage {
+                    lanes,
+                    limits: pages.api.limits(),
+                    max_name_chars: MAX_LANE_NAME_CHARS,
+                    sign_out: pages.sign_out,
+                    form_token: pages.form_token(&headers),
+                },
+            )
+        }
         Err(e) => pages.error(e, &headers),
     }
 }
 
 pub(super) async fn lane(pages: Pages, Path(name): Path<String>, headers: HeaderMap) -> Response {
     match pages.api.lane_history(&pages.operator, name).await {
-        Ok(h) => page(
-            pages.log.as_ref(),
-            LanePage {
-                name: h.lane.name,
-                created_at: h.lane.created_at,
-                retired: h.lane.retired,
-                current: h.lane.current,
-                history: h.versions,
-                limits: pages.api.limits(),
-                sign_out: pages.sign_out,
-                form_token: pages.form_token(&headers),
-            },
-        ),
+        Ok(h) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Org);
+            page(
+                pages.log.as_ref(),
+                LanePage {
+                    name: h.lane.name,
+                    created_at: h.lane.created_at,
+                    retired: h.lane.retired,
+                    current: h.lane.current,
+                    history: h.versions,
+                    limits: pages.api.limits(),
+                    sign_out: pages.sign_out,
+                    form_token: pages.form_token(&headers),
+                },
+            )
+        }
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -100,7 +108,11 @@ pub(super) async fn create_lane(
         text: form.text,
     };
     match pages.api.create_lane(pages.actor(), save).await {
-        Ok(_) => Redirect::to(&lane_path(&name)).into_response(),
+        Ok(_) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Org);
+            Redirect::to(&lane_path(&name)).into_response()
+        }
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -124,7 +136,11 @@ pub(super) async fn save_lane(
         text: form.text,
     };
     match pages.api.update_lane(pages.actor(), save).await {
-        Ok(_) => Redirect::to(&lane_path(&name)).into_response(),
+        Ok(_) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Org);
+            Redirect::to(&lane_path(&name)).into_response()
+        }
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -137,7 +153,11 @@ pub(super) async fn retire_lane(
     Change(NoFields {}): Change<NoFields>,
 ) -> Response {
     match pages.api.retire_lane(pages.actor(), name.clone()).await {
-        Ok(_) => Redirect::to(&lane_path(&name)).into_response(),
+        Ok(_) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Org);
+            Redirect::to(&lane_path(&name)).into_response()
+        }
         Err(e) => pages.error(e, &headers),
     }
 }

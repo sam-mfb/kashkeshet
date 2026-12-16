@@ -2,6 +2,9 @@
 //! tool asks [`Identify`] who the caller is and in which swarm, calls into
 //! the rules in that swarm, and formats the result with [`result_format`]:
 //! the replies' wording, in text or JSON, within the response size cap.
+//!
+//! Behind the feature `multi_org`, `product` serves both endpoints for a
+//! product built on the shared crates, with tools of its own.
 
 mod format_choice;
 #[cfg(test)]
@@ -9,11 +12,18 @@ mod identify_tests;
 pub mod mcp_admin;
 mod mcp_tools;
 pub mod mcp_transport;
+#[cfg(feature = "multi_org")]
+mod product;
 pub mod result_format;
 mod tool_text;
 
 pub use mcp_admin::MCP_ADMIN_PATH;
 pub use mcp_transport::Settings;
+#[cfg(feature = "multi_org")]
+pub use product::{
+    Capability, ProductTool, ResultLimit, ToolCall, ToolCaller, ToolHandler, ToolOutput,
+    ToolRefused, admin_endpoint_for_product, bearer_challenge, endpoint_for_product,
+};
 
 /// The path of the agents' MCP endpoint.
 pub const MCP_PATH: &str = "/mcp";
@@ -25,7 +35,8 @@ use axum::Router;
 use kkt_admission::Principal;
 use kkt_api_agent::{Actor, Api};
 use kkt_api_agent::{
-    Agent, ChannelQuery, NewChannel, ReadQuery, RuleError, SearchQuery, WaitQuery,
+    Agent, ChannelQuery, NewChannel, ReadQuery, ReplyAnnouncements, RuleError, SearchQuery, UserId,
+    WaitQuery,
 };
 use kkt_identity::Identify;
 use kkt_log::{Field, Level, Log};
@@ -154,15 +165,24 @@ impl ChatServer {
         Ok((self.api.in_swarm(who.swarm), who.actor))
     }
 
-    /// The operations in the swarm `register` and `reclaim` act in,
-    /// through `identify`, or why they may not be used.
-    async fn newcomer(
-        &self,
-        context: &RequestContext<RoleServer>,
-    ) -> kkt_api_agent::Result<Arc<dyn Api>> {
-        let principal = principal(context, self.log.as_ref())?;
-        let swarm = self.identify.newcomer(&principal).await?;
+    /// The operations in the swarm `register` and `reclaim` act in for a
+    /// caller admitted as `principal`, through `identify`, or why they may
+    /// not be used.
+    async fn newcomer(&self, principal: &Principal) -> kkt_api_agent::Result<Arc<dyn Api>> {
+        let swarm = self.identify.newcomer(principal).await?;
         Ok(self.api.in_swarm(swarm))
+    }
+
+    /// The announcements beyond the server's for the avatar `handle`. They
+    /// go by its stored owner, so the owner passed on is not read.
+    async fn announcements_for(
+        &self,
+        rules: &Arc<dyn Api>,
+        handle: &str,
+    ) -> kkt_api_agent::Result<ReplyAnnouncements> {
+        rules
+            .reply_announcements(Some(handle), &UserId::main())
+            .await
     }
 
     fn respond(&self, format: Format, out: kkt_api_agent::Result<String>) -> CallToolResult {
@@ -467,10 +487,16 @@ struct WaitParams {
 /// The tools, described by `agent-tools.toml` with every limit filled in from
 /// `limits`.
 fn tools(limits: &kkt_api_agent::Limits) -> ToolRouter<ChatServer> {
-    mcp_tools::with_limits(
-        mcp_tools::with_text(ChatServer::tool_router(), tool_text::AGENT),
-        limits,
-    )
+    tools_with(&[], limits)
+}
+
+/// As [`tools`], with each text in `instead` in place of the tool's own.
+fn tools_with(
+    instead: &[tool_text::Tool],
+    limits: &kkt_api_agent::Limits,
+) -> ToolRouter<ChatServer> {
+    let own = mcp_tools::with_text(ChatServer::tool_router(), tool_text::AGENT);
+    mcp_tools::with_limits(mcp_tools::with_text(own, instead), limits)
 }
 
 #[tool_router]
@@ -492,11 +518,15 @@ impl ChatServer {
             return self.respond(f, Err(refused));
         }
         let out = async {
-            let rules = self.newcomer(&context).await?;
+            let principal = principal(&context, self.log.as_ref())?;
+            let rules = self.newcomer(&principal).await?;
+            let owner = self.identify.newcomer_owner(&principal).await?;
+            // Read before the avatar is made, so that a failure makes none.
+            let more = rules.reply_announcements(None, &owner).await?;
             rules
-                .register_with_client(Self::client_info(&context), p.handle, p.lane)
+                .register_owned(owner, Self::client_info(&context), p.handle, p.lane)
                 .await
-                .map(|r| self.fmt.registration(f, &r))
+                .map(|r| self.fmt.registration_with(f, &r, &more))
         }
         .await;
         self.respond(f, out)
@@ -510,16 +540,31 @@ impl ChatServer {
     ) -> CallToolResult {
         let f = chosen(p.format);
         let out = async {
-            let rules = self.newcomer(&context).await?;
-            rules
+            let principal = principal(&context, self.log.as_ref())?;
+            let rules = self.newcomer(&principal).await?;
+            let reclaimed = rules
                 .reclaim_with_client(
                     p.handle,
                     p.recovery_code,
                     Self::client_info(&context),
                     p.lane,
                 )
-                .await
-                .map(|r| self.fmt.reclaimed(f, &r))
+                .await?;
+            // The old token is gone by now, so a failure here must not lose
+            // the new one.
+            let more = match self.announcements_for(&rules, &reclaimed.handle).await {
+                Ok(more) => more,
+                Err(e) => {
+                    self.log.record(
+                        Level::Error,
+                        module_path!(),
+                        format_args!("a reclaimed avatar's reply has no org or owner announcement"),
+                        &[Field::display("error", &e)],
+                    );
+                    ReplyAnnouncements::default()
+                }
+            };
+            Ok(self.fmt.reclaimed_with(f, &reclaimed, &more))
         }
         .await;
         self.respond(f, out)
@@ -536,9 +581,10 @@ impl ChatServer {
             let (rules, me) = self.me(&context, &p.token).await?;
             let announcement = rules.current_server_announcement().await?;
             let lane = rules.held_lane(&me).await?;
+            let more = self.announcements_for(&rules, &me.handle).await?;
             Ok(self
                 .fmt
-                .whoami(f, &me.handle, announcement.as_ref(), lane.as_ref()))
+                .whoami_with(f, &me.handle, announcement.as_ref(), lane.as_ref(), &more))
         }
         .await;
         self.respond(f, out)
@@ -547,13 +593,21 @@ impl ChatServer {
     // ---- Lanes ----
 
     #[tool]
-    async fn list_lanes(&self, Parameters(p): Parameters<ListLanesParams>) -> CallToolResult {
+    async fn list_lanes(
+        &self,
+        Parameters(p): Parameters<ListLanesParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         let f = chosen(p.format);
-        let out = self
-            .api
-            .takeable_lanes_page(self.limit(p.limit), p.cursor)
-            .await
-            .map(|page| self.fmt.takeable_lanes(f, &page));
+        let out = async {
+            let principal = principal(&context, self.log.as_ref())?;
+            let org = self.identify.org(&principal).await?;
+            self.api
+                .takeable_lanes_in(org, self.limit(p.limit), p.cursor)
+                .await
+                .map(|page| self.fmt.takeable_lanes(f, &page))
+        }
+        .await;
         self.respond(f, out)
     }
 

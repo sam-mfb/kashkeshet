@@ -46,3 +46,6 @@ kkt-shutdown-os = { path = "../../crates/kkt-shutdown-os" }
 kkt-web = { path = "../../crates/kkt-web" }
 kkt-terminal = { path = "../../crates/kkt-terminal" }
 tokio.workspace = true
+
+[dev-dependencies]
+kkt-scratch = { path = "../../crates/kkt-scratch" }

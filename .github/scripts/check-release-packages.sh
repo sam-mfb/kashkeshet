@@ -1,6 +1,6 @@
 #!/bin/bash
 # Check that no dev-only package is part of a release, and that no
-# workspace package's `testing` feature is on in one. A package is dev-only
+# workspace package's `testing` or `multi_org` feature is on in one. A package is dev-only
 # when its manifest says `[package.metadata.kkt] dev-only = true`, as
 # kkt-scratch (tests' scratch folders) and kkt-keymode (the second program)
 # do. A released program is a package with a binary target that dist builds:
@@ -34,17 +34,21 @@ for program in $released; do
             problems+="  $package is dev-only but is part of $program"$'\n'
         fi
     done
-    # A workspace package's `testing` holds stand-ins, such as kkt-db's
-    # SQLite-backed FastPlace: it is on only in tests, never in a release.
-    testing=$(grep -F "($root" <<< "$tree" \
-        | grep -E '\[([^]]*,)?testing(,[^]]*)?\]$' | awk '{print $1}' | sort -u || true)
-    for package in $testing; do
-        problems+="  $package has its testing feature on in $program"$'\n'
+    # Two features of workspace packages are never on in a release.
+    # `testing` holds stand-ins, such as kkt-db's SQLite-backed FastPlace:
+    # it is on only in tests. `multi_org` holds what only a product with
+    # several orgs uses, which kkt is not.
+    for feature in testing multi_org; do
+        having=$(grep -F "($root" <<< "$tree" \
+            | grep -E "\[([^]]*,)?$feature(,[^]]*)?\]$" | awk '{print $1}' | sort -u || true)
+        for package in $having; do
+            problems+="  $package has its $feature feature on in $program"$'\n'
+        done
     done
 done
 if [ -n "$problems" ]; then
-    echo "check-release-packages: a dev-only package or a testing feature would be released:" >&2
+    echo "check-release-packages: a dev-only package, or a testing or multi_org feature, would be released:" >&2
     printf '%s' "$problems" >&2
     exit 1
 fi
-echo "check-release-packages: no dev-only package and no testing feature in: $(echo $released)"
+echo "check-release-packages: no dev-only package and no testing or multi_org feature in: $(echo $released)"

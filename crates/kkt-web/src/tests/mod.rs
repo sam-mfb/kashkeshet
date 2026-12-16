@@ -6,6 +6,8 @@
 //! each viewer reads its own swarm. Below are tests of how the page words
 //! times, which need no application.
 
+#[cfg(feature = "multi_org")]
+mod redirect;
 mod viewing;
 
 use super::{period_label, uptime};

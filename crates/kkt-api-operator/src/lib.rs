@@ -2,30 +2,37 @@
 //! powers, by area ([`Views`], [`Changes`], [`Lanes`], [`Server`]), with the
 //! records only they use, and the notices the operator hears as things
 //! happen ([`Notice`], [`Notices`]). The records every level shares are
-//! kkt-api-agent's.
+//! kkt-records'.
+//!
+//! The feature `multi_org` adds what only a product with several orgs uses:
+//! the org's announcement and the change log.
 //!
 //! A contract crate: traits and plain values. kkt-rules implements it; each
 //! operation checks the operator's permissions itself. Every operation gives
-//! back kkt-api-agent's `Answer`, a boxed future, so the traits work through
+//! back kkt-records' `Answer`, a boxed future, so the traits work through
 //! `dyn`.
 
 mod changes;
 mod lanes;
 mod notices;
+#[cfg(feature = "multi_org")]
+mod orgs;
 mod stale;
 mod views;
 
 pub use changes::*;
 pub use lanes::*;
 pub use notices::*;
+#[cfg(feature = "multi_org")]
+pub use orgs::*;
 pub use stale::*;
 pub use views::*;
 
-use kkt_api_agent::{
+use kkt_api_agent::Api;
+use kkt_records::{
     Actor, AgentInfo, AgentView, Answer, ChannelInfo, ChannelRef, Lane, LaneVersion, Message,
-    NewChannel, Operator, Page, ServerAnnouncement,
+    NewChannel, Operator, Page, ServerAnnouncement, SwarmId,
 };
-use kkt_api_agent::{Api, SwarmId};
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,6 +69,8 @@ pub trait Views: Send + Sync {
 
     /// Hears what happens in this swarm from now on, in every channel,
     /// closed ones included, and nothing from another swarm.
+    /// A product's ending covering the operator's user in this swarm can close
+    /// the feed early with `None`. Key mode never triggers such an ending.
     fn subscribe<'a>(&'a self, operator: &'a Operator) -> Answer<'a, Box<dyn Notices>>;
 }
 

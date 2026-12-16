@@ -17,11 +17,14 @@
 //!
 //! The database is in memory, with its temporary tables there too.
 
+use super::partition_index::{IndexCorruption, IndexFaults, PartitionIndex};
+use super::{CheckedPlace, Faults};
 use crate::search::{Found, Indexer, Reindex, Terms, Words};
 use crate::{
-    Assign, Backend, BackendConnection, ColumnType, Condition, Constraint, ConstraintKind, Count,
-    DbError, Delete, Done, Evolve, Field, Group, Insert, Operand, OrderBy, Related, Row, Schema,
-    Select, Sort, Step, Table, Update, Value, Work,
+    Assign, Backend, BackendConnection, CheckedMigration, CheckedStep, ColumnType, Condition,
+    Constraint, ConstraintKind, Count, DbError, Delete, Done, Evolve, EvolveChecked, Field, Group,
+    Insert, Operand, OrderBy, Plan, Related, Row, Schema, Select, Sort, Step, Table, Update,
+    Upgrade, Value, Work,
 };
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use std::cell::RefCell;
@@ -35,6 +38,8 @@ const KEYS: &str = "_fast_keys";
 /// what was written there.
 #[derive(Clone)]
 pub struct FastPlace {
+    drop_faults: Faults,
+    index_faults: IndexFaults,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -48,7 +53,11 @@ struct Inner {
 }
 
 /// Indexed words, by table and rowid.
-type Index = BTreeMap<&'static str, BTreeMap<i64, Words>>;
+#[derive(Clone, Default)]
+struct Index {
+    global: BTreeMap<&'static str, BTreeMap<i64, Words>>,
+    partitioned: BTreeMap<&'static str, PartitionIndex>,
+}
 
 impl FastPlace {
     /// A new, empty database.
@@ -63,11 +72,13 @@ impl FastPlace {
         ))
         .map_err(failed)?;
         Ok(FastPlace {
+            drop_faults: Faults::default(),
+            index_faults: IndexFaults::default(),
             inner: Arc::new(Mutex::new(Inner {
                 conn,
                 schema: Schema::default(),
                 versions: BTreeMap::new(),
-                words: RefCell::new(Index::new()),
+                words: RefCell::new(Index::default()),
             })),
         })
     }
@@ -75,6 +86,25 @@ impl FastPlace {
     /// Brings the database here up to date with `sets` and opens it.
     pub fn open(&self, sets: &[crate::Set]) -> Result<Arc<dyn Backend>, DbError> {
         self.migrate(sets)?;
+        Ok(Arc::new(FastBackend {
+            inner: self.inner.clone(),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn postings_visited(&self, table: &str) -> usize {
+        lock(&self.inner)
+            .unwrap()
+            .words
+            .borrow()
+            .partitioned
+            .get(table)
+            .map_or(0, PartitionIndex::postings_visited)
+    }
+
+    /// Brings the database up to date with plans and opens it.
+    pub fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        self.migrate_plans(plans)?;
         Ok(Arc::new(FastBackend {
             inner: self.inner.clone(),
         }))
@@ -110,51 +140,183 @@ impl Evolve for FastPlace {
                 "the database's tables are not what the migrations say they were".into(),
             ));
         }
-        let inner = &mut *guard;
-        inner.conn.execute_batch("BEGIN").map_err(failed)?;
-        let mut schema = inner.schema.clone();
-        let words_before = inner.words.borrow().clone();
-        let applied = (|| {
-            for step in steps {
-                let mut next = schema.clone();
-                step.apply_to(&mut next)?;
-                make(&inner.conn, step)?;
-                schema = next;
-                if let Step::AddSearch { table, column } = step {
-                    backfill(&inner.conn, &inner.words, table, column)?;
-                }
-                if let Step::Fill { run, .. } = step {
-                    let connection = FastConnection {
-                        conn: &inner.conn,
-                        schema: &schema,
-                        words: &inner.words,
-                        write: true,
-                    };
-                    run(&connection.connection(&schema))?;
-                }
-                check(&inner.conn, &schema, Scope::All)?;
-            }
-            if &schema != after {
+        guard.migrate(set, version, after, |conn, words, schema| {
+            apply_steps(conn, words, schema, steps)?;
+            if !schema.same_definition(after) {
                 return Err(DbError::Backend(
                     "the migration's steps do not add up to its schema".into(),
                 ));
             }
             Ok(())
-        })();
-        match applied {
-            Ok(()) => {
-                inner.conn.execute_batch("COMMIT").map_err(failed)?;
-                inner.schema = schema;
-                inner.versions.insert(set, version);
-                Ok(())
-            }
-            Err(e) => {
-                inner.conn.execute_batch("ROLLBACK").map_err(failed)?;
-                *inner.words.borrow_mut() = words_before;
-                Err(e)
-            }
-        }
+        })
     }
+}
+
+impl Inner {
+    fn migrate(
+        &mut self,
+        set: &'static str,
+        version: u32,
+        after: &Schema,
+        run: impl FnOnce(&rusqlite::Connection, &RefCell<Index>, &mut Schema) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let tx = self.conn.transaction().map_err(failed)?;
+        let mut schema = self.schema.clone();
+        let words = RefCell::new(self.words.borrow().clone());
+        run(&tx, &words, &mut schema)?;
+        tx.commit().map_err(failed)?;
+        self.schema = after.clone();
+        self.words = words;
+        self.versions.insert(set, version);
+        Ok(())
+    }
+}
+
+fn apply_steps(
+    conn: &rusqlite::Connection,
+    words: &RefCell<Index>,
+    schema: &mut Schema,
+    steps: &[Step],
+) -> Result<(), DbError> {
+    for step in steps {
+        step.apply_to(schema)?;
+        make(conn, step)?;
+        if let Step::AddSearch { table, column } = step {
+            backfill(conn, words, table, column, None)?;
+        }
+        if let Step::Fill { run, .. } = step {
+            let connection = FastConnection {
+                conn,
+                schema,
+                words,
+                write: true,
+            };
+            run(&connection.connection(schema))?;
+        }
+        check(conn, schema, Scope::All)?;
+    }
+    Ok(())
+}
+
+impl EvolveChecked for FastPlace {
+    fn apply_checked(
+        &self,
+        set: &'static str,
+        version: u32,
+        before: &Schema,
+        after: &Schema,
+        migration: &CheckedMigration,
+    ) -> Result<(), DbError> {
+        let replacement = migration.prepare(before)?;
+        if !replacement.after().same_definition(after) {
+            return Err(DbError::Schema(
+                "the declared replacement disagrees with the final schema".into(),
+            ));
+        }
+        let mut inner = lock(&self.inner)?;
+        if &inner.schema != before
+            || inner.versions.get(set).copied().unwrap_or(0).checked_add(1) != Some(version)
+        {
+            return Err(DbError::Schema(
+                "the checked migration no longer matches the database".into(),
+            ));
+        }
+        inner.migrate(set, version, after, |conn, words, schema| {
+            apply_steps(conn, words, schema, &migration.steps)?;
+            let schema = replacement.during();
+            for step in &migration.checked {
+                if let CheckedStep::AddSearch {
+                    table,
+                    column,
+                    partition,
+                } = step
+                {
+                    backfill(conn, words, table, column, Some(partition))?;
+                }
+            }
+            check(conn, schema, Scope::All)?;
+
+            let mut counters = Vec::new();
+            for pair in &migration.pairs {
+                let counter = if pair.carry_key {
+                    last_key(conn, pair.old)?
+                } else {
+                    0
+                };
+                let copy_schema = replacement.copy_schema(pair, counter);
+                let copy = FastConnection {
+                    conn,
+                    schema: &copy_schema,
+                    words,
+                    write: true,
+                };
+                (pair.copy)(&copy.connection(&copy_schema))?;
+                counters.push(counter);
+            }
+            for (pair, &counter) in migration.pairs.iter().zip(&counters) {
+                if pair.carry_key {
+                    conn.execute(
+                        &format!(r#"UPDATE "{KEYS}" SET last = MAX(last, ?2) WHERE name = ?1"#),
+                        rusqlite::params![pair.new, counter],
+                    )
+                    .map_err(failed)?;
+                    if last_key(conn, pair.new)? != counter || last_key(conn, pair.old)? != counter
+                    {
+                        return Err(super::counter_not_carried(pair));
+                    }
+                }
+            }
+            for step in &migration.checked {
+                if let CheckedStep::AddSearch {
+                    table, partition, ..
+                } = step
+                {
+                    let mut words = words.borrow_mut();
+                    let index = words.partitioned.entry(table).or_default();
+                    self.index_faults.apply(table, index)?;
+                    verify_partition(conn, index, table, partition)?;
+                }
+            }
+            let check = FastConnection {
+                conn,
+                schema,
+                words,
+                write: false,
+            };
+            let read = check.connection(schema);
+            for (pair, counter) in migration.pairs.iter().zip(counters) {
+                replacement.check(pair, &read, counter)?;
+            }
+            for table in replacement.drops() {
+                self.drop_faults.dropping(table)?;
+                conn.execute_batch(&format!("DROP TABLE {}", quote(table)))
+                    .map_err(failed)?;
+                conn.execute(&format!(r#"DELETE FROM "{KEYS}" WHERE name = ?1"#), [table])
+                    .map_err(failed)?;
+                let mut words = words.borrow_mut();
+                words.global.remove(table);
+                words.partitioned.remove(table);
+            }
+            Ok(())
+        })
+    }
+
+    fn pending_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        super::pending_plans(self, plans)
+    }
+
+    fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        super::migrate_plans(self, plans)
+    }
+}
+
+fn last_key(conn: &rusqlite::Connection, table: &str) -> Result<i64, DbError> {
+    conn.query_row(
+        &format!(r#"SELECT last FROM "{KEYS}" WHERE name = ?1"#),
+        [table],
+        |r| r.get(0),
+    )
+    .map_err(failed)
 }
 
 /// Indexes the words of every row already in `table`, as
@@ -164,27 +326,69 @@ fn backfill(
     words: &RefCell<Index>,
     table: &'static str,
     column: &str,
+    partition: Option<&str>,
 ) -> Result<(), DbError> {
     let mut statement = conn
         .prepare(&format!(
-            "SELECT rowid, {} FROM {}",
+            "SELECT rowid, {}, {} FROM {}",
             quote(column),
+            partition.map_or_else(|| "NULL".into(), quote),
             quote(table)
         ))
         .map_err(failed)?;
-    let rows: Vec<(i64, Option<String>)> = statement
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .and_then(|rows| rows.collect())
+    let rows = statement
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
         .map_err(failed)?;
     let indexer = Indexer::new();
     let mut words = words.borrow_mut();
-    let index = words.entry(table).or_default();
-    for (rowid, text) in rows {
-        if let Some(text) = text {
-            index.insert(rowid, indexer.words(&text));
+    for row in rows {
+        let (rowid, text, partition) = row.map_err(failed)?;
+        let text = text.map(|text| indexer.words(&text));
+        if let Some(partition) = partition {
+            words
+                .partitioned
+                .entry(table)
+                .or_default()
+                .put(&partition, rowid, text);
+        } else if let Some(words_for_row) = text {
+            words
+                .global
+                .entry(table)
+                .or_default()
+                .insert(rowid, words_for_row);
         }
     }
     Ok(())
+}
+
+fn verify_partition(
+    conn: &rusqlite::Connection,
+    index: &PartitionIndex,
+    table: &str,
+    partition: &str,
+) -> Result<(), DbError> {
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT {}, rowid FROM {}",
+            quote(partition),
+            quote(table)
+        ))
+        .map_err(failed)?;
+    let rows: Vec<(String, i64)> = statement
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .and_then(|rows| rows.collect())
+        .map_err(failed)?;
+    index.verify(
+        table,
+        rows.iter()
+            .map(|(partition, row)| (partition.as_str(), *row)),
+    )
 }
 
 /// Makes one migration step in SQL. Only tables, columns and indexes are
@@ -334,6 +538,21 @@ fn decode(value: ValueRef<'_>, ty: ColumnType) -> Result<Value, DbError> {
     })
 }
 
+impl CheckedPlace for FastPlace {
+    fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        FastPlace::open_plans(self, plans)
+    }
+
+    fn corrupt_next_index(&self, table: &'static str, corruption: IndexCorruption) {
+        self.index_faults.schedule(table, corruption);
+    }
+
+    fn fail_next_drop(&self, table: &'static str) -> DbError {
+        self.drop_faults.schedule(table);
+        super::drop_failure(table)
+    }
+}
+
 struct FastBackend {
     inner: Arc<Mutex<Inner>>,
 }
@@ -386,8 +605,17 @@ struct FastConnection<'a> {
     write: bool,
 }
 
-/// What a change does to the index, by rowid: the row's words, or none.
-type Reindexed = Vec<(i64, Option<Words>)>;
+/// What a change does to a row's search entry.
+struct IndexChange {
+    rowid: i64,
+    partition: Option<String>,
+    action: IndexAction,
+}
+
+enum IndexAction {
+    Set(Option<Words>),
+    Remove,
+}
 
 /// SQL being written, with its parameters in order.
 #[derive(Default)]
@@ -879,16 +1107,14 @@ impl FastConnection<'_> {
         existing: Existing,
         index: &Reindex,
     ) -> Result<(bool, Option<i64>), DbError> {
-        self.schema.check_insert(insert)?;
-        let table = self.table(insert.table)?;
-        // The row's words: what `index` gives it. An insert never sets the
-        // searchable column only where it was null.
-        let entry = |rowid: i64| -> Reindexed {
-            match index {
-                Reindex::Set(words) => vec![(rowid, words.clone())],
-                Reindex::Keep | Reindex::SetIfNull(_) => Vec::new(),
+        let explicit_key = match existing {
+            Existing::Refuse => self.schema.check_new_row(insert)?,
+            _ => {
+                self.schema.check_insert(insert)?;
+                None
             }
         };
+        let table = self.table(insert.table)?;
         let (done, planned) = self.change(table.name, || {
             let mut row = Vec::new();
             for column in &table.columns {
@@ -923,6 +1149,7 @@ impl FastConnection<'_> {
                     Existing::Refuse => Err(refused(table, None, ConstraintKind::PrimaryKey)),
                     Existing::Keep => Ok((((false, None), Vec::new()), Touched::default())),
                     Existing::Replace => {
+                        let planned = self.insert_index(table, rowid, index, false)?;
                         if table.constraints.contains(&Constraint::Immutable) {
                             return Err(refused(table, None, ConstraintKind::Immutable));
                         }
@@ -950,7 +1177,7 @@ impl FastConnection<'_> {
                             )?;
                         }
                         Ok((
-                            ((true, None), entry(rowid)),
+                            ((true, None), planned),
                             Touched {
                                 rows: vec![rowid],
                                 left,
@@ -961,20 +1188,36 @@ impl FastConnection<'_> {
             }
             let key = match table.key() {
                 Some(key) => {
-                    let last: i64 = self
-                        .conn
-                        .query_row(
-                            &format!(
-                                "UPDATE \"{KEYS}\" SET last = last + 1 WHERE name = ?1 RETURNING last"
-                            ),
+                    let assigned = if let Some(assigned) = explicit_key {
+                        let duplicates = self.conn.query_row(
+                            &format!("SELECT EXISTS (SELECT 1 FROM {} WHERE {} = ?1)", quote(table.name), quote(key.name)),
+                            [assigned],
+                            |r| r.get(0),
+                        ).map_err(failed)?;
+                        if duplicates {
+                            let (column, kind) = if table.primary_key == [key.name] {
+                                (None, ConstraintKind::PrimaryKey)
+                            } else {
+                                (Some(key.name), ConstraintKind::Unique)
+                            };
+                            return Err(refused(table, column, kind));
+                        }
+                        self.conn.execute(
+                            &format!(r#"UPDATE "{KEYS}" SET last = MAX(last, ?2) WHERE name = ?1"#),
+                            rusqlite::params![table.name, assigned],
+                        ).map_err(failed)?;
+                        assigned
+                    } else {
+                        self.conn.query_row(
+                            &format!(r#"UPDATE "{KEYS}" SET last = last + 1 WHERE name = ?1 RETURNING last"#),
                             [table.name],
                             |r| r.get(0),
-                        )
-                        .map_err(failed)?;
+                        ).map_err(failed)?
+                    };
                     if let Some(i) = at(key.name) {
-                        row[i] = Value::Int(last);
+                        row[i] = Value::Int(assigned);
                     }
-                    Some(last)
+                    Some(assigned)
                 }
                 None => None,
             };
@@ -991,7 +1234,7 @@ impl FastConnection<'_> {
             )?;
             let rowid = self.conn.last_insert_rowid();
             Ok((
-                ((true, key), entry(rowid)),
+                ((true, key), self.insert_index(table, rowid, index, true)?),
                 Touched {
                     rows: vec![rowid],
                     left: Vec::new(),
@@ -1002,20 +1245,71 @@ impl FastConnection<'_> {
         Ok(done)
     }
 
-    /// Keeps the words a change gave its rows, once the change is kept.
-    fn reindexed(&self, table: &'static str, planned: Reindexed) {
+    fn partition_of(&self, table: &Table, rowid: i64) -> Result<Option<String>, DbError> {
+        let Some(column) = self.schema.search_partition(table.name) else {
+            return Ok(None);
+        };
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM {} WHERE rowid = ?1",
+                    quote(column),
+                    quote(table.name)
+                ),
+                [rowid],
+                |row| row.get(0),
+            )
+            .map(Some)
+            .map_err(failed)
+    }
+
+    fn insert_index(
+        &self,
+        table: &Table,
+        rowid: i64,
+        index: &Reindex,
+        added: bool,
+    ) -> Result<Vec<IndexChange>, DbError> {
+        let partition = self.partition_of(table, rowid)?;
+        let action = match index {
+            Reindex::Set(words) => IndexAction::Set(words.clone()),
+            _ if added && partition.is_some() => IndexAction::Set(None),
+            _ => return Ok(Vec::new()),
+        };
+        Ok(vec![IndexChange {
+            rowid,
+            partition,
+            action,
+        }])
+    }
+
+    /// Keeps the index changes once their rows are kept.
+    fn reindexed(&self, table: &'static str, planned: Vec<IndexChange>) {
         if planned.is_empty() {
             return;
         }
         let mut words = self.words.borrow_mut();
-        let index = words.entry(table).or_default();
-        for (rowid, entry) in planned {
-            match entry {
-                Some(entry) => {
-                    index.insert(rowid, entry);
+        for IndexChange {
+            rowid,
+            partition,
+            action,
+        } in planned
+        {
+            if let Some(partition) = partition {
+                let index = words.partitioned.entry(table).or_default();
+                match action {
+                    IndexAction::Set(words) => index.put(&partition, rowid, words),
+                    IndexAction::Remove => index.remove(&partition, rowid),
                 }
-                None => {
-                    index.remove(&rowid);
+            } else {
+                let index = words.global.entry(table).or_default();
+                match action {
+                    IndexAction::Set(Some(words)) => {
+                        index.insert(rowid, words);
+                    }
+                    IndexAction::Set(None) | IndexAction::Remove => {
+                        index.remove(&rowid);
+                    }
                 }
             }
         }
@@ -1219,6 +1513,7 @@ fn check(conn: &rusqlite::Connection, schema: &Schema, scope: Scope<'_>) -> Resu
             }
         }
         if !whole {
+            check_matching(conn, schema, table, changed, None)?;
             continue;
         }
         let rows = match rows {
@@ -1248,6 +1543,83 @@ fn check(conn: &rusqlite::Connection, schema: &Schema, scope: Scope<'_>) -> Resu
             )? {
                 return Err(refused(table, Some(column.name), ConstraintKind::Unique));
             }
+        }
+        for step in schema.checked_steps(table.name) {
+            if let CheckedStep::AddUnique { columns, .. } = step {
+                let same: Vec<_> = columns
+                    .iter()
+                    .map(|c| format!("a.{0} = b.{0}", quote(c)))
+                    .collect();
+                if repeats(conn, table.name, &same.join(" AND "), "1", rows)? {
+                    return Err(refused(table, None, ConstraintKind::Unique));
+                }
+            }
+        }
+        check_matching(conn, schema, table, changed, rows)?;
+    }
+    Ok(())
+}
+
+/// Checks that rows of `table` agree with the rows they refer to: only
+/// `rows`, the changed ones, if given, or every row. A table that refers to
+/// itself is always checked whole, since a changed row may be one that
+/// others refer to.
+fn check_matching(
+    conn: &rusqlite::Connection,
+    schema: &Schema,
+    table: &Table,
+    changed: Option<&str>,
+    rows: Option<&[i64]>,
+) -> Result<(), DbError> {
+    for step in schema.checked_steps(table.name) {
+        let CheckedStep::AddMatching {
+            reference, columns, ..
+        } = step
+        else {
+            continue;
+        };
+        let target = table
+            .require(reference)?
+            .references
+            .as_ref()
+            .ok_or_else(|| {
+                DbError::Schema(format!("{}.{reference} is not a reference", table.name))
+            })?;
+        if changed.is_some_and(|changed| changed != table.name && changed != target.table) {
+            continue;
+        }
+        let local = quote(reference);
+        let agree: Vec<_> = columns
+            .iter()
+            .map(|(local, remote)| format!("t.{} IS r.{}", quote(local), quote(remote)))
+            .collect();
+        let except = if target.except.is_some() {
+            format!(" AND t.{local} IS NOT ?")
+        } else {
+            String::new()
+        };
+        let mut params: Vec<_> = target.except.iter().map(param).collect();
+        let among = match rows {
+            Some(rows) if target.table != table.name => {
+                let ids: Vec<Value> = rows.iter().map(|r| Value::Int(*r)).collect();
+                format!(" AND {}", one_of("t.rowid", &ids, &mut params))
+            }
+            _ => String::new(),
+        };
+        let text = format!(
+            "SELECT EXISTS (SELECT 1 FROM {} t WHERE t.{local} IS NOT NULL{except}{among} AND NOT EXISTS (SELECT 1 FROM {} r WHERE r.{} = t.{local} AND {}))",
+            quote(table.name),
+            quote(target.table),
+            quote(target.column),
+            agree.join(" AND "),
+        );
+        let broken: bool = conn
+            .query_row(&text, rusqlite::params_from_iter(params.iter()), |r| {
+                r.get(0)
+            })
+            .map_err(failed)?;
+        if broken {
+            return Err(refused(table, Some(reference), ConstraintKind::Reference));
         }
     }
     Ok(())
@@ -1279,6 +1651,53 @@ fn repeats(
             statement.query_row(rusqlite::params_from_iter(params.iter()), |r| r.get(0))
         })
         .map_err(failed)
+}
+
+impl FastConnection<'_> {
+    fn search_matching(
+        &self,
+        select: &Select,
+        matched: impl Fn(i64) -> bool,
+    ) -> Result<Vec<Found>, DbError> {
+        let table = self.table(select.table)?;
+        let Some(column) = table.search else {
+            return Err(DbError::Schema(format!(
+                "table {} is not searchable",
+                table.name
+            )));
+        };
+        // Every row the select picks, without its limit, with its text and
+        // rowid; the row's words are matched here, and the limit applied
+        // to the rows that match.
+        let mut sql = Sql::default();
+        let (text, mut types) = self.select_typed(&mut sql, select, false, &[column, "rowid"])?;
+        types.push(ColumnType::Text);
+        types.push(ColumnType::Int);
+        let limit = select
+            .limit
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let mut found = Vec::new();
+        for mut values in self.rows(&text, &sql, &types)? {
+            if limit.is_some_and(|n| found.len() >= n) {
+                break;
+            }
+            let rowid = match values.pop() {
+                Some(Value::Int(rowid)) => rowid,
+                _ => continue,
+            };
+            let text = match values.pop() {
+                Some(Value::Text(t)) => t,
+                _ => String::new(),
+            };
+            if matched(rowid) {
+                found.push(Found {
+                    row: Row::new(values),
+                    text,
+                });
+            }
+        }
+        Ok(found)
+    }
 }
 
 impl BackendConnection for FastConnection<'_> {
@@ -1348,49 +1767,39 @@ impl BackendConnection for FastConnection<'_> {
 
     fn search(&self, select: &Select, terms: &Terms) -> Result<Vec<Found>, DbError> {
         self.schema.check_search_select(select)?;
-        let table = self.table(select.table)?;
-        let Some(column) = table.search else {
-            return Err(DbError::Schema(format!(
-                "table {} is not searchable",
-                table.name
-            )));
-        };
-        // Every row the select picks, without its limit, with its text and
-        // rowid; the row's words are matched here, and the limit applied
-        // to the rows that match.
-        let mut sql = Sql::default();
-        let (text, mut types) = self.select_typed(&mut sql, select, false, &[column, "rowid"])?;
-        types.push(ColumnType::Text);
-        types.push(ColumnType::Int);
-        let limit = select
-            .limit
-            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
         let words = self.words.borrow();
-        let index = words.get(table.name);
-        let mut found = Vec::new();
-        for mut values in self.rows(&text, &sql, &types)? {
-            if limit.is_some_and(|n| found.len() >= n) {
-                break;
-            }
-            let rowid = match values.pop() {
-                Some(Value::Int(rowid)) => rowid,
-                _ => continue,
-            };
-            let text = match values.pop() {
-                Some(Value::Text(t)) => t,
-                _ => String::new(),
-            };
-            let matched = index
+        let index = words.global.get(select.table);
+        self.search_matching(select, |rowid| {
+            index
                 .and_then(|index| index.get(&rowid))
-                .is_some_and(|words| words.matches(terms));
-            if matched {
-                found.push(Found {
-                    row: Row::new(values),
-                    text,
-                });
-            }
+                .is_some_and(|words| words.matches(terms))
+        })
+    }
+
+    fn search_partition(
+        &self,
+        select: &Select,
+        partition: &Value,
+        terms: &Terms,
+    ) -> Result<Vec<Found>, DbError> {
+        let column = self
+            .schema
+            .check_partition_search_select(select, partition)?;
+        let Value::Text(text) = partition else {
+            return Err(DbError::Schema("a search partition must be text".into()));
+        };
+        let words = self.words.borrow();
+        let Some(index) = words.partitioned.get(select.table) else {
+            return Ok(Vec::new());
+        };
+        let matched: std::collections::HashSet<_> = index.matching(text, terms).collect();
+        if matched.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(found)
+        let select = select
+            .clone()
+            .filter(Condition::Eq(crate::col(column), partition.clone()));
+        self.search_matching(&select, |rowid| matched.contains(&rowid))
     }
 
     fn insert(&self, insert: &Insert, index: &Reindex) -> Result<Option<i64>, DbError> {
@@ -1416,20 +1825,24 @@ impl BackendConnection for FastConnection<'_> {
             let hits = self.hits(table, &update.filter, &columns)?;
             let pointed_at = referenced(self.schema, table.name);
             let mut touched = Touched::default();
-            let mut planned = Reindexed::new();
+            let mut planned = Vec::new();
             if !hits.is_empty() && table.constraints.contains(&Constraint::Immutable) {
                 return Err(refused(table, None, ConstraintKind::Immutable));
             }
             for (rowid, mut old) in hits.iter().cloned() {
                 touched.rows.push(rowid);
                 let was_null = searched.is_none_or(|i| old[i].is_null());
-                match index {
-                    Reindex::Keep => {}
-                    Reindex::Set(words) => planned.push((rowid, words.clone())),
-                    Reindex::SetIfNull(words) if was_null => {
-                        planned.push((rowid, Some(words.clone())));
-                    }
-                    Reindex::SetIfNull(_) => {}
+                let entry = match index {
+                    Reindex::Set(words) => Some(words.clone()),
+                    Reindex::SetIfNull(words) if was_null => Some(Some(words.clone())),
+                    _ => None,
+                };
+                if let Some(words) = entry {
+                    planned.push(IndexChange {
+                        rowid,
+                        partition: self.partition_of(table, rowid)?,
+                        action: IndexAction::Set(words),
+                    });
                 }
                 for ((name, _), value) in update.set.iter().zip(&old) {
                     if pointed_at.contains(name) {
@@ -1494,6 +1907,16 @@ impl BackendConnection for FastConnection<'_> {
                     }
                 }
             }
+            let planned = hits
+                .iter()
+                .map(|&(rowid, _)| {
+                    Ok(IndexChange {
+                        rowid,
+                        partition: self.partition_of(table, rowid)?,
+                        action: IndexAction::Remove,
+                    })
+                })
+                .collect::<Result<Vec<_>, DbError>>()?;
             for chunk in hits.chunks(500) {
                 let marks = vec!["?"; chunk.len()];
                 self.execute(
@@ -1508,7 +1931,6 @@ impl BackendConnection for FastConnection<'_> {
                         .collect(),
                 )?;
             }
-            let planned: Reindexed = hits.iter().map(|(rowid, _)| (*rowid, None)).collect();
             Ok(((hits.len() as u64, planned), touched))
         })?;
         self.reindexed(table.name, planned);

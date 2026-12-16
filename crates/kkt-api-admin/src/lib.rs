@@ -4,13 +4,30 @@
 //! /mcp-admin uses, in one swarm.
 //!
 //! A contract crate: traits and plain values. kkt-rules implements it. The
-//! records every level shares are kkt-api-agent's.
+//! records every level shares are kkt-records'.
+//!
+//! The feature `multi_org` adds what only a product with several orgs uses:
+//! org and user management, atomic product writes, and access endings.
 
-use kkt_api_agent::{
+#[cfg(feature = "multi_org")]
+mod atomic;
+#[cfg(feature = "multi_org")]
+mod endings;
+#[cfg(feature = "multi_org")]
+mod orgs;
+
+#[cfg(feature = "multi_org")]
+pub use atomic::*;
+#[cfg(feature = "multi_org")]
+pub use endings::*;
+#[cfg(feature = "multi_org")]
+pub use orgs::*;
+
+use kkt_api_operator::OperatorApi;
+use kkt_records::{
     ActivityRow, AgentInfo, AgentView, Answer, ChannelInfo, ChannelNote, Members, MemoryEntry,
     MemoryList, Message, MessagePage, Operator, Page, ReadQuery, SwarmId, WaitResult,
 };
-use kkt_api_operator::OperatorApi;
 use serde::Serialize;
 use std::sync::Arc;
 

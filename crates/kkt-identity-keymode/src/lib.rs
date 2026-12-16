@@ -1,13 +1,16 @@
 //! Key mode's identity: [`KeyMode`], which implements kkt-identity's
 //! [`Identify`] directly, a shared contract. It decides who a caller is from
 //! the key that let it in and the avatar's token, in the one swarm a
-//! key-mode server has: an agent call is the avatar its token belongs to;
+//! key-mode server has, in its one org, `org_main`, for its one user,
+//! `user_main`: an agent call is the avatar its token belongs to;
 //! `register` and `reclaim` are always allowed; the operator is decided by
 //! which of the server's keys admitted the caller ([`KeyMode::operator`]).
 
 use kkt_admission::{Principal, ServerKey};
-use kkt_api_agent::{Agent, Audit, Code, Operator, Permission, Permissions, RuleError, SwarmId};
-use kkt_identity::{Identified, Identify, Identifying};
+use kkt_api_agent::{
+    Agent, Audit, Code, Operator, OrgId, Permission, Permissions, RuleError, Scope, SwarmId, UserId,
+};
+use kkt_identity::{CredentialId, Identified, Identify, Identifying};
 use kkt_names::AdminName;
 
 /// Key mode: one swarm, `sw_main`; an agent is who its token says; anyone
@@ -47,7 +50,7 @@ impl KeyMode {
                 Ok(KeyMode::admin_operator(self.admin_name.clone()))
             }
             Principal::KeyHolder(ServerKey::Web) | Principal::Anyone => Ok(Operator::new(
-                Permissions::of(&[
+                KeyMode::permissions(&[
                     Permission::Read,
                     Permission::Change,
                     Permission::IssueRecoveryCodes,
@@ -78,6 +81,21 @@ impl KeyMode {
         }
     }
 
+    /// Refuses every swarm but the one.
+    fn check_swarm(&self, swarm: &SwarmId) -> kkt_api_agent::Result<()> {
+        if *swarm == self.swarm {
+            Ok(())
+        } else {
+            Err(RuleError::new(Code::NotFound, "no such swarm"))
+        }
+    }
+
+    /// Key mode's permissions: exactly those listed, reaching the whole
+    /// server, as its one user, bound to no swarm.
+    fn permissions(list: &[Permission]) -> Permissions {
+        Permissions::of(list, Scope::Server, UserId::main(), None)
+    }
+
     /// The operator an admin key makes: it may read, and change too when
     /// the key has a name, `name`; its changes are recorded and announced
     /// under that name. It never issues recovery codes. An admin key with
@@ -85,8 +103,8 @@ impl KeyMode {
     /// notice.
     pub fn admin_operator(name: Option<AdminName>) -> Operator {
         let permissions = match name {
-            Some(_) => Permissions::of(&[Permission::Read, Permission::Change]),
-            None => Permissions::of(&[Permission::Read]),
+            Some(_) => KeyMode::permissions(&[Permission::Read, Permission::Change]),
+            None => KeyMode::permissions(&[Permission::Read]),
         };
         Operator::new(
             permissions,
@@ -121,12 +139,64 @@ impl Identify for KeyMode {
         })
     }
 
+    fn org<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, OrgId> {
+        Box::pin(async move {
+            KeyMode::check_admitted(principal)?;
+            Ok(OrgId::main())
+        })
+    }
+
+    fn newcomer_owner<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, UserId> {
+        Box::pin(async move {
+            KeyMode::check_admitted(principal)?;
+            Ok(UserId::main())
+        })
+    }
+
     fn operator<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, Identified<Operator>> {
         Box::pin(async move {
             Ok(Identified {
                 swarm: self.swarm.clone(),
                 actor: self.operator_for(principal)?,
             })
+        })
+    }
+
+    /// `sw_main` is the only swarm; any other does not exist.
+    fn operator_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>> {
+        Box::pin(async move {
+            KeyMode::check_admitted(principal)?;
+            self.check_swarm(&swarm)?;
+            self.operator(principal).await
+        })
+    }
+
+    /// One answer covers every entry: there is one swarm, and a server's
+    /// keys do not change while it runs.
+    fn operators_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>> {
+        Box::pin(async move {
+            KeyMode::check_admitted(principal)?;
+            for swarm in swarms {
+                self.check_swarm(swarm)?;
+            }
+            let me = self.operator(principal).await?;
+            Ok(swarms.iter().map(|_| me.clone()).collect())
+        })
+    }
+
+    /// None: a key is the server's, not the caller's.
+    fn credential<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, Option<CredentialId>> {
+        Box::pin(async move {
+            KeyMode::check_admitted(principal)?;
+            Ok(None)
         })
     }
 }

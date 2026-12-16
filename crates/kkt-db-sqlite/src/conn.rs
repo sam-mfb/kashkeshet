@@ -3,23 +3,50 @@
 //! indexes in step with their tables with the words kkt-db hands it, and
 //! turns SQLite's errors into kkt-db's.
 
+use crate::partition;
 use crate::sql::{OnConflict, Sql, Statement, match_query, q, search_table};
 use kkt_db::search::{Found, Reindex, Terms, Words};
 use kkt_db::{
-    BackendConnection, ColumnType, ConstraintKind, Count, DbError, Delete, Group, Insert, Row,
-    Schema, Select, Table, Update, Value,
+    BackendConnection, CheckedStep, ColumnType, ConstraintKind, Count, DbError, Delete, Group,
+    Insert, Row, Schema, Select, Table, Update, Value,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{ErrorCode, ffi};
+use std::cell::RefCell;
 
 pub(crate) struct SqliteConnection<'a> {
-    pub(crate) conn: &'a rusqlite::Connection,
-    pub(crate) schema: &'a Schema,
-    pub(crate) write: bool,
+    conn: &'a rusqlite::Connection,
+    schema: &'a Schema,
+    write: bool,
+    savepoints: bool,
+    // A failed savepoint cleanup — or, during a migration's copy where
+    // operations run without savepoints, any failed write — means this
+    // transaction must not continue or commit. Keep the first error.
+    failed_write: RefCell<Option<DbError>>,
 }
 
 /// SQLite's error as kkt-db's, for a change to `table` of `schema`.
 pub(crate) fn constraint_error(error: rusqlite::Error, schema: &Schema, table: &str) -> DbError {
+    if let rusqlite::Error::SqliteFailure(code, Some(message)) = &error
+        && code.extended_code == ffi::SQLITE_CONSTRAINT_UNIQUE
+        && let Some(declaration) = schema.table(table)
+    {
+        let names = |columns: &[&str]| {
+            let columns: Vec<_> = columns
+                .iter()
+                .map(|column| format!("{table}.{column}"))
+                .collect();
+            format!("UNIQUE constraint failed: {}", columns.join(", "))
+        };
+        if message != &names(&declaration.primary_key)
+            && !declaration.columns.iter().any(|column| column.unique && message == &names(&[column.name]))
+            && schema.checked_steps(table).any(|step| {
+                matches!(step, CheckedStep::AddUnique { columns, .. } if message == &names(columns))
+            })
+        {
+            return DbError::Constraint { table: table.into(), column: None, kind: ConstraintKind::Unique };
+        }
+    }
     match db_error(error, table) {
         // A clash on the columns of a primary key kept as `UNIQUE` (beside
         // an increasing key) is a primary-key clash.
@@ -121,20 +148,49 @@ fn decode(value: ValueRef<'_>, ty: ColumnType) -> Result<Value, DbError> {
     })
 }
 
-impl SqliteConnection<'_> {
+impl<'a> SqliteConnection<'a> {
+    pub(crate) fn new(conn: &'a rusqlite::Connection, schema: &'a Schema, write: bool) -> Self {
+        Self {
+            conn,
+            schema,
+            write,
+            savepoints: true,
+            failed_write: RefCell::new(None),
+        }
+    }
+
+    /// A writable connection for a checked migration's `pair.copy`,
+    /// which already runs inside the migration transaction: operations
+    /// skip per-row savepoints and latch the first write error so the
+    /// migration fails even if the copy handles it.
+    pub(crate) fn for_copy(conn: &'a rusqlite::Connection, schema: &'a Schema) -> Self {
+        Self {
+            conn,
+            schema,
+            write: true,
+            savepoints: false,
+            failed_write: RefCell::new(None),
+        }
+    }
+
     fn rows(&self, sql: &Sql, table: &str) -> Result<Vec<Row>, DbError> {
-        let mut statement = self
-            .conn
-            .prepare_cached(&sql.text)
-            .map_err(|e| db_error(e, table))?;
+        self.read_rows(sql, |error| db_error(error, table))
+    }
+
+    fn read_rows(
+        &self,
+        sql: &Sql,
+        failed: impl Fn(rusqlite::Error) -> DbError,
+    ) -> Result<Vec<Row>, DbError> {
+        let mut statement = self.conn.prepare_cached(&sql.text).map_err(&failed)?;
         let mut rows = statement
             .query(rusqlite::params_from_iter(sql.params.iter()))
-            .map_err(|e| db_error(e, table))?;
+            .map_err(&failed)?;
         let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(|e| db_error(e, table))? {
+        while let Some(row) = rows.next().map_err(&failed)? {
             let mut values = Vec::with_capacity(sql.types.len());
             for (i, ty) in sql.types.iter().enumerate() {
-                let value = row.get_ref(i).map_err(|e| db_error(e, table))?;
+                let value = row.get_ref(i).map_err(&failed)?;
                 values.push(decode(value, *ty)?);
             }
             out.push(Row::new(values));
@@ -154,38 +210,261 @@ impl SqliteConnection<'_> {
 
     fn writable(&self) -> Result<(), DbError> {
         if self.write {
-            Ok(())
+            self.check_write()
         } else {
             Err(DbError::ReadOnly)
         }
     }
 
-    fn rowids(&self, table: &str, filter: &kkt_db::Condition) -> Result<Vec<i64>, DbError> {
+    pub(crate) fn check_write(&self) -> Result<(), DbError> {
+        match &*self.failed_write.borrow() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn search_rows(
+        &self,
+        table: &str,
+        filter: &kkt_db::Condition,
+    ) -> Result<Vec<SearchRow>, DbError> {
         let sql = Statement::new(self.schema).rowids(table, filter)?;
         self.rows(&sql, table)?
             .into_iter()
-            .map(|r| r.get::<i64>(0))
+            .map(SearchRow::decode)
             .collect()
     }
 
-    /// Brings the search index of `table` up to date for these rows: drops
-    /// their entries, and gives each of them `words` if there are any.
-    fn reindex(&self, table: &Table, rowids: &[i64], words: Option<&Words>) -> Result<(), DbError> {
+    fn inserted_partition(
+        &self,
+        table: &Table,
+        insert: &Insert,
+        column: &str,
+        rowid: i64,
+    ) -> Result<String, DbError> {
+        let supplied = insert
+            .values
+            .iter()
+            .find(|(name, _)| *name == column)
+            .map(|(_, value)| value)
+            .or_else(|| table.column(column).and_then(|c| c.default.as_ref()));
+        if let Some(Value::Text(partition)) = supplied {
+            return Ok(partition.clone());
+        }
+        let sql = format!(
+            "SELECT {} FROM {} WHERE rowid = ?1",
+            q(column),
+            q(table.name)
+        );
+        self.conn
+            .query_row(&sql, [rowid], |row| row.get(0))
+            .map_err(|error| db_error(error, table.name))
+    }
+
+    fn index_inserted(
+        &self,
+        table: &Table,
+        insert: &Insert,
+        rowid: i64,
+        index: &Reindex,
+    ) -> Result<(), DbError> {
         if table.search.is_none() {
             return Ok(());
         }
-        let index = q(&search_table(table.name));
-        let failed = |e| db_error(e, table.name);
-        for rowid in rowids {
+        let words = added(index);
+        if let Some(column) = self.schema.search_partition(table.name) {
+            let partition = self.inserted_partition(table, insert, column, rowid)?;
+            let fts = partition::name(table.name, &partition);
+            return partition::insert_new(self.conn, &fts, rowid, words)
+                .map_err(|error| db_error(error, table.name));
+        }
+        self.reindex(
+            table,
+            &[SearchRow {
+                rowid,
+                partition: None,
+            }],
+            words,
+            false,
+        )
+    }
+
+    /// Runs the SQL of one write operation. Ordinary writes keep a
+    /// partitioned table's row and FTS changes together with a
+    /// savepoint, even if a caller handles an error inside a larger
+    /// write. In a checked migration's copy (`!self.savepoints`),
+    /// savepoints are omitted and the first SQL write error is latched
+    /// so the migration fails even if the copy handles it.
+    fn sql_write<T>(
+        &self,
+        table: &str,
+        run: impl FnOnce() -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        if !self.savepoints {
+            let result = run();
+            if let Err(error) = &result {
+                self.failed_write
+                    .borrow_mut()
+                    .get_or_insert_with(|| error.clone());
+            }
+            return result;
+        }
+        if self.schema.search_partition(table).is_none() {
+            return run();
+        }
+        let failed = |error| db_error(error, table);
+        self.conn
+            .execute_batch("SAVEPOINT kkt_partition_write")
+            .map_err(failed)?;
+        let result = run().and_then(|value| {
             self.conn
-                .execute(&format!("DELETE FROM {index} WHERE rowid = ?1"), [rowid])
+                .execute_batch("RELEASE kkt_partition_write")
                 .map_err(failed)?;
-            if let Some(words) = words {
-                index_words(self.conn, table.name, *rowid, words).map_err(failed)?;
+            Ok(value)
+        });
+        if let Err(error) = &result
+            && self
+                .conn
+                .execute_batch("ROLLBACK TO kkt_partition_write; RELEASE kkt_partition_write")
+                .is_err()
+        {
+            // Even if the work handles this error, refuse later writes and
+            // the commit. Running another statement could use autocommit.
+            *self.failed_write.borrow_mut() = Some(error.clone());
+        }
+        result
+    }
+
+    fn reindex(
+        &self,
+        table: &Table,
+        rows: &[SearchRow],
+        words: Option<&Words>,
+        deleted: bool,
+    ) -> Result<(), DbError> {
+        if table.search.is_none() {
+            return Ok(());
+        }
+        let failed = |e| db_error(e, table.name);
+        for row in rows {
+            if let Some(value) = &row.partition {
+                let index = partition::name(table.name, value);
+                if deleted {
+                    partition::remove(self.conn, &index, row.rowid).map_err(failed)?;
+                } else {
+                    partition::set(self.conn, &index, row.rowid, words).map_err(failed)?;
+                }
+            } else {
+                let index = q(&search_table(table.name));
+                self.conn
+                    .execute(
+                        &format!("DELETE FROM {index} WHERE rowid = ?1"),
+                        [row.rowid],
+                    )
+                    .map_err(failed)?;
+                if let Some(words) = words {
+                    index_words(self.conn, table.name, row.rowid, words).map_err(failed)?;
+                }
             }
         }
         Ok(())
     }
+
+    fn save_partitioned(
+        &self,
+        table: &Table,
+        insert: &Insert,
+        index: &Reindex,
+        column: &'static str,
+    ) -> Result<(), DbError> {
+        let mut insert = insert.clone();
+        let previous = if let Some(key) = primary_key(table, &insert) {
+            self.search_rows(table.name, &key)?.into_iter().next()
+        } else {
+            None
+        };
+        if let Some(partition) = previous.and_then(|row| row.partition)
+            && !insert.values.iter().any(|(name, _)| *name == column)
+        {
+            insert = insert.value(column, partition);
+        }
+        let mut sql = Statement::new(self.schema).insert(&insert, OnConflict::Replace)?;
+        sql.text
+            .push_str(&format!(" RETURNING rowid, {}", q(column)));
+        sql.types.extend([ColumnType::Int, ColumnType::Text]);
+        self.sql_write(table.name, || {
+            let rows = self.read_rows(&sql, |error| {
+                constraint_error(error, self.schema, table.name)
+            })?;
+            for row in rows {
+                let row = SearchRow::decode(row)?;
+                match index {
+                    Reindex::Set(words) => self.reindex(table, &[row], words.as_ref(), false)?,
+                    _ => {
+                        if let Some(value) = row.partition {
+                            let index = partition::name(table.name, &value);
+                            partition::keep(self.conn, &index, row.rowid)
+                                .map_err(|error| db_error(error, table.name))?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn found(&self, sql: &Sql, table: &str) -> Result<Vec<Found>, DbError> {
+        Ok(self
+            .rows(sql, table)?
+            .into_iter()
+            .map(|row| {
+                let mut values = row.into_values();
+                let text = match values.pop() {
+                    Some(Value::Text(text)) => text,
+                    _ => String::new(),
+                };
+                Found {
+                    row: Row::new(values),
+                    text,
+                }
+            })
+            .collect())
+    }
+}
+
+struct SearchRow {
+    rowid: i64,
+    partition: Option<String>,
+}
+
+impl SearchRow {
+    fn decode(row: Row) -> Result<Self, DbError> {
+        Ok(Self {
+            rowid: row.get(0)?,
+            partition: if row.values().len() > 1 {
+                Some(row.get(1)?)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+fn primary_key(table: &Table, insert: &Insert) -> Option<kkt_db::Condition> {
+    let conditions: Option<Vec<_>> = table
+        .primary_key
+        .iter()
+        .map(|column| {
+            let value = insert
+                .values
+                .iter()
+                .find(|(name, _)| name == column)
+                .map(|(_, value)| value)
+                .or_else(|| table.column(column)?.default.as_ref())?;
+            Some(kkt_db::Condition::Eq(kkt_db::col(column), value.clone()))
+        })
+        .collect();
+    conditions.map(kkt_db::Condition::All)
 }
 
 /// The words a new row gets: what `index` sets, or none.
@@ -238,109 +517,137 @@ impl BackendConnection for SqliteConnection<'_> {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
-        self.rows(&sql, select.table)?
-            .into_iter()
-            .map(|row| {
-                let mut values = row.into_values();
-                let text = match values.pop() {
-                    Some(Value::Text(text)) => text,
-                    _ => String::new(),
-                };
-                Ok(Found {
-                    row: Row::new(values),
-                    text,
-                })
-            })
-            .collect()
+        self.found(&sql, select.table)
+    }
+
+    fn search_partition(
+        &self,
+        select: &Select,
+        partition: &Value,
+        terms: &Terms,
+    ) -> Result<Vec<Found>, DbError> {
+        let column = self
+            .schema
+            .check_partition_search_select(select, partition)?;
+        let Value::Text(value) = partition else {
+            return Err(DbError::Schema("a search partition must be text".into()));
+        };
+        let index = partition::name(select.table, value);
+        if terms.is_empty()
+            || !partition::exists(self.conn, &index)
+                .map_err(|error| db_error(error, select.table))?
+        {
+            return Ok(Vec::new());
+        }
+        let select = select.clone().filter(kkt_db::Condition::Eq(
+            kkt_db::col(column),
+            partition.clone(),
+        ));
+        let sql = Statement::new(self.schema).search_index(
+            &select,
+            &index,
+            match_query(terms.as_slice()),
+        )?;
+        self.found(&sql, select.table)
     }
 
     fn insert(&self, insert: &Insert, index: &Reindex) -> Result<Option<i64>, DbError> {
         self.writable()?;
         let sql = Statement::new(self.schema).insert(insert, OnConflict::Fail)?;
-        self.execute(&sql, insert.table)?;
         let table = self.schema.require(insert.table)?;
-        let rowid = self.conn.last_insert_rowid();
-        self.reindex(table, &[rowid], added(index))?;
-        Ok(table.key().map(|_| rowid))
+        self.sql_write(table.name, || {
+            self.execute(&sql, table.name)?;
+            let rowid = self.conn.last_insert_rowid();
+            self.index_inserted(table, insert, rowid, index)?;
+            Ok(table.key().map(|_| rowid))
+        })
     }
 
     fn insert_unless_present(&self, insert: &Insert, index: &Reindex) -> Result<bool, DbError> {
         self.writable()?;
         let sql = Statement::new(self.schema).insert(insert, OnConflict::Keep)?;
-        let inserted = self.execute(&sql, insert.table)? > 0;
-        if inserted {
-            let table = self.schema.require(insert.table)?;
-            self.reindex(table, &[self.conn.last_insert_rowid()], added(index))?;
-        }
-        Ok(inserted)
+        let table = self.schema.require(insert.table)?;
+        self.sql_write(table.name, || {
+            let inserted = self.execute(&sql, table.name)? > 0;
+            if inserted {
+                let rowid = self.conn.last_insert_rowid();
+                self.index_inserted(table, insert, rowid, index)?;
+            }
+            Ok(inserted)
+        })
     }
 
     fn save(&self, insert: &Insert, index: &Reindex) -> Result<(), DbError> {
         self.writable()?;
         let table = self.schema.require(insert.table)?;
-        let sql = Statement::new(self.schema).insert(insert, OnConflict::Replace)?;
-        self.execute(&sql, insert.table)?;
-        // A save that leaves the searchable column alone keeps the row's
-        // entry: an existing row's text is unchanged, and a new row's is
-        // null.
-        if let Reindex::Set(words) = index
-            && table.search.is_some()
-        {
-            // The row inserted or updated, found by its primary key.
-            let key = kkt_db::Condition::All(
-                table
-                    .primary_key
-                    .iter()
-                    .filter_map(|c| {
-                        insert
-                            .values
-                            .iter()
-                            .find(|(n, _)| n == c)
-                            .map(|(_, v)| kkt_db::Condition::Eq(kkt_db::col(c), v.clone()))
-                    })
-                    .collect(),
-            );
-            let rowids = self.rowids(table.name, &key)?;
-            self.reindex(table, &rowids, words.as_ref())?;
+        if let Some(column) = self.schema.search_partition(table.name) {
+            return self.save_partitioned(table, insert, index, column);
         }
-        Ok(())
+        let sql = Statement::new(self.schema).insert(insert, OnConflict::Replace)?;
+        self.sql_write(table.name, || {
+            self.execute(&sql, insert.table)?;
+            if let Reindex::Set(words) = index
+                && table.search.is_some()
+            {
+                // Ordinary search preserves the legacy selection of the saved row.
+                let key = kkt_db::Condition::All(
+                    table
+                        .primary_key
+                        .iter()
+                        .filter_map(|c| {
+                            insert
+                                .values
+                                .iter()
+                                .find(|(n, _)| n == c)
+                                .map(|(_, v)| kkt_db::Condition::Eq(kkt_db::col(c), v.clone()))
+                        })
+                        .collect(),
+                );
+                let rows = self.search_rows(table.name, &key)?;
+                self.reindex(table, &rows, words.as_ref(), false)?;
+            }
+            Ok(())
+        })
     }
 
     fn update(&self, update: &Update, index: &Reindex) -> Result<u64, DbError> {
         self.writable()?;
-        let table = self.schema.require(update.table)?;
-        // The rows whose entries change, found before the update changes
-        // what the filter sees.
-        let (rowids, words) = match (index, table.search) {
-            (Reindex::Set(words), Some(_)) => {
-                (self.rowids(table.name, &update.filter)?, words.as_ref())
-            }
-            (Reindex::SetIfNull(words), Some(column)) => {
-                let was_null = kkt_db::Condition::All(vec![
-                    update.filter.clone(),
-                    kkt_db::Condition::IsNull(kkt_db::col(column)),
-                ]);
-                (self.rowids(table.name, &was_null)?, Some(words))
-            }
-            _ => (Vec::new(), None),
-        };
         let sql = Statement::new(self.schema).update(update)?;
-        let changed = self.execute(&sql, update.table)?;
-        self.reindex(table, &rowids, words)?;
-        Ok(changed as u64)
+        let table = self.schema.require(update.table)?;
+        self.sql_write(table.name, || {
+            let (rows, words) = match (index, table.search) {
+                (Reindex::Set(words), Some(_)) => (
+                    self.search_rows(table.name, &update.filter)?,
+                    words.as_ref(),
+                ),
+                (Reindex::SetIfNull(words), Some(column)) => {
+                    let was_null = kkt_db::Condition::All(vec![
+                        update.filter.clone(),
+                        kkt_db::Condition::IsNull(kkt_db::col(column)),
+                    ]);
+                    (self.search_rows(table.name, &was_null)?, Some(words))
+                }
+                _ => (Vec::new(), None),
+            };
+            let changed = self.execute(&sql, update.table)?;
+            self.reindex(table, &rows, words, false)?;
+            Ok(changed as u64)
+        })
     }
 
     fn delete(&self, delete: &Delete) -> Result<u64, DbError> {
         self.writable()?;
-        let table = self.schema.require(delete.table)?;
-        let rowids = if table.search.is_some() {
-            self.rowids(table.name, &delete.filter)?
-        } else {
-            Vec::new()
-        };
         let sql = Statement::new(self.schema).delete(delete)?;
-        let removed = self.execute(&sql, delete.table)?;
-        self.reindex(table, &rowids, None)?;
-        Ok(removed as u64)
+        let table = self.schema.require(delete.table)?;
+        self.sql_write(table.name, || {
+            let rows = if table.search.is_some() {
+                self.search_rows(table.name, &delete.filter)?
+            } else {
+                Vec::new()
+            };
+            let removed = self.execute(&sql, delete.table)?;
+            self.reindex(table, &rows, None, true)?;
+            Ok(removed as u64)
+        })
     }
 }

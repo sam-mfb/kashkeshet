@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# `multi_org`: both endpoints for a product built on the shared crates, with
+# tools of its own and callers who may act in several swarms.
+multi_org = []
+
 [dependencies]
 kkt-api-admin = { path = "../kkt-api-admin" }
 axum.workspace = true
@@ -33,7 +38,8 @@ kkt-log = { path = "../kkt-log", features = ["testing"] }
 kkt-identity-keymode = { path = "../kkt-identity-keymode" }
 kkt-clock = { path = "../kkt-clock", features = ["testing"] }
 kkt-entropy = { path = "../kkt-entropy", features = ["testing"] }
-kkt-rules = { path = "../kkt-rules", features = ["testing"] }
+# `multi_org`: the tests of a product's endpoints set up org and user announcements.
+kkt-rules = { path = "../kkt-rules", features = ["testing", "multi_org"] }
 tower.workspace = true
 
 [build-dependencies]

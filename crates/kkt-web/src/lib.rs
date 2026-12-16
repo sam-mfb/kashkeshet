@@ -15,6 +15,8 @@
 mod change;
 mod gate;
 mod lanes;
+#[cfg(feature = "multi_org")]
+mod redirect;
 mod sessions;
 mod settings;
 mod sign_in;
@@ -22,7 +24,9 @@ mod toast;
 mod viewing;
 
 pub use gate::{Admit, Gate, SignIn, SignInRefused, Viewer};
-pub use sessions::{Access, Held, Session, Sessions, WEB_SESSION_ID_CHARS};
+#[cfg(feature = "multi_org")]
+pub use redirect::{OpenAccess, Redirect, RedirectGate, RedirectSignIn};
+pub use sessions::{Access, Held, Session, SessionEnd, Sessions, WEB_SESSION_ID_CHARS};
 pub use settings::{MAX_WEB_PAGE_MESSAGES, PageLimits, Problem, Settings};
 
 use askama::Template;
@@ -33,7 +37,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Redirect as HttpRedirect, Response};
 use axum::routing::{get, post};
 use change::{Change, NoFields};
 use futures::{Stream, StreamExt};
@@ -103,6 +107,10 @@ struct Pages {
     log: Arc<dyn Log>,
     sign_out: bool,
     settings: Settings,
+    /// The level this response has read at, for the redirect page's
+    /// final recheck. Only sign-in by redirect tracks it.
+    #[cfg(feature = "multi_org")]
+    required_level: Option<redirect::RequiredLevel>,
 }
 
 impl FromRequestParts<Site> for Pages {
@@ -117,6 +125,8 @@ impl FromRequestParts<Site> for Pages {
                 log: site.log.clone(),
                 sign_out: site.sign_out,
                 settings: site.settings,
+                #[cfg(feature = "multi_org")]
+                required_level: parts.extensions.get::<redirect::RequiredLevel>().cloned(),
             }),
             // Every page route is behind `viewing::admit`, so this is a
             // route added without it.
@@ -134,10 +144,21 @@ impl FromRequestParts<Site> for Pages {
 }
 
 impl Pages {
+    /// Records that this response read at `level`, for the redirect
+    /// page's final recheck. No record is kept on the key page.
+    #[cfg(feature = "multi_org")]
+    fn require(&self, level: kkt_api_agent::Scope) {
+        if let Some(required) = &self.required_level {
+            required.raise(level);
+        }
+    }
+
     /// The token this viewer's forms carry; empty if the viewer has none.
     fn form_token(&self, headers: &HeaderMap) -> String {
         self.gate
-            .form_token(sign_in::session_cookie(headers).as_deref())
+            .form_token(
+                sign_in::session_cookie_named(headers, self.gate.session_cookie_name()).as_deref(),
+            )
             .unwrap_or_default()
     }
 
@@ -175,6 +196,9 @@ pub fn router<S: Held>(
     let forms: Arc<dyn Forms> = Arc::new(GateForms {
         gate: gate.clone(),
         sessions: sessions.clone(),
+        session_cookie: sign_in::WEB_SESSION_COOKIE.to_string(),
+        #[cfg(feature = "multi_org")]
+        cookie_secure: false,
     });
     let viewing = Arc::new(Viewing {
         gate,
@@ -235,6 +259,106 @@ pub fn router<S: Held>(
         HostGate { hosts, log },
         check_host,
     ))
+}
+
+/// The web page behind sign-in by redirect, for a product built on
+/// the shared crates whose people sign in through a provider. The
+/// pages, their HTML and their routes are the ones [`router`] serves;
+/// the differences are how a viewer gets in and how long an answer is
+/// trusted:
+///
+/// - There is no key form and no `/login`. A viewer the gate does not
+///   admit is sent on the gate's redirect round trip, and back to the
+///   path they asked for once the callback admits them.
+/// - Every answer, and every notice on the live feed, is checked
+///   again through the gate for the same session before it is sent:
+///   it must still admit the viewer the request began with, or the
+///   answer is discarded.
+/// - Signing out ends the session, so an open feed fails its next
+///   check and ends.
+///
+/// Refused with [`OpenAccess`] when `sessions` were made with
+/// [`Access::Open`]: this page is always behind sign-in.
+#[cfg(feature = "multi_org")]
+pub fn router_with_redirect<S: Held>(
+    api: Arc<dyn OperatorApi>,
+    hosts: AllowedHosts,
+    gate: Arc<dyn RedirectGate<SignedIn = S>>,
+    sessions: Arc<Sessions<S>>,
+    log: Arc<dyn Log>,
+    settings: Settings,
+    sign_in: RedirectSignIn,
+) -> Result<Router, OpenAccess> {
+    if sessions.access() == Access::Open {
+        return Err(OpenAccess);
+    }
+    let forms: Arc<dyn Forms> = Arc::new(GateForms {
+        gate: gate.clone() as Arc<dyn Gate<SignedIn = S>>,
+        sessions: sessions.clone(),
+        session_cookie: sign_in.session_cookie.clone(),
+        #[cfg(feature = "multi_org")]
+        cookie_secure: sign_in.secure,
+    });
+    let site = Arc::new(redirect::RedirectSite {
+        gate: gate.clone(),
+        sessions: sessions.clone(),
+        api: api.clone(),
+        pending: Arc::new(redirect::Pending::new(sign_in.pending_lifetime)),
+        sign_in: sign_in.clone(),
+        log: log.clone(),
+    });
+    let state = Site {
+        gate: forms.clone(),
+        log: log.clone(),
+        sign_out: true,
+        settings,
+    };
+    let pages = Router::new()
+        .route("/", get(index))
+        .route("/channels/create", post(create_channel))
+        .route("/channels/{id}", get(channel))
+        .route("/channels/{id}/messages", get(earlier_messages))
+        .route("/channels/{id}/purpose", post(set_purpose))
+        .route("/channels/{id}/visibility", post(set_visibility))
+        .route("/channels/{id}/members/add", post(add_member))
+        .route("/channels/{id}/members/remove", post(remove_member))
+        .route("/channels/{id}/owner", post(set_owner))
+        .route("/channels/{id}/hide", post(hide_channel))
+        .route("/agents/{handle}", get(agent))
+        .route("/agents/{handle}/hide", post(hide_agent))
+        .route("/agents/{handle}/recovery-code", post(new_recovery_code))
+        .route("/stale-agents", get(stale_agents))
+        .route("/stale-agents/hide", post(hide_stale_agents))
+        .route("/history", get(history))
+        .route(sign_in::EVENTS_PATH, get(events_with_recheck))
+        .route(
+            ANNOUNCEMENT_PATH,
+            get(server_announcement).post(save_server_announcement),
+        )
+        .route("/instructions", get(old_announcement_address))
+        .route(
+            lanes::LANES_PATH,
+            get(lanes::lanes).post(lanes::create_lane),
+        )
+        .route("/lanes/{name}", get(lanes::lane).post(lanes::save_lane))
+        .route("/lanes/{name}/retire", post(lanes::retire_lane))
+        .route_layer(middleware::from_fn_with_state(
+            site.clone(),
+            redirect::admit_redirect::<S>,
+        ))
+        .with_state(state.clone());
+    let rest = Router::new()
+        .route(&sign_in.callback_path, get(redirect::callback::<S>))
+        .with_state(site)
+        .merge(
+            Router::new()
+                .route("/logout", post(redirect::logout_redirect))
+                .with_state(state),
+        );
+    Ok(pages.merge(rest).layer(middleware::from_fn_with_state(
+        HostGate { hosts, log },
+        check_host,
+    )))
 }
 
 #[derive(Clone)]
@@ -480,32 +604,40 @@ async fn index(pages: Pages, Query(params): Query<IndexParams>, headers: HeaderM
         .overview(&pages.operator, WEB_ACTIVITY_WINDOW, WEB_ACTIVITY_BUCKET)
         .await
     {
-        Ok(o) => page(
-            pages.log.as_ref(),
-            IndexPage {
-                hidden_count: hidden.len(),
-                channels: in_creation_order(ChannelRow::all(o.channels, false), |c| {
-                    (&c.activity.info.created_at, &c.activity.info.id)
-                })
-                .into_iter()
-                .chain(in_creation_order(hidden, |c| {
-                    (&c.activity.info.created_at, &c.activity.info.id)
-                }))
-                .collect(),
-                show_hidden,
-                agents: in_creation_order(o.agents, |a| (&a.info.created_at, &a.info.handle)),
-                uptime: o
-                    .current_run
-                    .as_ref()
-                    .and_then(|r| uptime(&r.started_at, &o.now)),
-                current_run: o.current_run,
-                now: o.now,
-                window_secs: WEB_ACTIVITY_WINDOW.as_secs(),
-                bucket_secs: WEB_ACTIVITY_BUCKET.as_secs(),
-                sign_out: pages.sign_out,
-                form_token: pages.form_token(&headers),
-            },
-        ),
+        Ok(o) => {
+            // The front page renders this server run, the server's
+            // record: a response that carries it read at `Server`.
+            #[cfg(feature = "multi_org")]
+            if o.current_run.is_some() {
+                pages.require(kkt_api_agent::Scope::Server);
+            }
+            page(
+                pages.log.as_ref(),
+                IndexPage {
+                    hidden_count: hidden.len(),
+                    channels: in_creation_order(ChannelRow::all(o.channels, false), |c| {
+                        (&c.activity.info.created_at, &c.activity.info.id)
+                    })
+                    .into_iter()
+                    .chain(in_creation_order(hidden, |c| {
+                        (&c.activity.info.created_at, &c.activity.info.id)
+                    }))
+                    .collect(),
+                    show_hidden,
+                    agents: in_creation_order(o.agents, |a| (&a.info.created_at, &a.info.handle)),
+                    uptime: o
+                        .current_run
+                        .as_ref()
+                        .and_then(|r| uptime(&r.started_at, &o.now)),
+                    current_run: o.current_run,
+                    now: o.now,
+                    window_secs: WEB_ACTIVITY_WINDOW.as_secs(),
+                    bucket_secs: WEB_ACTIVITY_BUCKET.as_secs(),
+                    sign_out: pages.sign_out,
+                    form_token: pages.form_token(&headers),
+                },
+            )
+        }
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -572,14 +704,18 @@ struct HistoryPage {
 /// The upgrade history: every server run and what produced it.
 async fn history(pages: Pages, headers: HeaderMap) -> Response {
     match pages.api.server_runs(&pages.operator).await {
-        Ok(runs) => page(
-            pages.log.as_ref(),
-            HistoryPage {
-                runs,
-                sign_out: pages.sign_out,
-                form_token: pages.form_token(&headers),
-            },
-        ),
+        Ok(runs) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Server);
+            page(
+                pages.log.as_ref(),
+                HistoryPage {
+                    runs,
+                    sign_out: pages.sign_out,
+                    form_token: pages.form_token(&headers),
+                },
+            )
+        }
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -717,7 +853,7 @@ async fn create_channel(
         .create_channel_as_operator(pages.actor(), new)
         .await
     {
-        Ok(c) => Redirect::to(&format!("/channels/{}", url_path(&c.id))).into_response(),
+        Ok(c) => HttpRedirect::to(&format!("/channels/{}", url_path(&c.id))).into_response(),
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -740,7 +876,7 @@ async fn set_purpose(
         .set_purpose(pages.actor(), id.clone(), form.purpose)
         .await
     {
-        Ok(_) => Redirect::to(&format!("/channels/{}", url_path(&id))).into_response(),
+        Ok(_) => HttpRedirect::to(&format!("/channels/{}", url_path(&id))).into_response(),
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -767,7 +903,7 @@ async fn channel_change(
         .change_channel(pages.actor(), id.clone(), change)
         .await
     {
-        Ok(()) => Redirect::to(
+        Ok(()) => HttpRedirect::to(
             if hidden {
                 "/".to_string()
             } else {
@@ -847,7 +983,7 @@ async fn hide_agent(
     Change(_): Change<change::NoFields>,
 ) -> Response {
     match pages.api.hide_agent(pages.actor(), handle).await {
-        Ok(()) => Redirect::to("/").into_response(),
+        Ok(()) => HttpRedirect::to("/").into_response(),
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -1096,15 +1232,112 @@ async fn agent(pages: Pages, Path(handle): Path<String>, headers: HeaderMap) -> 
 /// afterwards, and `agent_hidden` each channel's. Every event but `message`
 /// also carries `toast`, what its toast says (`toast::of`). A `lagged` event
 /// means this stream fell behind and missed some, not how many; the page
-/// reloads. The stream ends when the application's notices do.
+/// reloads. The stream ends when its session does, or when the application's
+/// notices do.
 async fn events(pages: Pages, headers: HeaderMap) -> Response {
+    // The feed closes at once when its session ends — at signing
+    // out, above all — idle or not, and nothing more is delivered on
+    // it. The browser's one reconnect then meets a refused feed and
+    // stops, as the page's script already handles. An open page, or a
+    // request with no session, has no end to watch and runs on.
+    let end = pages
+        .gate
+        .session_end(sign_in::session_cookie(&headers).as_deref());
     let notices = match pages.api.subscribe(&pages.operator).await {
         Ok(notices) => notices,
         Err(e) => return pages.error(e, &headers),
     };
     let log = pages.log.clone();
-    let stream = notices_stream(notices)
-        .map(move |notice| Ok::<_, Infallible>(sse_event(log.as_ref(), &notice)));
+    let notices = Box::pin(notices_stream(notices));
+    let stream = futures::stream::unfold((notices, end), |(mut notices, mut end)| async move {
+        let notice = match end.as_mut() {
+            Some(end) => {
+                if end.is_ended() {
+                    return None;
+                }
+                // Check `end` before `notices` so a notice ready at
+                // the same moment as sign-out is never delivered.
+                let notice =
+                    match futures::future::select(Box::pin(end.ended()), Box::pin(notices.next()))
+                        .await
+                    {
+                        futures::future::Either::Left(((), _)) => return None,
+                        futures::future::Either::Right((notice, _)) => notice?,
+                    };
+                if end.is_ended() {
+                    return None;
+                }
+                notice
+            }
+            None => notices.next().await?,
+        };
+        Some((notice, (notices, end)))
+    })
+    .map(move |notice| Ok::<_, Infallible>(sse_event(log.as_ref(), &notice)));
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(pages.settings.keep_alive)
+                .text("keep-alive"),
+        )
+        .into_response()
+}
+
+/// The live feed behind sign-in by redirect: as [`events`], but the
+/// viewer is checked again before each notice is sent, and the feed
+/// ends at the first notice whose check fails — when their session
+/// has ended or their access has gone — instead of sending it.
+#[cfg(feature = "multi_org")]
+async fn events_with_recheck(
+    pages: Pages,
+    headers: HeaderMap,
+    axum::Extension(recheck): axum::Extension<redirect::Recheck>,
+) -> Response {
+    // The watch for the session's end is taken before any check, and
+    // reads the end as state, so a signing-out during the checks
+    // below is still seen.
+    let end = recheck.session_end();
+    let notices = match pages.api.subscribe(&pages.operator).await {
+        Ok(notices) => notices,
+        Err(e) => {
+            // Even an error answer is checked before it is sent.
+            if !recheck.passes().await {
+                return (StatusCode::UNAUTHORIZED, "unauthenticated").into_response();
+            }
+            return pages.error(e, &headers);
+        }
+    };
+    // The feed's first answer is itself checked before it is sent:
+    // a subscription made while the viewer still had access delivers
+    // nothing once that access is gone.
+    if !recheck.passes().await {
+        return (StatusCode::UNAUTHORIZED, "unauthenticated").into_response();
+    }
+    let log = pages.log.clone();
+    let stream = futures::stream::unfold(
+        (notices, recheck, end),
+        |(mut notices, recheck, mut end)| async move {
+            let notice = {
+                let next = notices.next();
+                match end.as_mut() {
+                    // The feed closes at once when its session ends,
+                    // idle or not — at signing out, above all.
+                    Some(end) => {
+                        match futures::future::select(Box::pin(next), Box::pin(end.ended())).await {
+                            futures::future::Either::Left((notice, _)) => notice?,
+                            futures::future::Either::Right(((), _)) => return None,
+                        }
+                    }
+                    None => next.await?,
+                }
+            };
+            if !recheck.passes().await {
+                return None;
+            }
+            Some((notice, (notices, recheck, end)))
+        },
+    )
+    .map(move |notice| Ok::<_, Infallible>(sse_event(log.as_ref(), &notice)));
     Sse::new(stream)
         .keep_alive(
             KeepAlive::new()
@@ -1355,20 +1588,24 @@ struct ServerAnnouncementPage {
     form_token: String,
 }
 async fn old_announcement_address() -> Response {
-    Redirect::permanent(ANNOUNCEMENT_PATH).into_response()
+    HttpRedirect::permanent(ANNOUNCEMENT_PATH).into_response()
 }
 async fn server_announcement(pages: Pages, headers: HeaderMap) -> Response {
     match pages.api.server_announcement_history(&pages.operator).await {
-        Ok(history) => page(
-            pages.log.as_ref(),
-            ServerAnnouncementPage {
-                current_text: history.first().map_or_else(String::new, |v| v.text.clone()),
-                history,
-                max_chars: pages.api.limits().max_server_announcement_chars,
-                sign_out: pages.sign_out,
-                form_token: pages.form_token(&headers),
-            },
-        ),
+        Ok(history) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Server);
+            page(
+                pages.log.as_ref(),
+                ServerAnnouncementPage {
+                    current_text: history.first().map_or_else(String::new, |v| v.text.clone()),
+                    history,
+                    max_chars: pages.api.limits().max_server_announcement_chars,
+                    sign_out: pages.sign_out,
+                    form_token: pages.form_token(&headers),
+                },
+            )
+        }
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -1386,7 +1623,11 @@ async fn save_server_announcement(
         .save_server_announcement(pages.actor(), form.text)
         .await
     {
-        Ok(_) => Redirect::to(ANNOUNCEMENT_PATH).into_response(),
+        Ok(_) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Server);
+            HttpRedirect::to(ANNOUNCEMENT_PATH).into_response()
+        }
         Err(e) => pages.error(e, &headers),
     }
 }

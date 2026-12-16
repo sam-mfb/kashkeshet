@@ -29,7 +29,7 @@ use kkt_identity_keymode::KeyMode;
 use kkt_keys::AccessKey;
 use kkt_keys::{KeyFiles as _, KeyText, SelectedKeys};
 use kkt_keys_os::OsKeyFiles;
-use kkt_log::Level;
+use kkt_log::{Level, Log};
 use kkt_provenance::{Build, RunSettings, ServerRun};
 use kkt_rules::Db;
 use kkt_server::{self as app, AppConfig, Parts, ServerSettings};
@@ -41,6 +41,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+
+const CHANGE_LOG_RETENTION: kkt_rules::ChangeLogRetention = kkt_rules::ChangeLogRetention {
+    days: std::num::NonZeroU32::new(90).unwrap(),
+};
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
@@ -204,6 +208,7 @@ async fn run(args: &Args) -> Result<(), String> {
             settings: rules,
             wording: Arc::new(kkt_rules::DefaultWording),
         },
+        CHANGE_LOG_RETENTION,
     )
     .await
     .map_err(|e| format!("could not record this server run: {e}"))?;
@@ -371,12 +376,31 @@ fn settings(args: &Args) -> Result<Settings, String> {
 }
 
 /// The database at `path`, made if it does not exist, at the core's latest
-/// schema.
+/// schema. An older one is upgraded on a copy, as `kkt serve` does, with no
+/// backup.
 fn open(path: &Path) -> Result<Db, String> {
-    SqlitePlace::new(path, Options::DEFAULT)
-        .open(&[kkt_rules::schema()])
+    let place = SqlitePlace::new(path, Options::DEFAULT);
+    let plans = [kkt_rules::plan()];
+    let unopened = |e| format!("could not open {}: {e}", path.display());
+    let pending = place.pending_plans(&plans).map_err(unopened)?;
+    if pending.iter().any(|upgrade| upgrade.from > 0) {
+        let not_kept = place
+            .upgrade_staged(|copy| copy.migrate_plans(&plans).map(drop))
+            .map_err(|e| format!("could not upgrade {}: {e}", path.display()))?;
+        for attribute in not_kept {
+            kkt_log_tracing::TracingLog.record(
+                Level::Warn,
+                module_path!(),
+                format_args!("{attribute}"),
+                &[],
+            );
+        }
+    }
+    place
+        .migrate_plans(&plans)
+        .and_then(|_| place.open_plans(&plans))
         .map(Db::new)
-        .map_err(|e| format!("could not open {}: {e}", path.display()))
+        .map_err(unopened)
 }
 
 /// The message for a bad setting, whichever part's check refused it.
@@ -489,6 +513,28 @@ mod tests {
     /// `main` asks it.
     fn first_reported(problems: Vec<(&'static str, &'static str, String)>) -> String {
         first_problem(problems).expect("a problem").rule
+    }
+
+    /// An older database is upgraded on a copy, which takes its place: the
+    /// file at its path is then another one. No backup is made.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_database_is_upgraded_on_a_copy_with_no_backup() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = kkt_scratch::Dir::new("keymode-upgrade");
+        let path = dir.join("kkt.db");
+        let old = include_bytes!("../../../tests/migrations/v1_1_0.sqlite");
+        std::fs::write(&path, old).expect("a 1.1.0 database");
+        let file = || std::fs::metadata(&path).expect("the database").ino();
+        let before = file();
+
+        drop(super::open(&path).expect("upgrade and open"));
+        let upgraded = file();
+        assert_ne!(upgraded, before);
+        assert!(!dir.join("upgrade-backups").exists());
+
+        drop(super::open(&path).expect("open again"));
+        assert_eq!(file(), upgraded);
     }
 
     /// The order bad settings are reported in, pinned: given every kind of

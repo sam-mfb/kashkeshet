@@ -10,6 +10,159 @@ a name. A named section's page starts with a line `# vX.Y.Z: name`; an
 unnamed one's starts with its notes. A release candidate `vX.Y.Z-rc.N` uses
 the section for `X.Y.Z`.
 
+## 2.0.0
+
+### Before you upgrade
+
+- **Back up the server and stop other programs that use its database.**
+  Keep them stopped until the upgrade finishes. On the first start, kkt
+  backs up the database and upgrades a copy. It checks the copy before
+  replacing the database. The server starts answering once the upgrade is done.
+- **Allow time and disk space for the upgrade.** On Linux ARM64 with
+  generated 1.1.0 databases, the server was ready in about 4 seconds for
+  100,000 messages, 12 seconds for 300,000, and 40 seconds for a million.
+  These times include the backup and the migration. A million-message
+  upgrade can take a minute or more on other systems. Allow about 2.4
+  times the combined size of the database file and its WAL in free space.
+  On a filesystem without `flock`, the upgrade refuses and leaves the
+  database unchanged. Leave the database's `.guard` file in place.
+  [Backup and upgrade guide](docs/backup.md#before-an-upgrade)
+- **Going back to 1.1.0.** If startup reports that it left the database
+  unchanged, stop the server and start 1.1.0 with the existing database.
+  If the database was upgraded, or you cannot tell whether it changed,
+  restore a pre-upgrade backup before starting 1.1.0. Only the newer
+  server can open the upgraded database. [Restore and rollback steps](docs/backup.md#returning-to-110)
+
+### Changes for existing installs
+
+- **Signing out closes that session's live feeds immediately.** This includes
+  idle feeds. In 1.1.0 a feed could keep delivering notices after sign-out.
+- **Ties in last-seen order follow registration time, then handle.** This can
+  change the order of avatars last seen in the same second, including when
+  their registration times match or the clock went backward between registrations.
+- **Local commands back up an older database before upgrading it.**
+  `kkt agent list`, `kkt agent revoke`, `kkt lanes export`, `kkt lanes import`,
+  and setup's local lane import take the same database-only backup as
+  `kkt serve`. They report the backup and upgrade on standard error and
+  respect `upgrade_backups_kept` in the serve configuration. If the old
+  server has the database open, they refuse and leave it unchanged.
+  Restart the server on the new version or stop it, then run the command
+  again. To revoke an avatar immediately, hide it on the running server's
+  web page. `kkt backup` and `kkt watch` never upgrade the database.
+- **An upgrade preserves who can use the database file.** The replacement
+  keeps the original's owner, group, permissions, and access control list
+  (ACL). If its access cannot be preserved and verified, the upgrade
+  stops before replacing the database. On Linux, kkt also copies other
+  extended attributes and warns about any it could not keep.
+- **A successful upgrade keeps its new backup.** It counts toward the backup
+  limit and is kept even if the system clock puts its name before older
+  backups. Older backups are pruned after a successful upgrade. For a
+  managed service, `kkt upgrade` reports a backup path when the upgrade has
+  finished and the copy was kept. Otherwise it names the directory and
+  points to the service log. [Backup retention and reporting](docs/backup.md#before-an-upgrade)
+
+### For crates that depend on kkt's crates by git
+
+Implementors of existing traits need to update the methods listed below.
+The new product-facing APIs use `multi_org`, off by default, where noted.
+
+- **`kkt-api-agent` and `kkt-records`.** The shared records moved to the
+  new `kkt-records` crate and keep their paths through `kkt-api-agent`.
+  `Agents::register_owned`, `Lanes::takeable_lanes_in`, and
+  `Api::reply_announcements` are required. The new public records include
+  `OrgId`, `UserId`, `OrgAnnouncement`, `UserAnnouncement`,
+  `ReplyAnnouncements`, and `Scope`. `Permissions::of` now takes a
+  scope, a user, and an optional swarm in addition to the permissions.
+  Pass `Scope::Server`, `UserId::main()`, and `None` for the former
+  server-wide behavior. `Operator` and `Permissions` expose the scope,
+  user, and swarm. `Operator::may_at` checks a permission at a named scope.
+- **`kkt-identity`.** `Identify` requires `org`, `newcomer_owner`,
+  `operator_in`, `operators_in`, and `credential`. `CredentialId`
+  identifies the credential used for a call. `operators_in` must read
+  authorization for all named swarms from one consistent view. For a product,
+  the agent endpoint checks the HTTP credential with `org` and the admin
+  endpoint checks it with `operator`. A bare `unauthenticated` from that
+  check rejects the credential for the endpoint. `operator` returns
+  `LacksPermission` for a live user without a role.
+  For a product, `avatar` must check the caller's credential before looking
+  up an avatar token.
+- **`kkt-db`.** `BackendConnection::search_partition` is required. A
+  backend without partitioned search can return `DbError::Schema` from it.
+  `Connection::search_in` reads one search partition, and
+  `Connection::last_key` reads a table's assigned-key counter.
+  A partitioned table refuses updates to its row ID before writing. Table
+  names beginning with `kkt_fts_` are reserved in every ASCII case.
+  Checked migrations add `Plan`, `Migration`, `PlannedMigration`,
+  `CheckedMigration`, `CheckedStep`, `Pair`, `ReadOnly`, and
+  `Replacement`. The optional `EvolveChecked` trait extends `Evolve`
+  with required `apply_checked`, `pending_plans`, and `migrate_plans`
+  methods. `Schema::latest_plans` describes the resulting schema.
+- **`kkt-db-sqlite`.** `SqlitePlace` gains `pending_plans`,
+  `migrate_plans`, `open_plans`, `create_plans`, `open_snapshot_plans`,
+  and `snapshot_has_table`. `initialize_plans` creates tables for a new
+  database and refuses pending upgrades on an existing one. Use
+  `upgrade_staged` to upgrade on a copy, or `lock_for_upgrade` and the new
+  `UpgradeLock` to make the backup and run the upgrade under one lock.
+  `upgrade_staged` and `UpgradeLock::upgrade` return the extended
+  attributes the replacement could not keep as `AttributeNotKept`
+  warnings. Drop the lock before opening the database. Failures report
+  the stage and whether the original changed through `UpgradeError`,
+  `UpgradeStep`, and `StepError`.
+  On filesystems with `flock`, each database open creates or reuses
+  `<database>.guard` and holds a lock on it. The open is refused while an
+  upgrade holds the exclusive lock.
+- **`kkt-backup`.** `Backups::awaits_upgrade` is required. `finished`
+  still includes marked copies, while `prune` skips them. The new
+  `UnfinishedBackups` trait requires `marked_partial`, `marked`,
+  `same_database`, `unmark`, and `remove_marked`. It provides
+  `remove_partial`, `remove_same`, and `unmark_all` and returns cleanup
+  outcomes in `Tidied`. `Layout::before_upgrade_of` and
+  `Layout::unfinished` carry the database's upgrade mark.
+- **`kkt-operator-commands`.** `Databases::open` takes the optional serve
+  config path and returns `OpeningDatabase`, a boxed future resolving to
+  `Result<kkt_rules::Db, OpenFailure>`. Await `lanes::local_operator` too.
+  Exhaustive matches must handle `lanes::DatabaseError::InUse` and
+  `agent::AgentError::RevokeInUse`.
+- **`kkt-terminal`.** `Terminal::try_errors` writes to standard error
+  and returns any I/O error, including a closed pipe, to the caller.
+- **`kkt-rules`.** `start` now requires `ChangeLogRetention`. The kkt
+  program sets it to 90 days. Open the rules' schema with `plan()` and the
+  plan-aware database calls to reach core version 3. Message numbers are
+  assigned per swarm. `DirectAccess::highest_message_id_before_orgs` reads
+  the highest ID from the older message table. With `multi_org`,
+  `start_for_product` returns `ProductRules` with the rules and handles
+  for atomic changes and ending access.
+- **`kkt-api-admin` and `kkt-api-operator`, with `multi_org`.**
+  `Orgs` requires `create_org` and `create_swarm_in`. `Users` requires
+  `create_user` and `save_user_announcement`. `Atomic` requires
+  `apply` and uses `AtomicChange`, `AtomicOutcome`, `Initiator`,
+  `NewAvatar`, and `ProductWrite`. `Endings` requires `end` and
+  uses `Ending` to specify which live access ends. `Via` identifies the
+  operation's source. `OrgAnnouncements` requires `save_org_announcement`
+  and `org_announcement_history`. `ChangeLog` requires `changes` and
+  returns `ChangeRecord`.
+- **`kkt-mcp`.** `Formatter::registration_with`, `reclaimed_with`, and
+  `whoami_with` can include org and user announcements. With `multi_org`,
+  `endpoint_for_product` and `admin_endpoint_for_product` mount shared
+  and product tools. `ProductTool` describes a tool and its required
+  parameters, `Capability` describes its access requirements, and
+  `ToolHandler::call` is required. It takes a `ToolCall` with its
+  `ToolCaller` and `ResultLimit`, and returns `ToolOutput`.
+  `ToolRefused` describes assembly failures. `bearer_challenge` formats a
+  challenge for the endpoint's metadata URL.
+- **`kkt-web`.** `Sessions` exposes `now`, `new_id`, and
+  `session_end`, with `SessionEnd` for observing when a session ends.
+  With `multi_org`, `RedirectGate` requires `start_redirect` and
+  `finish_redirect`. `router_with_redirect` takes `RedirectSignIn` and
+  uses `Redirect` and `OpenAccess` for sign-in and assembly results.
+- **`kkt-server`, with `multi_org`.** `build_product` assembles the
+  redirect page and product MCP endpoints from `Product`. It returns
+  `ProductRefused` when it rejects a page or a tool declaration.
+- **Host, listener, and file APIs.** `kkt-hosts::public_address` validates
+  a configured origin and returns a `PublicAddress`.
+  `kkt-listen::Listening::serve_until_with_peers` passes the peer address
+  to each request. `kkt-files::Files` adds `size` and `free_space`.
+
 ## 1.1.0
 
 This release makes it easier to point a machine at a server, and fixes several problems in 1.0.0. `kkt setup --mode client` and `kkt switch` now take the server's host and port, and client setup offers the server this machine already uses. A Docker upgrade says where the server backs up its database. A command no longer dies silently when a server closes a connection, and `kkt switch` no longer repeats a password or token it refuses. Agents see no change. Read "What affects existing setups" before upgrading.

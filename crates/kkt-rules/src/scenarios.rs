@@ -122,11 +122,16 @@ pub(crate) const ACTIVITY_BUCKET: Duration = Duration::from_secs(10);
 /// The web page's operator: every permission.
 pub(crate) fn web_page() -> Operator {
     Operator::new(
-        Permissions::of(&[
-            Permission::Read,
-            Permission::Change,
-            Permission::IssueRecoveryCodes,
-        ]),
+        Permissions::of(
+            &[
+                Permission::Read,
+                Permission::Change,
+                Permission::IssueRecoveryCodes,
+            ],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::WebPage,
     )
 }
@@ -134,7 +139,12 @@ pub(crate) fn web_page() -> Operator {
 /// An admin agent under a named admin key: read and change.
 pub(crate) fn admin_named(name: names::AdminName) -> Operator {
     Operator::new(
-        Permissions::of(&[Permission::Read, Permission::Change]),
+        Permissions::of(
+            &[Permission::Read, Permission::Change],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::AdminEndpoint {
             key_name: Some(name.to_string()),
         },
@@ -144,7 +154,7 @@ pub(crate) fn admin_named(name: names::AdminName) -> Operator {
 /// An admin agent under an admin key with no name: read only.
 pub(crate) fn unnamed_admin() -> Operator {
     Operator::new(
-        Permissions::of(&[Permission::Read]),
+        Permissions::of(&[Permission::Read], Scope::Server, UserId::main(), None),
         Audit::AdminEndpoint { key_name: None },
     )
 }
@@ -176,7 +186,9 @@ pub(crate) fn memory_backend() -> Arc<dyn kkt_db::Backend> {
 /// A new database on kkt-db's fast stand-in, with the core's tables.
 pub(crate) fn fast_backend() -> Arc<dyn kkt_db::Backend> {
     let place = kkt_db::testing::FastPlace::new().expect("an in-memory database");
-    place.open(&[crate::schema()]).expect("the core's tables")
+    place
+        .open_plans(&[crate::plan()])
+        .expect("the core's tables")
 }
 
 pub(crate) async fn world_with(settings: Settings, entropy: Arc<dyn Entropy>) -> World {
@@ -582,7 +594,7 @@ pub(crate) async fn other_swarm(w: &World) -> Rules {
     let (swarm, run_id) = (other.clone(), w.run_id);
     w.rules
         .unbound_db()
-        .write(move |s| s.insert_swarm(&swarm, &at, run_id))
+        .write(move |s| s.insert_swarm(&OrgId::main(), &swarm, &at, run_id))
         .await
         .expect("a second swarm");
     w.rules.in_swarm(other)
@@ -601,11 +613,16 @@ pub(crate) fn lacks(result: Result<()>, permission: Permission) {
 /// permission, recorded as the command line.
 pub(crate) fn command_line() -> Operator {
     Operator::new(
-        Permissions::of(&[
-            Permission::Read,
-            Permission::Change,
-            Permission::IssueRecoveryCodes,
-        ]),
+        Permissions::of(
+            &[
+                Permission::Read,
+                Permission::Change,
+                Permission::IssueRecoveryCodes,
+            ],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::CommandLine,
     )
 }
@@ -1108,7 +1125,7 @@ async fn a_failed_send_does_not_use_up_the_allowance() {
     let a = w.agent().await;
     let ch = w.channel(&a, "general", true, &[]).await;
     // The database fails the next insert of a message, once.
-    w.faults.fail_next_change_to("messages");
+    w.faults.fail_next_change_to("messages_v2");
     assert_eq!(
         code(w.rules.send(&a, ch.clone(), "lost".into()).await),
         Code::Internal
@@ -1743,7 +1760,7 @@ async fn hiding_an_agent_revokes_it_announces_each_membership_and_keeps_its_name
     assert!(
         w.rules
             .unbound_db()
-            .read(move |s| s.agent_name_taken(&name))
+            .read(move |s| s.agent_name_taken(&SwarmId::main(), &name))
             .await
             .unwrap()
     );

@@ -32,6 +32,8 @@ reports why and the completed backup remains usable.
 
 New backup directories are mode 0700 on Unix. kkt creates every file
 inside at mode 0600, including the database, configuration and metadata.
+On macOS, a backup inherits access control lists from its destination
+folder.
 
 After `kkt setup`, `kkt backup` follows the saved mode: it backs up the
 service's database or asks the managed Docker server to back up and copies
@@ -50,21 +52,74 @@ others.
 
 ## Before an upgrade
 
-When a new version of kkt starts and finds a database made by an older one,
-it upgrades the database's tables. First it backs up the database (only the
-database, since nothing else changes) into `upgrade-backups` beside the
-database file. It
-keeps the newest 5 of these and removes older ones; set
-`upgrade_backups_kept` (or `--upgrade-backups-kept`) to keep a different
-number. Backups you make with `kkt backup` are never removed.
+Stop any other server or command using the database before starting an
+upgrade. Keep them stopped until the new server is ready. The server refuses
+to upgrade a database it finds in use. An upgrade needs a filesystem that
+supports `flock`. If the server reports that locks are unsupported, move
+the database to a local disk. Leave the database's `.guard` file in place.
+
+On startup, the server backs up the old database to `upgrade-backups`
+beside the database file. It then migrates a separate copy in
+`<database>.staging`, checks it and puts it at the original database path.
+The server begins answering requests after the upgrade finishes. The server
+log shows the backup path and when the migration starts and finishes.
+
+The replacement database keeps the original file's owner, group,
+permissions, and access control list (ACL). If kkt cannot preserve and
+verify that access, the upgrade stops before replacing the database.
+The error names the file. Inspect its ACL with `getfacl` or `ls -le` on
+macOS before retrying. On Linux, kkt also copies other extended attributes
+and warns about any it could not keep.
+
+Allow free space for both the backup and the staged upgrade. The server
+warns if available space on the database disk is below about 2.4 times the
+combined size of the database file and its WAL. If `upgrade-backups` is on a
+separate disk, check the available space there as well. A backup or upgrade
+failure stops startup. If the backup fails, the old schema stays in place.
+If the migration fails, check the log before deciding whether to restore.
+
+These measurements are for the migration on a copy of a generated 1.1.0
+database, using a release build with SQLite in rollback journal mode. Total
+startup also includes making the backup, copying the database and replacing
+the original. For a million messages, the server can take a minute or more
+to start. See [the migration benchmark](https://github.com/sam-mfb/kashkeshet/pull/734).
+
+| Messages | Time to migrate the copy |
+|---:|---:|
+| 100,000 | 3.70 seconds |
+| 300,000 | 11.51 seconds |
+| 1,000,000 | 39.33 seconds |
+
+After a successful upgrade, the server keeps the backup it just made and
+the newest eligible older backups, five in total by default. The new backup
+counts toward this limit and is kept even if other backups have later
+timestamps. To set a different limit, use `upgrade_backups_kept` or
+`--upgrade-backups-kept`. Backups you make with `kkt backup` are kept
+separately.
+
+The file `upgrade-unfinished` marks a backup whose upgrade is unfinished
+or whose backup cleanup is still in progress. Pruning skips marked backups
+from earlier starts and leaves them outside the retention count. A retry
+may replace an earlier marked backup with its own complete copy if the
+database files match byte for byte. It keeps earlier marked backups that
+differ and clears the marks for its database after a successful upgrade
+and pruning.
+
+After an interrupted upgrade, the next start clears the staging area and
+retries if the database still needs an upgrade. A start with no upgrade
+pending also clears its database's marks if it can take the upgrade lock.
+If another server has the database open or the lock is otherwise
+unavailable, a later start can clear the marks.
 
 A service upgrade makes a full backup before restarting the service. The
 running server may accept more messages after that copy. The new server
 therefore also takes the database-only copy immediately before migrating.
-The upgrade prints each newly completed migration backup path. If startup
-is still copying, the upgrade names the directory and `kkt service logs`
-shows the exact path when it finishes. Recording the optional highest ID
-on the migration copy runs independently of the migration.
+`kkt upgrade` reports the path of a new migration backup only once the
+upgrade has finished and the backup is kept. If the service is still
+upgrading when the command checks, or if the upgrade failed, it names the
+directory and points to `kkt service logs`. The log shows how the upgrade
+ended and the backup's path if a copy was kept. Recording the optional
+highest ID on the migration copy runs independently of the migration.
 
 A managed Docker upgrade runs the backup command inside the old image.
 Images older than rc.3 omit the ID. Their private backup directory
@@ -73,22 +128,41 @@ belongs to the container user, and the host leaves the copy as written.
 Such a backup is named for the new version, which made it, but holds the
 database as the older version left it.
 
-If that backup fails, for example because the disk is full, the server does
-not start, says why, and leaves the database unchanged.
-
 kkt upgrades databases from 0.10.0 and later. A database from an earlier
 version is refused, unchanged, with directions: open it with kkt 0.10
 first, which upgrades it, then with this version.
 
+### Local commands on a 1.1.0 database
+
+`kkt agent list`, `kkt agent revoke`, `kkt lanes export`, `kkt lanes import`,
+and the local lane import in `kkt setup --lanes` refuse to upgrade a
+database while a 1.1.0 server has it open. Restart the server on the new
+version or stop it, then run the command again. To revoke an avatar
+immediately, hide it on the running server's web page.
+
+With the server stopped, these commands use the same database-only
+backup and staged upgrade as `kkt serve`. The backup goes in
+`upgrade-backups` beside the database. The commands print the backup
+path, upgrade progress, and attribute warnings on standard error.
+They stop before migrating if the serve config file is unreadable or
+the backup fails. They use `upgrade_backups_kept` from the selected
+config file. When there is no config file or retention setting, they
+keep five backups.
+
+If the database is already current, the local commands run as usual
+and leave any marks from an interrupted upgrade for `kkt serve`.
+`kkt backup` and `kkt watch` never upgrade the database.
+
 ## Restoring
 
-1. Stop the server.
-2. Delete the database file's own `-wal` and `-shm` files beside it, if
-   they exist: for `kashkeshet.db` those are `kashkeshet.db-wal` and
-   `kashkeshet.db-shm`, and for any other database name they follow that
-   name (for `my.db`, `my.db-wal` and `my.db-shm`). They belong to the
-   database being replaced.
-3. Copy the backup's `kashkeshet.db` over the database file.
+1. Stop the server and any other command using the database.
+2. Remove the database's `-wal`, `-shm` and `-journal` files and its
+   `.staging` directory, if present. For `kashkeshet.db`, remove
+   `kashkeshet.db-wal`, `kashkeshet.db-shm`, `kashkeshet.db-journal`
+   and `kashkeshet.db.staging` beside it. For a custom database name, add
+   the same suffixes to that name.
+3. Copy the backup's `kashkeshet.db` over the database file. If the copy
+   fails, keep the server stopped and retry the restore.
 4. If the config or keys were lost too, restore the backup's `config.toml`,
    `access-key` and `web-key` to their respective source paths listed in
    `about.txt` before starting the server. The web key lives beside the access
@@ -110,9 +184,24 @@ zero messages, an interrupted metadata write, or an unreadable ID), use
 Previously seen messages can repeat. Omit `--after-id` to start after the
 latest message instead (see [Waiting](waiting.md)).
 
-To go back to an older version of kkt, restore a backup made by that version
-or before, then start that version. A backup made before an upgrade has the
-database as the older version left it. Do not run an older version on a
-database a newer one has upgraded: it does not know the newer tables.
+## Returning to 1.1.0
 
-For Docker, see [Docker](docker.md#backups).
+Stop the server before switching versions. If the upgrade log says the
+database was unchanged, reinstall the [1.1.0 binary](releases.md#installing-110)
+and start it with the existing database. If the failed attempt made a
+migration backup, the server removes it unless it replaced an identical
+earlier backup.
+
+An upgraded database requires the newer version of kkt. If 1.1.0 opens
+the upgraded file, startup stops with
+`the database's core tables are at version 3, newer than this version knows (2)`.
+If the log says the database was upgraded, or you cannot tell whether it
+changed, keep the server stopped and [restore the database](#restoring)
+before starting 1.1.0. Use the database-only backup in `upgrade-backups`
+made just before the upgrade, or a full backup taken on 1.1.0. The
+database-only backup is named for the version that made the copy and
+still holds the 1.1.0 schema. The restored database contains the messages
+and other changes recorded up to the backup.
+
+For containers, follow [the Docker restore steps](docker.md#rolling-back-a-kkt-backup-copy)
+with `KKT_VERSION=1.1.0`.

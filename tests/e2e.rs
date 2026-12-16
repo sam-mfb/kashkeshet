@@ -1215,7 +1215,7 @@ async fn operator_instructions_saved_by_v0_7_0_are_the_server_announcement() {
         }
         conn.pragma_update(None, "user_version", 21).unwrap();
     }
-    let db = kashkeshet::machine::database::open(&path).unwrap();
+    let db = common::open_upgrading(&path).await.unwrap();
     let server = common::start_on(
         test_config(),
         std::sync::Arc::new(kkt_clock_system::SystemClock),

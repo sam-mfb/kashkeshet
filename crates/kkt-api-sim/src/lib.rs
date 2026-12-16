@@ -21,7 +21,7 @@ mod records;
 
 use feed::{Feed, SwarmFeed};
 use futures::future::BoxFuture;
-use kkt_api_agent::{Audit, Limits, Operator, Permission, Permissions, SwarmId};
+use kkt_api_agent::{Audit, Limits, Operator, Permission, Permissions, Scope, SwarmId, UserId};
 use kkt_api_operator::{
     AgentHidden, ChannelCreated, ChannelHidden, ChannelMembers, Joined, Left, NewAgent, Notice,
 };
@@ -338,11 +338,16 @@ pub fn preview_viewer() -> Viewer {
     Viewer {
         swarm: SwarmId::new(PREVIEW_SWARM),
         operator: Operator::new(
-            Permissions::of(&[
-                Permission::Read,
-                Permission::Change,
-                Permission::IssueRecoveryCodes,
-            ]),
+            Permissions::of(
+                &[
+                    Permission::Read,
+                    Permission::Change,
+                    Permission::IssueRecoveryCodes,
+                ],
+                Scope::Server,
+                UserId::main(),
+                None,
+            ),
             Audit::WebPage,
         ),
     }

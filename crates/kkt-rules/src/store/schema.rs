@@ -5,9 +5,11 @@
 //! `agents` (migration 0019 copied them into memory entries, and nothing
 //! has read them since), and with an increasing key on `memberships`,
 //! which keeps the order members joined in. Version 2 is swarms (schema
-//! 22). Later versions only add, as every migration does.
+//! 22). Version 3, in [`plan`] only, is orgs and users ([`by_org`]): a
+//! checked migration, which replaces tables.
 
-use kkt_db::{Column, Constraint, Legacy, Set, Step, Table};
+use super::by_org;
+use kkt_db::{Column, Constraint, Legacy, Migration, Plan, Set, Step, Table};
 
 /// The name of the core's set of migrations.
 pub const CORE: &str = "core";
@@ -31,7 +33,12 @@ pub fn legacy(too_old: String) -> Legacy {
     }
 }
 
-/// The core's tables, at every version.
+/// The table messages are in from the core's version 3 on, when every row
+/// belongs to an org. A database without it is from before then.
+pub const MESSAGES_BY_ORG: &str = "messages_v2";
+
+/// The core's tables, at versions 1 and 2: those of a database without
+/// [`MESSAGES_BY_ORG`]. The store works on [`plan`]'s.
 pub fn schema() -> Set {
     Set {
         name: CORE,
@@ -39,7 +46,22 @@ pub fn schema() -> Set {
     }
 }
 
-fn run(name: &'static str) -> Column {
+/// The core's tables, at every version, for a backend that can run a
+/// checked migration. The store works on these.
+pub fn plan() -> Plan {
+    let mut migrations: Vec<_> = schema()
+        .migrations
+        .into_iter()
+        .map(Migration::Ordinary)
+        .collect();
+    migrations.push(Migration::Checked(by_org::migration()));
+    Plan {
+        name: CORE,
+        migrations,
+    }
+}
+
+pub(super) fn run(name: &'static str) -> Column {
     Column::int(name).references("server_runs", "id")
 }
 

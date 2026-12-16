@@ -13,6 +13,16 @@ pub enum AgentError {
     Config(PartError),
     #[error(transparent)]
     Database(#[from] DatabaseError),
+    /// A running server has an older database open, and its page can do
+    /// what was asked.
+    #[error(
+        "{source}; to end {handle}'s access now, hide it on the server's web page, which revokes it too"
+    )]
+    RevokeInUse {
+        handle: String,
+        #[source]
+        source: DatabaseError,
+    },
     #[error(transparent)]
     Rule(#[from] RuleError),
 }
@@ -31,13 +41,37 @@ pub async fn run(
     db: Option<PathBuf>,
     config: Option<PathBuf>,
 ) -> Result<(), AgentError> {
-    // An explicit --db needs nothing from the config file, so it is not read.
+    // An explicit --db needs no config to resolve the path. The opener
+    // reads it for backup retention if an upgrade is needed.
     let config_db = match db {
         Some(_) => None,
-        None => parts.serve.config(config).map_err(AgentError::Config)?.db,
+        None => {
+            parts
+                .serve
+                .config(config.clone())
+                .map_err(AgentError::Config)?
+                .db
+        }
     };
     let path = existing_db(&parts.lane_parts(), db, config_db)?;
-    let db = parts.database.open(&path).map_err(DatabaseError::Open)?;
+    let db = match (
+        parts.database.open(&path, config.as_deref()).await,
+        &command,
+    ) {
+        (Ok(db), _) => db,
+        (Err(failure), command) => {
+            let source = DatabaseError::from(failure);
+            return Err(match (source, command) {
+                (source @ DatabaseError::InUse(_), AgentAction::Revoke { handle }) => {
+                    AgentError::RevokeInUse {
+                        handle: handle.clone(),
+                        source,
+                    }
+                }
+                (source, _) => source.into(),
+            });
+        }
+    };
     // Key mode: the one swarm, which every avatar is in.
     let access = DirectAccess::new(db, kkt_api_agent::SwarmId::main(), parts.clock.clone());
     let operator = command_line_operator();

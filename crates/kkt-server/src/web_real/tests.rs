@@ -6,12 +6,14 @@
 use super::AdmissionGate;
 use axum::http::StatusCode;
 use kkt_admission::{Admission, Principal, ServerKey, SharedKey, WebAdmission};
-use kkt_api_agent::{Agent, Audit, Code, NewChannel, Operator, Permission, RuleError, SwarmId};
+use kkt_api_agent::{
+    Agent, Audit, Code, NewChannel, Operator, OrgId, Permission, RuleError, SwarmId, UserId,
+};
 use kkt_api_operator::{ChannelChange, ChannelHidden, Left, Notice};
 use kkt_clock::Span;
 use kkt_clock::testing::FixedClock;
 use kkt_entropy::testing::SeqEntropy;
-use kkt_identity::{Identified, Identify, Identifying};
+use kkt_identity::{CredentialId, Identified, Identify, Identifying};
 use kkt_identity_keymode::KeyMode;
 use kkt_names as names;
 use kkt_rules::NewServerRun;
@@ -27,6 +29,10 @@ use kkt_web::testing::{
 };
 use kkt_web::{Access, Admit, Gate, Session, Sessions, SignIn, Viewer};
 use std::sync::Arc;
+
+const TEST_RETENTION: kkt_rules::ChangeLogRetention = kkt_rules::ChangeLogRetention {
+    days: std::num::NonZeroU32::new(90).unwrap(),
+};
 
 /// The server's gate over real admission, open, and key mode, with the
 /// page's sessions: for the rules' runs.
@@ -133,6 +139,7 @@ async fn rules_world_and_db(
             instructions_sha256: "ab".repeat(32),
         },
         startup(Arc::new(FixedClock::new(earlier)), kkt_rules::Settings::DEFAULT),
+        TEST_RETENTION,
     )
     .await
     .expect("record an earlier run");
@@ -144,6 +151,7 @@ async fn rules_world_and_db(
             instructions_sha256: "test".into(),
         },
         startup(clock.clone(), settings),
+        TEST_RETENTION,
     )
     .await
     .expect("record run");
@@ -221,7 +229,12 @@ async fn the_lane_page_says_where_an_imported_version_came_from() {
         .await
         .expect("lane");
     let command_line = Operator::new(
-        kkt_api_agent::Permissions::of(&[kkt_api_agent::Permission::Change]),
+        kkt_api_agent::Permissions::of(
+            &[kkt_api_agent::Permission::Change],
+            kkt_api_agent::Scope::Server,
+            kkt_api_agent::UserId::main(),
+            None,
+        ),
         kkt_api_agent::Audit::CommandLine,
     );
     operator
@@ -694,9 +707,14 @@ async fn announcement_editor_works_through_rules() {
 }
 /// An admin agent at the admin endpoint, under the admin key named `name`.
 fn admin_agent(name: kkt_names::AdminName) -> kkt_api_agent::Actor {
-    use kkt_api_agent::{Audit, Operator, Permission, Permissions};
+    use kkt_api_agent::{Audit, Operator, Permission, Permissions, Scope};
     kkt_api_agent::Actor::Operator(Operator::new(
-        Permissions::of(&[Permission::Read, Permission::Change]),
+        Permissions::of(
+            &[Permission::Read, Permission::Change],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::AdminEndpoint {
             key_name: Some(name.to_string()),
         },
@@ -875,6 +893,14 @@ impl Identify for Elsewhere {
         Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
     }
 
+    fn org<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, OrgId> {
+        Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
+    }
+
+    fn newcomer_owner<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, UserId> {
+        Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
+    }
+
     fn operator<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, Identified<Operator>> {
         Box::pin(async move {
             if self.refuse {
@@ -885,6 +911,29 @@ impl Identify for Elsewhere {
                 actor: KeyMode::admin_operator(None),
             })
         })
+    }
+
+    fn operator_in<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>> {
+        Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
+    }
+
+    fn operators_in<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>> {
+        Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
+    }
+
+    fn credential<'a>(
+        &'a self,
+        _principal: &'a Principal,
+    ) -> Identifying<'a, Option<CredentialId>> {
+        Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
     }
 }
 
