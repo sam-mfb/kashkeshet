@@ -2,11 +2,11 @@
 //! powers, by area ([`Views`], [`Changes`], [`Lanes`], [`Server`]), with the
 //! records only they use, and the notices the operator hears as things
 //! happen ([`Notice`], [`Notices`]). The records every level shares are
-//! kkt-api-agent's.
+//! kkt-records'.
 //!
 //! A contract crate: traits and plain values. kkt-rules implements it; each
 //! operation checks the operator's permissions itself. Every operation gives
-//! back kkt-api-agent's `Answer`, a boxed future, so the traits work through
+//! back kkt-records' `Answer`, a boxed future, so the traits work through
 //! `dyn`.
 
 mod changes;
@@ -21,11 +21,11 @@ pub use notices::*;
 pub use stale::*;
 pub use views::*;
 
-use kkt_api_agent::{
+use kkt_api_agent::Api;
+use kkt_records::{
     Actor, AgentInfo, AgentView, Answer, ChannelInfo, ChannelRef, Lane, LaneVersion, Message,
-    NewChannel, Operator, Page, ServerAnnouncement,
+    NewChannel, Operator, Page, ServerAnnouncement, SwarmId,
 };
-use kkt_api_agent::{Api, SwarmId};
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;

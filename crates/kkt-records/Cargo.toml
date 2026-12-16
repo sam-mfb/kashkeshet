@@ -1,0 +1,12 @@
+[package]
+name = "kkt-records"
+description = "The records every level of kkt's operations shares, who acts, and the errors they return"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
