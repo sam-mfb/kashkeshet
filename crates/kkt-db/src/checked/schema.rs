@@ -1,7 +1,7 @@
 //! Validate a replacement before any backend runs its migration.
 
 use super::{CheckedMigration, CheckedStep, Pair, ReadOnly};
-use crate::{ColumnType, Connection, DbError, Schema};
+use crate::{ColumnType, Connection, Constraint, DbError, Schema, Step};
 
 /// The schema during a replacement, its drop order, and the final schema.
 pub struct Replacement {
@@ -209,8 +209,26 @@ impl CheckedStep {
                     }
                 }
             }
-            Self::AddSearch { .. } => {
-                return Err(DbError::Schema("partitioned search is unavailable".into()));
+            Self::AddSearch {
+                table: name,
+                column,
+                partition,
+            } => {
+                let partition_column = table.require(partition)?;
+                if partition_column.ty != ColumnType::Text
+                    || partition_column.nullable
+                    || partition_column.default.is_some()
+                    || !table.constraints.contains(&Constraint::Fixed(partition))
+                {
+                    return Err(DbError::Schema(format!(
+                        "{name}.{partition} must be fixed, non-null text with no default"
+                    )));
+                }
+                Step::AddSearch {
+                    table: name,
+                    column,
+                }
+                .apply_to(during)?;
             }
         }
         during.add_checked_step(self.clone())

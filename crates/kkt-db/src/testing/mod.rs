@@ -10,11 +10,15 @@ mod conformance;
 mod differential;
 mod fast;
 mod memory;
+mod partition_index;
+mod partitioned;
 
 pub use checked::{CheckedPlace, conformance_checked};
 pub use conformance::{Place, conformance};
 pub use fast::FastPlace;
 pub use memory::MemoryPlace;
+pub use partition_index::IndexCorruption;
+pub use partitioned::conformance_partitioned;
 
 use crate::search::{Found, Reindex, Terms};
 use crate::{
@@ -189,6 +193,15 @@ impl BackendConnection for Faulty<'_> {
         self.inner.search(select, terms)
     }
 
+    fn search_partition(
+        &self,
+        select: &Select,
+        partition: &crate::Value,
+        terms: &Terms,
+    ) -> Result<Vec<Found>, DbError> {
+        self.inner.search_partition(select, partition, terms)
+    }
+
     fn insert(&self, insert: &Insert, index: &Reindex) -> Result<Option<i64>, DbError> {
         self.check(insert.table)?;
         self.inner.insert(insert, index)
@@ -218,6 +231,16 @@ impl BackendConnection for Faulty<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_memory_database_keeps_the_partitioned_contract() {
+        conformance_partitioned(|| Box::new(MemoryPlace::new())).await;
+    }
+
+    #[tokio::test]
+    async fn the_fast_database_keeps_the_partitioned_contract() {
+        conformance_partitioned(|| Box::new(FastPlace::new().expect("a fast database"))).await;
+    }
 
     #[tokio::test]
     async fn the_memory_database_keeps_the_checked_contract() {
