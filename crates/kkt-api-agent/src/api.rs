@@ -1,12 +1,6 @@
 use super::*;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// What an operation gives back: a future of its result. Boxed, so the
-/// traits work through `dyn`.
-pub type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 /// The limits the operations enforce, as [`Api::limits`] reports them:
 /// page sizes, body and text lengths, the announcement's, lanes' and lane
