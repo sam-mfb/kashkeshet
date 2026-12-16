@@ -30,6 +30,10 @@ use kkt_web::testing::{
 use kkt_web::{Access, Admit, Gate, Session, Sessions, SignIn, Viewer};
 use std::sync::Arc;
 
+const TEST_RETENTION: kkt_rules::ChangeLogRetention = kkt_rules::ChangeLogRetention {
+    days: std::num::NonZeroU32::new(90).unwrap(),
+};
+
 /// The server's gate over real admission, open, and key mode, with the
 /// page's sessions: for the rules' runs.
 fn rules_gate() -> Door<Principal> {
@@ -135,6 +139,7 @@ async fn rules_world_and_db(
             instructions_sha256: "ab".repeat(32),
         },
         startup(Arc::new(FixedClock::new(earlier)), kkt_rules::Settings::DEFAULT),
+        TEST_RETENTION,
     )
     .await
     .expect("record an earlier run");
@@ -146,6 +151,7 @@ async fn rules_world_and_db(
             instructions_sha256: "test".into(),
         },
         startup(clock.clone(), settings),
+        TEST_RETENTION,
     )
     .await
     .expect("record run");

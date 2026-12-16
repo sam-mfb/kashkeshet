@@ -42,6 +42,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+const CHANGE_LOG_RETENTION: kkt_rules::ChangeLogRetention = kkt_rules::ChangeLogRetention {
+    days: std::num::NonZeroU32::new(90).unwrap(),
+};
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -204,6 +208,7 @@ async fn run(args: &Args) -> Result<(), String> {
             settings: rules,
             wording: Arc::new(kkt_rules::DefaultWording),
         },
+        CHANGE_LOG_RETENTION,
     )
     .await
     .map_err(|e| format!("could not record this server run: {e}"))?;

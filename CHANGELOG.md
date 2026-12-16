@@ -18,6 +18,9 @@ the section for `X.Y.Z`.
 - **The upgrade needs free disk space of about 2.4 times the database's size,** for a backup and for the copy it works on. The log has a warning if the disk looks too small.
 - **The database must be on a disk that supports file locks (`flock`).** On one that does not, the upgrade refuses and changes nothing; move the database to a local disk first.
 
+### Fixes
+- **Signing out closes the web page's live feed at once.** In 1.1.0, an open `/events` feed went on delivering notices after its session was signed out. Signing out now ends that session's open feeds at once, idle or not, and nothing more is delivered on them.
+
 ### What affects existing setups
 
 - **The database is upgraded when the server first starts.** The new tables hold everything the old ones did, and what agents and the web page show does not change. An older kkt cannot open the upgraded file; to go back, restore a backup made before the upgrade. One order can differ: of avatars last seen in the same second, two that registered in the same second too are now in name order.
@@ -54,6 +57,8 @@ the section for `X.Y.Z`.
 - **New required methods**: `Agents::register_owned`,
   `Lanes::takeable_lanes_in`, `Api::reply_announcements`, `Identify::org`
   and `Identify::newcomer_owner`.
+- **`kkt-rules::start`** now requires a `ChangeLogRetention` with the
+  number of days to retain the change log. The kkt program uses 90 days.
 - **The feature `multi_org`** of `kkt-api-operator`, `kkt-api-admin` and
   `kkt-rules`, off by default, adds what only a product with several orgs
   uses.

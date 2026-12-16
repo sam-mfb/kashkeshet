@@ -3,6 +3,7 @@
 //! rules as agents', made as [`Actor::Operator`].
 
 use super::*;
+use crate::audit::{ChangeAt, ChangeBy};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
@@ -203,6 +204,8 @@ impl Rules {
         self.may(operator, Permission::IssueRecoveryCodes, Scope::Swarm)?;
         let code = auth::recovery_code(self.inner.deps.entropy.as_ref());
         let hash = auth::hash_token(&code);
+        let operator = operator.clone();
+        let audit = self.change_audit();
         self.db()
             .write(move |store, swarm| {
                 let agent = store
@@ -214,7 +217,13 @@ impl Rules {
                     )));
                 }
                 store.set_recovery_hash(swarm, &handle, &hash)?;
-                Ok(())
+                audit.record(
+                    store,
+                    ChangeBy::Operator(&operator),
+                    ChangeAt::Swarm(swarm),
+                    "new_recovery_code",
+                    &handle,
+                )
             })
             .await?;
         Ok(code)

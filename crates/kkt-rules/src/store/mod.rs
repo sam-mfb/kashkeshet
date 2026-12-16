@@ -25,6 +25,11 @@
 //! migrations, to open a database with.
 
 mod by_org;
+mod change_log;
+mod organizations;
+pub(crate) use change_log::NewChange;
+#[cfg(feature = "multi_org")]
+pub(crate) use change_log::{ChangeCursor, ChangeScope};
 mod queries;
 mod schema;
 

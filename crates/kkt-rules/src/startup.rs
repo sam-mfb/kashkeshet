@@ -2,8 +2,8 @@
 //! database, then the rules are built with its ID, which stamps the agents,
 //! messages and other rows they make. The programs call [`start`].
 
-use crate::store::{Db, NewServerRunRecord, StoreResult};
-use crate::{Deps, OperatorWording, Rules, Settings};
+use crate::store::{Db, NewChange, NewServerRunRecord, StoreResult};
+use crate::{ChangeLogRetention, Deps, OperatorWording, Rules, Settings};
 use kkt_api_agent::SwarmId;
 use kkt_clock::{self as clock, Clock};
 use kkt_entropy::Entropy;
@@ -42,9 +42,23 @@ pub struct Startup {
 /// Records `run` as started now, by `startup.clock`, then builds the rules
 /// over `startup` with the run's ID. Fails, recording nothing, if the
 /// database refuses the run.
-pub async fn start(run: NewServerRun, startup: Startup) -> StoreResult<Rules> {
+pub async fn start(
+    run: NewServerRun,
+    startup: Startup,
+    retention: ChangeLogRetention,
+) -> StoreResult<Rules> {
+    start_rules(run, startup, retention, false).await
+}
+
+pub(crate) async fn start_rules(
+    run: NewServerRun,
+    startup: Startup,
+    retention: ChangeLogRetention,
+    product: bool,
+) -> StoreResult<Rules> {
+    let at = startup.clock.now();
     let record = NewServerRunRecord {
-        started_at: clock::to_text(startup.clock.now()),
+        started_at: clock::to_text(at),
         version: run.version,
         git_commit: run.git_commit,
         settings: run.settings,
@@ -52,18 +66,39 @@ pub async fn start(run: NewServerRun, startup: Startup) -> StoreResult<Rules> {
     };
     let run_id = startup
         .db
-        .write(move |w| w.insert_server_run(&record))
+        .write(move |store| {
+            let run_id = store.insert_server_run(&record)?;
+            store.record_change(
+                NewChange {
+                    at,
+                    run_id: Some(run_id),
+                    user: None,
+                    avatar_id: None,
+                    org: None,
+                    swarm: None,
+                    surface: "server:start",
+                    kind: "start",
+                    subject: "server",
+                },
+                Some(retention),
+            )?;
+            Ok::<_, crate::StoreError>(run_id)
+        })
         .await?;
-    Ok(Rules::new(Deps {
-        db: startup.db,
-        swarm: startup.swarm,
-        shutdown: startup.shutdown,
-        clock: startup.clock,
-        entropy: startup.entropy,
-        run_id,
-        settings: startup.settings,
-        wording: startup.wording,
-    }))
+    Ok(Rules::build(
+        Deps {
+            db: startup.db,
+            swarm: startup.swarm,
+            shutdown: startup.shutdown,
+            clock: startup.clock,
+            entropy: startup.entropy,
+            run_id,
+            settings: startup.settings,
+            wording: startup.wording,
+        },
+        Some(retention),
+        product,
+    ))
 }
 
 #[cfg(test)]
@@ -71,6 +106,10 @@ mod tests {
     use super::*;
     use kkt_clock::testing::FixedClock;
     use kkt_entropy::testing::SeqEntropy;
+
+    const RETENTION: ChangeLogRetention = ChangeLogRetention {
+        days: std::num::NonZeroU32::new(90).unwrap(),
+    };
 
     fn run() -> NewServerRun {
         NewServerRun {
@@ -97,12 +136,20 @@ mod tests {
     async fn start_records_the_run_as_given_at_the_clocks_now() {
         let at = kkt_clock::from_text("2026-11-12T08:30:00Z").expect("a time");
         let db = crate::testing::database().expect("an in-memory store");
-        let earlier = start(run(), startup(db.clone(), Arc::new(FixedClock::new(at))))
-            .await
-            .expect("the first run");
-        let rules = start(run(), startup(db.clone(), Arc::new(FixedClock::new(at))))
-            .await
-            .expect("the second run");
+        let earlier = start(
+            run(),
+            startup(db.clone(), Arc::new(FixedClock::new(at))),
+            RETENTION,
+        )
+        .await
+        .expect("the first run");
+        let rules = start(
+            run(),
+            startup(db.clone(), Arc::new(FixedClock::new(at))),
+            RETENTION,
+        )
+        .await
+        .expect("the second run");
         assert_eq!(rules.run_id(), earlier.run_id() + 1);
         let runs = db.read(|r| r.server_runs()).await.expect("the runs");
         let newest = runs
@@ -132,9 +179,13 @@ mod tests {
     async fn the_rules_start_gives_stamp_their_rows_with_the_run() {
         let at = kkt_clock::from_text("2026-11-12T08:30:00Z").expect("a time");
         let db = crate::testing::database().expect("an in-memory store");
-        let rules = start(run(), startup(db.clone(), Arc::new(FixedClock::new(at))))
-            .await
-            .expect("a run");
+        let rules = start(
+            run(),
+            startup(db.clone(), Arc::new(FixedClock::new(at))),
+            RETENTION,
+        )
+        .await
+        .expect("a run");
         let handle = rules.register().await.expect("an avatar").handle;
         let agent = db
             .read(move |r| r.agent(&SwarmId::main(), &handle))

@@ -292,3 +292,302 @@ async fn host_refusals_reach_the_injected_log_before_the_gate_is_asked() {
         }]
     );
 }
+
+/// A feed collected to its end: its status and body.
+async fn feed_to_end(site: &Router, session: &str) -> (StatusCode, String) {
+    let response = site
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/events")
+                .header("Host", "localhost")
+                .header("Cookie", format!("kkt_session={session}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A gate that requires a live session, as key sign-in does: a live
+/// session views the swarm its holder names, and an absent or ended
+/// session gets `Admit::No`.
+struct SignedInOnly;
+
+impl Gate for SignedInOnly {
+    type SignedIn = String;
+
+    fn admits(&self, session: Session<String>) -> BoxFuture<'_, Admit<Viewer>> {
+        let admit = match session {
+            Session::Live(name) => Admit::Yes(viewer(&name)),
+            Session::Absent | Session::Ended => Admit::No("sign in first".to_string()),
+        };
+        Box::pin(std::future::ready(admit))
+    }
+
+    fn sign_in(&self, _key: &str) -> SignIn<String> {
+        SignIn::Refused(crate::SignInRefused::new("no sign-in here"))
+    }
+}
+
+/// The page behind sign-in, with `sessions`, over a fresh preview.
+fn signed_in_site(sessions: Arc<Sessions<String>>, sources: Arc<Preview>) -> Router {
+    router(
+        sources as Arc<dyn OperatorApi>,
+        AllowedHosts::new(&[]).expect("loopback hosts"),
+        Arc::new(SignedInOnly),
+        sessions,
+        Arc::new(kkt_log::testing::CapturedLog::default()),
+        Settings::DEFAULT,
+    )
+}
+
+/// Signs `session` out through the page's own form.
+async fn sign_out(site: &Router, sessions: &Arc<Sessions<String>>, session: &str) {
+    let token = sessions
+        .form_token(Some(session))
+        .expect("a live session's token");
+    let response = site
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/logout")
+                .header("Host", "localhost")
+                .header("Origin", "http://localhost")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("Cookie", format!("kkt_session={session}"))
+                .body(Body::from(format!("form_token={token}")))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(sessions.session(Some(session)), Session::Ended);
+}
+
+/// Signing out closes the session's idle feed at once: nothing is
+/// coming on it, and still it ends, with nothing more delivered. The
+/// browser's one `EventSource` reconnect then receives `401`, which
+/// closes the `EventSource` for good instead of retrying in a loop.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the live feed has no clock; real time only bounds how long the test waits for it to close"
+)]
+async fn signing_out_closes_an_idle_feed() {
+    let live = sessions(Access::SignIn);
+    let session = live.start("bob".to_string());
+    let site = signed_in_site(live.clone(), preview());
+    let feed = {
+        let site = site.clone();
+        let session = session.clone();
+        tokio::spawn(async move { feed_to_end(&site, &session).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sign_out(&site, &live, &session).await;
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), feed)
+        .await
+        .expect("the feed closes at once")
+        .expect("the feed task");
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("event:"), "{body}");
+    for cookie in [Some(session.as_str()), None] {
+        let (reconnect_status, reconnect_body) = get_as(&site, "/events", cookie).await;
+        assert_eq!(reconnect_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reconnect_body, "sign in first");
+    }
+}
+
+/// A notice ready at the same moment as sign-out is not delivered:
+/// once the session has ended, its feed yields nothing more, whether
+/// the stream was parked waiting or has not been polled yet.
+#[tokio::test]
+async fn a_feed_delivers_no_notice_queued_at_sign_out() {
+    for parked_first in [false, true] {
+        let sources = preview();
+        let live = sessions(Access::SignIn);
+        let session = live.start("alice".to_string());
+        let site = signed_in_site(live.clone(), sources.clone());
+        let response = site
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/events")
+                    .header("Host", "localhost")
+                    .header("Cookie", format!("kkt_session={session}"))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        if parked_first {
+            assert!(
+                futures::poll!(stream.next()).is_pending(),
+                "no notice or sign-out yet"
+            );
+        }
+        let api = sources.in_swarm_operator(SwarmId::new("alice"));
+        api.create_channel_as_operator(
+            kkt_api_agent::Actor::Operator(kkt_api_sim::preview_viewer().operator),
+            kkt_api_agent::NewChannel {
+                name: "at-sign-out".to_string(),
+                open: true,
+                purpose: None,
+                members: Vec::new(),
+            },
+        )
+        .await
+        .expect("a channel, and its notice");
+        sign_out(&site, &live, &session).await;
+        let next = stream.next().await;
+        assert!(
+            next.is_none(),
+            "parked_first={parked_first}: expected end of stream with no notice, got {next:?}"
+        );
+    }
+}
+
+/// A second tab's feed on the same session closes too, and another
+/// session's feed stays open and keeps receiving.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the live feed has no clock; real time only bounds how long the test waits"
+)]
+async fn a_second_tabs_feed_closes_and_another_sessions_stays_open() {
+    let sources = preview();
+    let live = sessions(Access::SignIn);
+    let alice = live.start("alice".to_string());
+    let bob = live.start("bob".to_string());
+    let site = signed_in_site(live.clone(), sources.clone());
+    let spawn_feed = |session: &str| {
+        let site = site.clone();
+        let session = session.to_string();
+        tokio::spawn(async move { feed_to_end(&site, &session).await })
+    };
+    let tab_one = spawn_feed(&alice);
+    let tab_two = spawn_feed(&alice);
+    let bobs = spawn_feed(&bob);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sign_out(&site, &live, &alice).await;
+    for tab in [tab_one, tab_two] {
+        let (status, body) = tokio::time::timeout(Duration::from_secs(10), tab)
+            .await
+            .expect("both tabs close")
+            .expect("the feed task");
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("event:"), "{body}");
+    }
+    // Bob's feed is untouched: a notice reaches it while he is signed
+    // in, and only his own signing out ends it.
+    let api = sources.in_swarm_operator(SwarmId::new("bob"));
+    api.create_channel_as_operator(
+        kkt_api_agent::Actor::Operator(kkt_api_sim::preview_viewer().operator),
+        kkt_api_agent::NewChannel {
+            name: "for-bob".to_string(),
+            open: true,
+            purpose: None,
+            members: Vec::new(),
+        },
+    )
+    .await
+    .expect("a channel, and its notice");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!bobs.is_finished(), "bob's feed stays open after receiving");
+    sign_out(&site, &live, &bob).await;
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), bobs)
+        .await
+        .expect("bob's feed ends at his sign-out")
+        .expect("the feed task");
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("for-bob"), "{body}");
+}
+
+/// An open page's feed has no session to end and runs on, even when the
+/// request carries a stale session cookie: a notice still reaches a
+/// viewer on an open page.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the live feed has no clock; real time only bounds how long the test waits"
+)]
+async fn an_open_pages_feed_runs_on() {
+    let shutdown = Shutdown::new();
+    let sources = Arc::new(
+        Preview::new(
+            Arc::new(FixedClock::new(start_time())),
+            Arc::new(SeededEntropy::new(1)),
+            PreviewSettings::DEFAULT,
+            &shutdown,
+        )
+        .expect("the preview's constants are valid"),
+    );
+    let open_sessions = sessions(Access::Open);
+    open_sessions.end("stale-cookie");
+    let site = router(
+        sources.clone() as Arc<dyn OperatorApi>,
+        AllowedHosts::new(&[]).expect("loopback hosts"),
+        Arc::new(Named::open()),
+        open_sessions,
+        Arc::new(kkt_log::testing::CapturedLog::default()),
+        Settings::DEFAULT,
+    );
+    let spawn_open_feed = |cookie: Option<&'static str>| {
+        let site = site.clone();
+        tokio::spawn(async move {
+            let mut request = HttpRequest::builder()
+                .uri("/events")
+                .header("Host", "localhost");
+            if let Some(id) = cookie {
+                request = request.header("Cookie", format!("kkt_session={id}"));
+            }
+            let response = site
+                .oneshot(request.body(Body::empty()).expect("request"))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    };
+    let feed = spawn_open_feed(None);
+    let feed_with_stale_cookie = spawn_open_feed(Some("stale-cookie"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let api = sources.in_swarm_operator(SwarmId::new("default"));
+    api.create_channel_as_operator(
+        kkt_api_agent::Actor::Operator(kkt_api_sim::preview_viewer().operator),
+        kkt_api_agent::NewChannel {
+            name: "open-news".to_string(),
+            open: true,
+            purpose: None,
+            members: Vec::new(),
+        },
+    )
+    .await
+    .expect("a channel, and its notice");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!feed.is_finished(), "the open feed runs on");
+    assert!(
+        !feed_with_stale_cookie.is_finished(),
+        "a stale cookie does not close an open page's feed"
+    );
+    // Only the server stopping ends them, and the notice is in both.
+    shutdown.stop();
+    for task in [feed, feed_with_stale_cookie] {
+        let body = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the feed ends when the server stops")
+            .expect("the feed task");
+        assert!(body.contains("open-news"), "{body}");
+    }
+}

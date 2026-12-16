@@ -99,6 +99,9 @@ pub async fn rules_on(db: Db, memory: Memory) -> Result<Rules, StoreError> {
             settings: memory.settings,
             wording: memory.wording,
         },
+        crate::ChangeLogRetention {
+            days: std::num::NonZeroU32::new(90).unwrap(),
+        },
     )
     .await
 }

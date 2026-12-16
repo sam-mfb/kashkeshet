@@ -2,6 +2,7 @@
 //! given, saved by the operator (the human, or an admin agent).
 use super::*;
 use crate::ServerAnnouncement;
+use crate::audit::{ChangeAt, ChangeBy};
 
 impl Rules {
     pub async fn current_server_announcement(&self) -> Result<Option<ServerAnnouncement>> {
@@ -27,23 +28,34 @@ impl Rules {
         text: String,
     ) -> Result<ServerAnnouncement> {
         self.may_change(&actor, Scope::Server)?;
-        let saved_by_admin = match actor {
-            Actor::Operator(operator) => operator.audit.author(),
+        let operator = match actor {
+            Actor::Operator(operator) => operator,
             Actor::Avatar(_) => {
                 return Err(RuleError::operator_only("save the server announcement"));
             }
         };
+        let saved_by_admin = operator.audit.author();
         if text.chars().count() > self.settings().max_server_announcement_chars {
             return Err(RuleError::invalid(format!(
                 "the server announcement must be at most {} characters",
                 self.settings().max_server_announcement_chars
             )));
         }
-        let at = self.now_text();
+        let audit = self.change_audit();
+        let at = audit.at.to_text();
         let run_id = self.inner.deps.run_id;
         self.db()
             .write(move |s, _| {
-                Ok(s.append_server_announcement(&text, &at, run_id, saved_by_admin.as_deref())?)
+                let saved =
+                    s.append_server_announcement(&text, &at, run_id, saved_by_admin.as_deref())?;
+                audit.record(
+                    s,
+                    ChangeBy::Operator(&operator),
+                    ChangeAt::Server,
+                    "save_server_announcement",
+                    "server",
+                )?;
+                Ok(saved)
             })
             .await
     }

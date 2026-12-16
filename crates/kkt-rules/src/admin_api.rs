@@ -11,11 +11,27 @@ impl Rules {
     /// Makes the swarm `swarm`, recorded as made by this server run. It
     /// starts with no avatars and no channels.
     pub async fn create_swarm(&self, swarm: SwarmId) -> Result<()> {
-        let at = self.now_text();
+        let at = self.inner.deps.clock.now();
         let run_id = self.inner.deps.run_id;
+        let retention = self.inner.retention;
         self.db()
             .write(move |w, _| {
-                w.insert_swarm(&OrgId::main(), &swarm, &at, run_id)?;
+                let org = OrgId::main();
+                w.insert_swarm(&org, &swarm, &at.to_text(), run_id)?;
+                w.record_change(
+                    store::NewChange {
+                        at,
+                        run_id: Some(run_id),
+                        user: None,
+                        avatar_id: None,
+                        org: Some(&org),
+                        swarm: Some(&swarm),
+                        surface: "server:create_swarm",
+                        kind: "create_swarm",
+                        subject: swarm.as_str(),
+                    },
+                    retention,
+                )?;
                 Ok(())
             })
             .await
