@@ -1,0 +1,1162 @@
+//! Both endpoints as a product serves them, over HTTP, with the rules over a
+//! database in memory and [`Access`], a made-up product's say on who may do
+//! what, which a test changes while a call is under way.
+
+use super::*;
+use crate::mcp_transport::Transport;
+use axum::body::Body;
+use kkt_admission::{BearerToken, Principal};
+use kkt_api_admin::{Swarms, Users, Via};
+use kkt_api_agent::{Actor, Audit, Channels, Messages, NewChannel, OrgId, Permissions, UserId};
+use kkt_api_operator::OrgAnnouncements;
+use kkt_clock::Time;
+use kkt_clock::testing::FixedClock;
+use kkt_entropy::testing::SeqEntropy;
+use kkt_hosts::AllowedHosts;
+use kkt_identity::{Identify, Identifying, Tokens};
+use kkt_log::testing::CapturedLog;
+use kkt_rules::Rules;
+use kkt_shutdown::Shutdown;
+use serde_json::json;
+use std::sync::Mutex;
+use tower::ServiceExt;
+
+const AGENT_METADATA: &str = "https://kkt.example/.well-known/agents";
+const ADMIN_METADATA: &str = "https://kkt.example/.well-known/admin";
+const SWARM_TEXT: &str = "The swarm, by the product's own name for it.";
+
+fn main() -> SwarmId {
+    SwarmId::main()
+}
+
+fn other() -> SwarmId {
+    SwarmId::new("sw_other")
+}
+
+/// Who the one credential is good for now.
+#[derive(Clone)]
+struct Grant {
+    /// Whether the credential is known at all.
+    good: bool,
+    /// The swarm its agent is in.
+    agent_in: SwarmId,
+    user: UserId,
+    /// The swarms its operator may act in, the first for a call that names
+    /// none.
+    operates: Vec<SwarmId>,
+    permissions: Vec<Permission>,
+    scope: Scope,
+}
+
+type Change = Box<dyn FnOnce(&mut Grant) + Send>;
+
+/// The product's access: one credential, `good`, and what it is good for.
+struct Access {
+    grant: Mutex<Grant>,
+    /// Made right after the next question is answered: a change that comes
+    /// between identifying a caller and checking its result.
+    after_next: Mutex<Option<Change>>,
+    asked: Mutex<Vec<&'static str>>,
+}
+
+impl Access {
+    fn new() -> Arc<Access> {
+        Arc::new(Access {
+            grant: Mutex::new(Grant {
+                good: true,
+                agent_in: main(),
+                user: UserId::main(),
+                operates: vec![main(), other()],
+                permissions: vec![Permission::Read, Permission::Change],
+                scope: Scope::Server,
+            }),
+            after_next: Mutex::new(None),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Grant)) {
+        change(&mut self.grant.lock().unwrap());
+    }
+
+    fn change_after_next(&self, change: impl FnOnce(&mut Grant) + Send + 'static) {
+        *self.after_next.lock().unwrap() = Some(Box::new(change));
+    }
+
+    /// The grant now, for the question `what`, if `principal` has it.
+    fn ask(&self, what: &'static str, principal: &Principal) -> kkt_api_agent::Result<Grant> {
+        self.asked.lock().unwrap().push(what);
+        let grant = self.grant.lock().unwrap().clone();
+        // Taken first: the change may itself ask for another.
+        let change = self.after_next.lock().unwrap().take();
+        if let Some(change) = change {
+            self.change(change);
+        }
+        match principal {
+            Principal::Bearer(token) if token.expose() == "good" && grant.good => Ok(grant),
+            _ => Err(RuleError::new(Code::Unauthenticated, "no such credential")),
+        }
+    }
+}
+
+impl Grant {
+    fn operator_in(&self, swarm: &SwarmId) -> kkt_api_agent::Result<Identified<Operator>> {
+        if !self.operates.contains(swarm) {
+            return Err(RuleError::new(Code::NotFound, "no such swarm"));
+        }
+        let permissions = Permissions::of(
+            &self.permissions,
+            self.scope,
+            self.user.clone(),
+            Some(swarm.clone()),
+        );
+        Ok(Identified {
+            swarm: swarm.clone(),
+            actor: Operator::new(permissions, Audit::AdminEndpoint { key_name: None }),
+        })
+    }
+}
+
+impl Identify for Access {
+    fn avatar<'a>(
+        &'a self,
+        tokens: &'a dyn Tokens,
+        principal: &'a Principal,
+        token: Option<&'a str>,
+    ) -> Identifying<'a, Identified<Agent>> {
+        Box::pin(async move {
+            let swarm = self.ask("avatar", principal)?.agent_in;
+            let actor = tokens.authenticate(swarm.clone(), token).await?;
+            Ok(Identified { swarm, actor })
+        })
+    }
+
+    fn newcomer<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, SwarmId> {
+        Box::pin(async move { Ok(self.ask("newcomer", principal)?.agent_in) })
+    }
+
+    fn org<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, OrgId> {
+        Box::pin(async move { self.ask("org", principal).map(|_| OrgId::main()) })
+    }
+
+    fn newcomer_owner<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, UserId> {
+        Box::pin(async move { Ok(self.ask("newcomer_owner", principal)?.user) })
+    }
+
+    fn operator<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, Identified<Operator>> {
+        Box::pin(async move {
+            let grant = self.ask("operator", principal)?;
+            let home = grant.operates.first().cloned().unwrap_or_else(main);
+            grant.operator_in(&home)
+        })
+    }
+
+    fn operator_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>> {
+        Box::pin(async move { self.ask("operator_in", principal)?.operator_in(&swarm) })
+    }
+
+    fn operators_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>> {
+        Box::pin(async move {
+            let grant = self.ask("operators_in", principal)?;
+            swarms
+                .iter()
+                .map(|swarm| grant.operator_in(swarm))
+                .collect()
+        })
+    }
+
+    fn credential<'a>(
+        &'a self,
+        _principal: &'a Principal,
+    ) -> Identifying<'a, Option<CredentialId>> {
+        Box::pin(async { Ok(Some(CredentialId("cred-1".into()))) })
+    }
+}
+
+/// A handler made of a closure.
+struct Does<F>(F);
+
+impl<F> ToolHandler for Does<F>
+where
+    F: Fn(ToolCall<'_>) -> kkt_api_agent::Result<ToolOutput> + Send + Sync,
+{
+    fn call<'a>(&'a self, call: ToolCall<'a>) -> Answer<'a, ToolOutput> {
+        Box::pin(async move { (self.0)(call) })
+    }
+}
+
+fn tool<F>(name: &str, needs: Capability, does: F) -> ProductTool
+where
+    F: Fn(ToolCall<'_>) -> kkt_api_agent::Result<ToolOutput> + Send + Sync + 'static,
+{
+    let Value::Object(parameters) = json!({
+        "colour": { "type": "string", "description": "A colour." },
+    }) else {
+        unreachable!("an object")
+    };
+    ProductTool {
+        name: name.into(),
+        description: format!("What {name} does."),
+        parameters,
+        handler: Arc::new(Does(does)),
+        needs,
+    }
+}
+
+const READS_A_SWARM: Capability = Capability {
+    permission: Permission::Read,
+    level: Scope::Swarm,
+    names_swarm: true,
+};
+
+const READS: Capability = Capability {
+    names_swarm: false,
+    ..READS_A_SWARM
+};
+
+fn says(text: &str) -> ToolOutput {
+    ToolOutput {
+        text: text.into(),
+        json: json!({ "said": text }),
+        swarms: Vec::new(),
+    }
+}
+
+/// Says who called, with which arguments and credential.
+fn echo(call: ToolCall<'_>) -> kkt_api_agent::Result<ToolOutput> {
+    let who = match &call.caller {
+        ToolCaller::Avatar(me) => format!("{} in {}", me.actor.handle, me.swarm.as_str()),
+        ToolCaller::Operator(me) => {
+            format!("{} in {}", me.actor.user().as_str(), me.swarm.as_str())
+        }
+    };
+    let arguments = Value::Object(call.arguments.clone());
+    let credential = call.credential.map_or("none".into(), |c| c.0);
+    Ok(says(&format!("{who}, {arguments}, {credential}")))
+}
+
+struct Product {
+    rules: Rules,
+    access: Arc<Access>,
+    log: Arc<CapturedLog>,
+    router: Router,
+}
+
+impl Product {
+    async fn new() -> Product {
+        Product::with(Vec::new(), |_| Vec::new()).await
+    }
+
+    /// The product with `agents`' tools on `/mcp`, and on `/mcp-admin`
+    /// those made over its access.
+    async fn with(
+        agents: Vec<ProductTool>,
+        admin: impl FnOnce(&Arc<Access>) -> Vec<ProductTool>,
+    ) -> Product {
+        let clock = Arc::new(FixedClock::new(
+            Time::from_parts(2026, 12, 16, 0, 0, 0).unwrap(),
+        ));
+        let rules = kkt_rules::testing::memory(kkt_rules::testing::Memory::new(
+            clock,
+            Arc::new(SeqEntropy::new(1)),
+        ))
+        .await
+        .expect("rules over a new database");
+        Swarms::create_swarm(&rules, other())
+            .await
+            .expect("a second swarm");
+        let access = Access::new();
+        let log = Arc::new(CapturedLog::default());
+        let router = router(&rules, &access, &log, agents, admin(&access)).expect("the tools");
+        Product {
+            rules,
+            access,
+            log,
+            router,
+        }
+    }
+
+    /// A new avatar in `swarm`, with an open channel of its own whose
+    /// message says `body`: its token and the channel's ID.
+    async fn seeded(&self, swarm: SwarmId, body: &str) -> (String, String) {
+        let rules = self.rules.in_swarm(swarm);
+        let token = rules.register().await.expect("an avatar").token;
+        let me = rules.authenticate(Some(&token)).await.expect("itself");
+        let new = NewChannel {
+            name: format!("about {body}"),
+            open: true,
+            purpose: None,
+            members: Vec::new(),
+        };
+        let channel = Channels::create_channel(&rules, &me, new)
+            .await
+            .expect("a channel");
+        Messages::send(&rules, &me, channel.id.clone(), body.into())
+            .await
+            .expect("a message");
+        (token, channel.id)
+    }
+
+    async fn post(&self, path: &str, bearer: &str, method: &str, params: Value) -> Reply {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let mut request = Request::post(path)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(body.to_string()))
+            .expect("a request");
+        request
+            .extensions_mut()
+            .insert(Principal::Bearer(BearerToken::new(bearer)));
+        let response = self
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("a response");
+        let status = response.status();
+        let challenge = response
+            .headers()
+            .get(WWW_AUTHENTICATE)
+            .map(|value| value.to_str().expect("text").to_string());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        Reply {
+            status,
+            challenge,
+            body: String::from_utf8(bytes.to_vec()).expect("text"),
+        }
+    }
+
+    async fn call(&self, path: &str, tool: &str, arguments: Value) -> Reply {
+        let params = json!({ "name": tool, "arguments": arguments });
+        self.post(path, "good", "tools/call", params).await
+    }
+
+    async fn agent(&self, tool: &str, arguments: Value) -> Reply {
+        self.call("/mcp", tool, arguments).await
+    }
+
+    async fn admin(&self, tool: &str, arguments: Value) -> Reply {
+        self.call("/mcp-admin", tool, arguments).await
+    }
+
+    async fn tools(&self, path: &str) -> Vec<Value> {
+        let reply = self.post(path, "good", "tools/list", json!({})).await;
+        let tools = reply.json()["result"]["tools"].clone();
+        tools.as_array().expect("a list of tools").clone()
+    }
+}
+
+fn router(
+    rules: &Rules,
+    access: &Arc<Access>,
+    log: &Arc<CapturedLog>,
+    agents: Vec<ProductTool>,
+    admin: Vec<ProductTool>,
+) -> Result<Router, ToolRefused> {
+    let fmt = Formatter::new(4_000, Arc::new(FixedClock::new(Time::UNIX_EPOCH)), "test");
+    let transport = Transport::new(
+        Vec::new(),
+        &AllowedHosts::any(),
+        crate::Settings::DEFAULT,
+        &Shutdown::new(),
+    );
+    let mcp = crate::endpoint_for_product(
+        Arc::new(rules.clone()),
+        access.clone(),
+        log.clone(),
+        fmt.clone(),
+        "The product's own words.".into(),
+        "test",
+        &transport,
+        AGENT_METADATA.into(),
+        agents,
+    )?;
+    let mcp_admin = crate::admin_endpoint_for_product(
+        Arc::new(rules.clone()),
+        access.clone(),
+        log.clone(),
+        fmt,
+        "test",
+        &transport,
+        ADMIN_METADATA.into(),
+        SWARM_TEXT.into(),
+        admin,
+    )?;
+    Ok(mcp.merge(mcp_admin))
+}
+
+struct Reply {
+    status: StatusCode,
+    challenge: Option<String>,
+    body: String,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        assert_eq!(self.status, StatusCode::OK, "{}", self.body);
+        serde_json::from_str(&self.body).expect("one JSON body")
+    }
+
+    /// The text of a tool's result.
+    fn text(&self) -> String {
+        let reply = self.json();
+        let text = reply["result"]["content"][0]["text"].as_str();
+        text.unwrap_or_else(|| panic!("no text in {reply}")).into()
+    }
+
+    /// The tool error this is, checked to be one.
+    fn refused(&self, code: &str) -> String {
+        let text = self.text();
+        assert!(text.starts_with(&format!("error: {code}: ")), "{text}");
+        assert_eq!(self.json()["result"]["isError"], true);
+        text
+    }
+
+    /// Checks that this is the 401 that names `metadata` and says nothing
+    /// else.
+    fn challenged(&self, metadata: &str) {
+        assert_eq!(self.status, StatusCode::UNAUTHORIZED, "{}", self.body);
+        assert_eq!(self.challenge, Some(bearer_challenge(metadata)));
+        assert_eq!(self.body, "this credential is not valid; sign in again");
+    }
+}
+
+fn names(tools: &[Value]) -> Vec<&str> {
+    tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect()
+}
+
+fn named<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+    let found = tools.iter().find(|tool| tool["name"] == name);
+    found.unwrap_or_else(|| panic!("no {name}"))
+}
+
+// ---- What is offered ----
+
+#[tokio::test]
+async fn the_agents_endpoint_lists_kkts_tools_then_the_products() {
+    let product = Product::with(
+        vec![tool("zebra", READS, echo), tool("aardvark", READS, echo)],
+        |_| Vec::new(),
+    )
+    .await;
+    let tools = product.tools("/mcp").await;
+    let mut expected: Vec<String> = crate::tools(&product.rules.limits())
+        .list_all()
+        .into_iter()
+        .map(|tool| tool.name.to_string())
+        .filter(|name| name != "unregister")
+        .collect();
+    expected.extend(["zebra".to_string(), "aardvark".to_string()]);
+    assert_eq!(names(&tools), expected);
+
+    let schema = &named(&tools, "zebra")["inputSchema"];
+    let properties = schema["properties"].as_object().expect("properties");
+    let mut given: Vec<_> = properties.keys().map(String::as_str).collect();
+    given.sort_unstable();
+    assert_eq!(given, ["colour", "format", "token"]);
+    assert_eq!(schema["required"].as_array().map(Vec::len).unwrap_or(0), 0);
+    let whoami = &named(&tools, "whoami")["inputSchema"]["properties"];
+    assert_eq!(properties["token"], whoami["token"]);
+}
+
+#[tokio::test]
+async fn each_admin_tool_that_acts_in_a_swarm_requires_it_in_the_products_words() {
+    let product = Product::with(Vec::new(), |_| {
+        vec![
+            tool("paint", READS_A_SWARM, echo),
+            tool("my_swarms", READS, echo),
+        ]
+    })
+    .await;
+    let tools = product.tools("/mcp-admin").await;
+    assert_eq!(
+        names(&tools)[names(&tools).len() - 2..],
+        ["paint", "my_swarms"]
+    );
+    let callers = [
+        "get_server_announcement",
+        "set_server_announcement",
+        "my_swarms",
+    ];
+    for tool in &tools {
+        let schema = &tool["inputSchema"];
+        let name = tool["name"].as_str().expect("a name");
+        let required = schema["required"].as_array().cloned().unwrap_or_default();
+        if callers.contains(&name) {
+            assert_eq!(schema["properties"]["swarm"], Value::Null, "{name}");
+            assert!(!required.contains(&json!("swarm")), "{name}");
+        } else {
+            assert_eq!(schema["properties"]["swarm"]["description"], SWARM_TEXT);
+            assert!(required.contains(&json!("swarm")), "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_a_product_does_itself_is_not_offered_and_not_done() {
+    let product = Product::new().await;
+    let (token, _) = product.seeded(main(), "hello").await;
+    let handle = product
+        .rules
+        .authenticate(Some(&token))
+        .await
+        .expect("it")
+        .handle;
+
+    let reply = product.agent("unregister", json!({ "token": token })).await;
+    assert!(reply.body.contains("tool not found"), "{}", reply.body);
+    for (tool, arguments) in [
+        (
+            "hide_agent",
+            json!({ "swarm": "sw_main", "handle": handle }),
+        ),
+        (
+            "hide_stale_agents",
+            json!({ "swarm": "sw_main", "handles": [handle], "idle_hours": 1 }),
+        ),
+    ] {
+        let reply = product.admin(tool, arguments).await;
+        assert!(reply.body.contains("tool not found"), "{}", reply.body);
+    }
+    assert!(product.rules.authenticate(Some(&token)).await.is_ok());
+
+    let kkts = crate::mcp_admin::tools(&product.rules.limits()).list_all();
+    let left_out: Vec<_> = kkts
+        .iter()
+        .map(|tool| tool.name.as_ref())
+        .filter(|name| !admin::testing::offered(name))
+        .collect();
+    assert_eq!(left_out, ["hide_agent", "hide_stale_agents"]);
+}
+
+#[tokio::test]
+async fn a_clash_of_names_or_parameters_is_refused_when_the_endpoint_is_built() {
+    let product = Product::new().await;
+    let build = |agents, admin| {
+        router(&product.rules, &product.access, &product.log, agents, admin).map(drop)
+    };
+    let duplicate = |name: &str| Err(ToolRefused::Duplicate(name.into()));
+    let one = |name| vec![tool(name, READS, echo)];
+    assert_eq!(build(one("send"), Vec::new()), duplicate("send"));
+    // Even a tool of kkt's that is not offered here keeps its name.
+    assert_eq!(
+        build(one("unregister"), Vec::new()),
+        duplicate("unregister")
+    );
+    assert_eq!(
+        build(Vec::new(), one("hide_agent")),
+        duplicate("hide_agent")
+    );
+    let twice = vec![tool("paint", READS, echo), tool("paint", READS, echo)];
+    assert_eq!(build(twice, Vec::new()), duplicate("paint"));
+
+    let declares = |parameter: &str| {
+        let mut tool = tool("paint", READS, echo);
+        tool.parameters.insert(parameter.into(), json!({}));
+        vec![tool]
+    };
+    let reserved = |parameter: &str| {
+        Err(ToolRefused::Reserved {
+            tool: "paint".into(),
+            parameter: parameter.into(),
+        })
+    };
+    for parameter in ["token", "format"] {
+        assert_eq!(build(declares(parameter), Vec::new()), reserved(parameter));
+        assert_eq!(build(Vec::new(), declares(parameter)), reserved(parameter));
+    }
+    assert_eq!(build(Vec::new(), declares("swarm")), reserved("swarm"));
+    assert_eq!(build(declares("swarm"), Vec::new()), Ok(()));
+}
+
+// ---- Wording ----
+
+#[tokio::test]
+async fn connecting_gives_the_several_swarm_words_then_the_products() {
+    let product = Product::new().await;
+    let hello = json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": { "name": "test", "version": "1" },
+    });
+    let agent = product
+        .post("/mcp", "good", "initialize", hello.clone())
+        .await;
+    let said = agent.json()["result"]["instructions"]
+        .as_str()
+        .expect("text")
+        .to_string();
+    assert!(
+        said.contains("Message IDs count up within your swarm"),
+        "{said}"
+    );
+    assert!(said.ends_with("\n\nThe product's own words."), "{said}");
+    let admin = product
+        .post("/mcp-admin", "good", "initialize", hello)
+        .await;
+    let said = admin.json()["result"]["instructions"]
+        .as_str()
+        .expect("text")
+        .to_string();
+    assert!(
+        said.contains("Message IDs count up within one swarm"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_a_product_is_told_names_a_tool_it_does_not_have_or_one_server_wide_id() {
+    let product = Product::new().await;
+    for (path, instructions) in [
+        ("/mcp", include_str!("../../agent-instructions-product.md")),
+        (
+            "/mcp-admin",
+            include_str!("../../admin-instructions-product.md"),
+        ),
+    ] {
+        let listed = json!(product.tools(path).await).to_string();
+        for text in [instructions, listed.as_str()] {
+            for gone in [
+                "`unregister`",
+                "`hide_agent`",
+                "`hide_stale_agents`",
+                "--admin",
+                "unique across the server",
+                "on the server: open",
+            ] {
+                assert!(!text.contains(gone), "{path} says {gone}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_text_given_instead_is_for_a_tool_and_parameters_there_are() {
+    for (instead, texts) in [
+        (tool_texts::AGENT_PRODUCT, tool_texts::AGENT),
+        (tool_texts::ADMIN_PRODUCT, tool_texts::ADMIN),
+    ] {
+        for tool in instead {
+            let own = tool_texts::find(texts, tool.name);
+            let own = own.unwrap_or_else(|| panic!("no tool {}", tool.name));
+            for (parameter, _) in tool.parameters {
+                assert!(
+                    own.parameter(parameter).is_some(),
+                    "{} {parameter}",
+                    tool.name
+                );
+            }
+        }
+    }
+}
+
+use crate::tool_text as tool_texts;
+
+#[test]
+fn a_challenge_is_always_a_header_and_never_ends_its_quotes_early() {
+    assert_eq!(
+        bearer_challenge("https://kkt.example/x?y=1"),
+        "Bearer resource_metadata=\"https://kkt.example/x?y=1\""
+    );
+    let odd = bearer_challenge("https://kkt.example/\"a b\\\n\u{e9}");
+    assert_eq!(
+        odd,
+        "Bearer resource_metadata=\"https://kkt.example/%22a%20b%5C%0A%C3%A9\""
+    );
+    assert!(HeaderValue::from_str(&odd).is_ok());
+}
+
+#[tokio::test]
+async fn replies_carry_the_orgs_and_the_owners_announcements() {
+    let product = Product::new().await;
+    let me = Actor::Operator(
+        product
+            .access
+            .grant
+            .lock()
+            .unwrap()
+            .operator_in(&main())
+            .expect("an operator")
+            .actor,
+    );
+    let none = product
+        .agent("register", json!({ "format": "json" }))
+        .await
+        .text();
+    assert!(!none.contains("org_announcement") && !none.contains("user_announcement"));
+
+    OrgAnnouncements::save_org_announcement(&product.rules, me.clone(), "Org news.".into())
+        .await
+        .expect("saved");
+    let via = Via("a test".into());
+    Users::save_user_announcement(&product.rules, me, via, UserId::main(), "Your news.".into())
+        .await
+        .expect("saved");
+    let made = product
+        .agent("register", json!({ "format": "json" }))
+        .await
+        .text();
+    let made: Value = serde_json::from_str(&made).expect("JSON");
+    assert_eq!(made["org_announcement"]["text"], "Org news.");
+    assert_eq!(made["user_announcement"]["text"], "Your news.");
+
+    let reclaim = json!({ "handle": made["handle"], "recovery_code": made["recovery_code"] });
+    let reclaimed = product.agent("reclaim", reclaim).await.text();
+    let token = reclaimed
+        .lines()
+        .find_map(|line| line.strip_prefix("token: "))
+        .expect("a token");
+    let whoami = product
+        .agent("whoami", json!({ "token": token }))
+        .await
+        .text();
+    for said in [&reclaimed, &whoami] {
+        assert!(
+            said.contains("Org announcement (version 1):\nOrg news."),
+            "{said}"
+        );
+        assert!(said.contains("owner (version 1):\nYour news."), "{said}");
+    }
+}
+
+// ---- Product tools ----
+
+#[tokio::test]
+async fn a_products_tool_gets_the_avatar_its_own_arguments_and_the_credential() {
+    let product = Product::with(vec![tool("paint", READS, echo)], |_| Vec::new()).await;
+    let (token, _) = product.seeded(main(), "hello").await;
+    let handle = product
+        .rules
+        .authenticate(Some(&token))
+        .await
+        .expect("it")
+        .handle;
+    let expected = format!("{handle} in sw_main, {{\"colour\":\"red\"}}, cred-1");
+    let arguments = json!({ "token": token, "colour": "red" });
+    assert_eq!(
+        product.agent("paint", arguments.clone()).await.text(),
+        expected
+    );
+    let mut as_json = arguments;
+    as_json["format"] = json!("json");
+    let said = product.agent("paint", as_json.clone()).await.text();
+    assert_eq!(said, json!({ "said": expected }).to_string());
+    as_json["format"] = json!("xml");
+    product
+        .agent("paint", as_json)
+        .await
+        .refused("invalid_argument");
+}
+
+#[tokio::test]
+async fn a_products_admin_tool_acts_in_the_swarm_named_or_as_the_caller() {
+    let product = Product::with(Vec::new(), |_| {
+        vec![tool("paint", READS_A_SWARM, echo), tool("me", READS, echo)]
+    })
+    .await;
+    let there = product.admin("paint", json!({ "swarm": "sw_other" })).await;
+    assert_eq!(there.text(), "user_main in sw_other, {}, cred-1");
+    assert_eq!(
+        product.admin("me", json!({})).await.text(),
+        "user_main in sw_main, {}, cred-1"
+    );
+    for (tool, arguments) in [
+        ("paint", json!({})),
+        ("paint", json!({ "swarm": 7 })),
+        ("me", json!({ "swarm": "sw_main" })),
+    ] {
+        product
+            .admin(tool, arguments)
+            .await
+            .refused("invalid_argument");
+    }
+    product
+        .admin("paint", json!({ "swarm": "sw_none" }))
+        .await
+        .refused("not_found");
+}
+
+#[tokio::test]
+async fn a_products_admin_tool_does_not_run_for_an_operator_without_what_it_needs() {
+    let needs = Capability {
+        permission: Permission::Change,
+        level: Scope::Org,
+        names_swarm: true,
+    };
+    let ran = Arc::new(AtomicBool::new(false));
+    let mark = ran.clone();
+    let product = Product::with(Vec::new(), |_| {
+        vec![tool("repaint", needs, move |_| {
+            mark.store(true, Ordering::SeqCst);
+            Ok(says("done"))
+        })]
+    })
+    .await;
+    let here = json!({ "swarm": "sw_main" });
+    product.access.change(|grant| grant.scope = Scope::Swarm);
+    product
+        .admin("repaint", here.clone())
+        .await
+        .refused("unauthenticated");
+    product.access.change(|grant| {
+        grant.scope = Scope::Org;
+        grant.permissions = vec![Permission::Read];
+    });
+    product
+        .admin("repaint", here.clone())
+        .await
+        .refused("unauthenticated");
+    assert!(!ran.load(Ordering::SeqCst));
+    product
+        .access
+        .change(|grant| grant.permissions.push(Permission::Change));
+    assert_eq!(product.admin("repaint", here).await.text(), "done");
+}
+
+#[tokio::test]
+async fn a_result_too_large_is_refused_whole_and_logged() {
+    let long = |call: ToolCall<'_>| {
+        let just = says(&"x".repeat(4_000));
+        let over = says(&"x".repeat(4_001));
+        assert!(call.limit.fits(&just) != call.arguments.contains_key("json"));
+        assert!(!call.limit.fits(&over));
+        Ok(if call.arguments.contains_key("over") {
+            over
+        } else {
+            just
+        })
+    };
+    let product = Product::with(Vec::new(), |_| vec![tool("long", READS, long)]).await;
+    assert_eq!(product.admin("long", json!({})).await.text().len(), 4_000);
+    assert!(product.log.entries().is_empty());
+    product
+        .admin("long", json!({ "over": 1 }))
+        .await
+        .refused("internal");
+    // As JSON the same result is longer than its text.
+    let as_json = json!({ "json": 1, "format": "json" });
+    let reply = product.admin("long", as_json).await;
+    assert!(reply.text().contains("\"internal\""), "{}", reply.body);
+    assert_eq!(product.log.entries().len(), 2);
+}
+
+#[tokio::test]
+async fn an_agents_tool_may_list_only_the_avatars_own_swarm() {
+    let lists = |call: ToolCall<'_>| {
+        let mut out = says("listed");
+        out.swarms = vec![main()];
+        if call.arguments.contains_key("more") {
+            out.swarms.push(other());
+        }
+        Ok(out)
+    };
+    let product = Product::with(vec![tool("lists", READS, lists)], |_| Vec::new()).await;
+    let (token, _) = product.seeded(main(), "hello").await;
+    let own = product.agent("lists", json!({ "token": token })).await;
+    assert_eq!(own.text(), "listed");
+    let more = json!({ "token": token, "more": 1 });
+    product.agent("lists", more).await.refused("internal");
+}
+
+// ---- kkt's tools in the swarm named ----
+
+#[tokio::test]
+async fn kkts_admin_tools_act_only_in_the_swarm_named() {
+    let product = Product::new().await;
+    product.seeded(main(), "apples").await;
+    product.seeded(other(), "pears").await;
+    for (swarm, shown, hidden) in [
+        ("sw_main", "apples", "pears"),
+        ("sw_other", "pears", "apples"),
+    ] {
+        for tool in ["list_channels", "new_messages"] {
+            let said = product
+                .admin(tool, json!({ "swarm": swarm, "after_id": 0 }))
+                .await
+                .text();
+            assert!(said.contains(shown) && !said.contains(hidden), "{said}");
+        }
+    }
+    let nowhere = product.admin("list_channels", json!({})).await;
+    nowhere.refused("invalid_argument");
+    let none = json!({ "swarm": "sw_none" });
+    product
+        .admin("list_channels", none)
+        .await
+        .refused("not_found");
+    let anywhere = json!({ "swarm": "sw_main" });
+    let reply = product.admin("get_server_announcement", anywhere).await;
+    reply.refused("invalid_argument");
+}
+
+/// Each of kkt's admin tools works for an operator with just what the
+/// endpoint checks for, so the check asks no less than the rules do.
+#[tokio::test]
+async fn each_admin_tool_needs_what_its_rule_asks_for() {
+    let product = Product::new().await;
+    let tools = product.tools("/mcp-admin").await;
+    for tool in names(&tools) {
+        let changes = !(tool.starts_with("list_") || tool.starts_with("get_"))
+            && !["read", "activity", "new_messages", "recall"].contains(&tool);
+        let scope = match tool {
+            "list_lanes" | "get_lane" | "set_lane" | "retire_lane" => Scope::Org,
+            "set_server_announcement" => Scope::Server,
+            _ => Scope::Swarm,
+        };
+        let mut arguments = json!({
+            "channel_id": "ch_none", "message_id": 1, "after_id": 0, "handle": "no-one",
+            "name": "a-name", "open": true, "purpose": "", "lane": "a-lane",
+            "description": "A lane.", "text": "Words.", "idle_hours": 1,
+        });
+        if !tool.ends_with("_server_announcement") {
+            arguments["swarm"] = json!("sw_main");
+        }
+        // A change is read back for its reply, so it takes both.
+        let just = if changes {
+            vec![Permission::Read, Permission::Change]
+        } else {
+            vec![Permission::Read]
+        };
+        product.access.change(|grant| {
+            grant.permissions.clone_from(&just);
+            grant.scope = scope;
+        });
+        let reply = product.admin(tool, arguments.clone()).await.text();
+        assert!(!reply.contains("this operator may not"), "{tool}: {reply}");
+
+        product
+            .access
+            .change(|grant| grant.permissions = Vec::new());
+        let reply = product.admin(tool, arguments.clone()).await;
+        reply.refused("unauthenticated");
+        let lower = match scope {
+            Scope::Server => Scope::Org,
+            Scope::Org => Scope::Swarm,
+            Scope::Swarm => continue,
+        };
+        product.access.change(|grant| {
+            grant.permissions = just;
+            grant.scope = lower;
+        });
+        let reply = product.admin(tool, arguments).await;
+        reply.refused("unauthenticated");
+    }
+}
+
+// ---- A refused credential ----
+
+#[tokio::test]
+async fn a_credential_not_known_is_challenged_whatever_it_asks() {
+    let product = Product::new().await;
+    let hello = json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": { "name": "test", "version": "1" },
+    });
+    let channels = json!({ "name": "list_channels", "arguments": { "swarm": "sw_main" } });
+    let lanes = json!({ "name": "list_lanes", "arguments": {} });
+    let register = json!({ "name": "register", "arguments": {} });
+    for (path, metadata, method, params) in [
+        ("/mcp", AGENT_METADATA, "initialize", hello.clone()),
+        ("/mcp", AGENT_METADATA, "tools/list", json!({})),
+        ("/mcp", AGENT_METADATA, "tools/call", channels.clone()),
+        ("/mcp", AGENT_METADATA, "tools/call", lanes),
+        ("/mcp", AGENT_METADATA, "tools/call", register),
+        ("/mcp-admin", ADMIN_METADATA, "initialize", hello),
+        ("/mcp-admin", ADMIN_METADATA, "tools/list", json!({})),
+        ("/mcp-admin", ADMIN_METADATA, "tools/call", channels),
+    ] {
+        let reply = product.post(path, "unknown", method, params).await;
+        reply.challenged(metadata);
+    }
+}
+
+// ---- The check before a result is sent ----
+
+#[tokio::test]
+async fn a_credential_ended_during_a_call_is_challenged_and_the_result_dropped() {
+    let product = Product::new().await;
+    let (token, channel) = product.seeded(main(), "apples").await;
+    let read = json!({ "token": token, "channel_id": channel, "swarm": "sw_main" });
+    assert!(
+        product
+            .agent("read", read.clone())
+            .await
+            .text()
+            .contains("apples")
+    );
+    for (path, metadata) in [("/mcp", AGENT_METADATA), ("/mcp-admin", ADMIN_METADATA)] {
+        product.access.change(|grant| grant.good = true);
+        product.access.change_after_next(|grant| grant.good = false);
+        product
+            .call(path, "read", read.clone())
+            .await
+            .challenged(metadata);
+    }
+    // So it is for the calls that come with no avatar, and for a refusal.
+    for (tool, arguments) in [
+        ("register", json!({})),
+        ("list_lanes", json!({})),
+        ("get_message", json!({ "token": token, "message_id": 99 })),
+    ] {
+        product.access.change(|grant| grant.good = true);
+        product.access.change_after_next(|grant| grant.good = false);
+        product
+            .agent(tool, arguments)
+            .await
+            .challenged(AGENT_METADATA);
+    }
+}
+
+#[tokio::test]
+async fn a_message_sent_after_access_ended_is_not_given_to_a_wait() {
+    let product = Product::new().await;
+    let (token, channel) = product.seeded(main(), "apples").await;
+    let wait = json!({ "token": token, "after_id": 1, "timeout_s": 5 });
+    let rules = product.rules.clone();
+    let late = async {
+        // Until the wait has been let in.
+        while product.access.asked.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        product.access.change(|grant| grant.good = false);
+        let sender = rules.register().await.expect("another avatar").token;
+        let sender = rules.authenticate(Some(&sender)).await.expect("itself");
+        Channels::join_channel(&rules, &sender, channel.clone())
+            .await
+            .expect("joined");
+        Messages::send(&rules, &sender, channel, "secret".into())
+            .await
+            .expect("sent");
+    };
+    let (reply, ()) = tokio::join!(product.agent("wait_for_messages", wait), late);
+    reply.challenged(AGENT_METADATA);
+}
+
+#[tokio::test]
+async fn losing_the_swarm_a_call_is_for_drops_its_result_though_another_is_kept() {
+    let product = Product::new().await;
+    let (token, channel) = product.seeded(main(), "apples").await;
+    let read = json!({ "token": token, "channel_id": channel, "swarm": "sw_main" });
+    product
+        .access
+        .change_after_next(|grant| grant.operates = vec![other()]);
+    let reply = product.admin("read", read.clone()).await;
+    assert!(!reply.refused("not_found").contains("apples"));
+
+    // An agent's credential that now lets it into another swarm only.
+    product
+        .access
+        .change_after_next(|grant| grant.agent_in = other());
+    let reply = product.agent("list_lanes", json!({})).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    product.access.change(|grant| grant.agent_in = main());
+    product
+        .access
+        .change_after_next(|grant| grant.agent_in = other());
+    let reply = product.agent("register", json!({})).await;
+    assert!(!reply.refused("not_found").contains("token: "));
+}
+
+#[tokio::test]
+async fn losing_the_level_a_result_was_read_at_drops_it() {
+    let product = Product::new().await;
+    let lane = json!({
+        "swarm": "sw_main", "lane": "tester", "description": "Tests.", "text": "Break it.",
+    });
+    assert!(
+        product
+            .admin("set_lane", lane.clone())
+            .await
+            .text()
+            .contains("Break it.")
+    );
+    product
+        .access
+        .change_after_next(|grant| grant.scope = Scope::Swarm);
+    let reply = product.admin("get_lane", lane).await;
+    assert!(!reply.refused("unauthenticated").contains("Break it."));
+
+    product.access.change(|grant| grant.scope = Scope::Server);
+    product
+        .access
+        .change_after_next(|grant| grant.scope = Scope::Org);
+    let text = json!({ "text": "News." });
+    let reply = product.admin("set_server_announcement", text).await;
+    assert!(!reply.refused("unauthenticated").contains("News."));
+}
+
+#[tokio::test]
+async fn a_credential_that_becomes_another_users_gets_nothing_of_the_first() {
+    let product = Product::new().await;
+    let (_, channel) = product.seeded(main(), "apples").await;
+    product
+        .access
+        .change_after_next(|grant| grant.user = UserId::new("user_else"));
+    let read = json!({ "channel_id": channel, "swarm": "sw_main" });
+    let reply = product.admin("read", read).await;
+    assert!(!reply.refused("unauthenticated").contains("apples"));
+}
+
+/// Lists every swarm its caller operates in, as `my_swarms` might, and then
+/// changes the caller's access to `then`.
+fn lists_then(access: &Arc<Access>, then: Option<Vec<SwarmId>>) -> ProductTool {
+    let access = access.clone();
+    tool("my_swarms", READS, move |_| {
+        let swarms = access.grant.lock().unwrap().operates.clone();
+        let names: Vec<_> = swarms.iter().map(SwarmId::as_str).collect();
+        let mut out = says(&names.join(" "));
+        out.swarms = swarms.clone();
+        if let Some(then) = &then {
+            access.change(|grant| grant.operates = then.clone());
+        }
+        Ok(out)
+    })
+}
+
+#[tokio::test]
+async fn a_list_of_swarms_is_dropped_if_one_of_them_is_lost() {
+    let product = Product::with(Vec::new(), |access| {
+        vec![lists_then(access, Some(vec![main()]))]
+    })
+    .await;
+    let reply = product.admin("my_swarms", json!({})).await;
+    assert!(!reply.refused("not_found").contains("sw_other"));
+    let reply = product.admin("my_swarms", json!({})).await;
+    assert_eq!(reply.text(), "sw_main");
+}
+
+/// One swarm is lost, and then comes back as the other goes. Asked of one at
+/// a time, each would be there when its turn came.
+#[tokio::test]
+async fn a_list_of_swarms_is_checked_in_one_read() {
+    let product = Product::with(Vec::new(), |access| {
+        vec![lists_then(access, Some(vec![main()]))]
+    })
+    .await;
+    let access = product.access.clone();
+    let check = {
+        let access = access.clone();
+        // After the caller is identified, and again after the next question.
+        move |_: &mut Grant| access.change_after_next(|grant| grant.operates = vec![main()])
+    };
+    access.change_after_next(check);
+    let reply = product.admin("my_swarms", json!({})).await;
+    reply.refused("not_found");
+    let asked = access.asked.lock().unwrap().clone();
+    assert_eq!(asked, ["operator", "operator", "operators_in"]);
+}

@@ -38,7 +38,7 @@ kkt-identity = { path = "../../crates/kkt-identity" }
 kkt-identity-keymode = { path = "../../crates/kkt-identity-keymode" }
 kkt-entropy = { path = "../../crates/kkt-entropy" }
 kkt-entropy-os = { path = "../../crates/kkt-entropy-os" }
-kkt-mcp = { path = "../../crates/kkt-mcp" }
+kkt-mcp = { path = "../../crates/kkt-mcp", features = ["multi_org"] }
 kkt-names = { path = "../../crates/kkt-names" }
 # `multi_org`: the fake is a product with several orgs to come, so the
 # workspace builds what only such a product uses.
