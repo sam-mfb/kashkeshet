@@ -26,6 +26,10 @@ tokio.workspace = true
 tower = { workspace = true, optional = true }
 
 [features]
+# Sign-in by redirect (`RedirectGate`, `router_with_redirect`), for a
+# product built on the shared crates whose people sign in through a
+# provider. Off in kkt's own builds.
+multi_org = []
 # The page scenarios every source must pass, and their helpers
 # (`kkt_web::testing`), for the server's tests to run over the rules. The
 # live-feed scenarios bound how long they wait in real time, so it turns on
