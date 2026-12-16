@@ -1164,6 +1164,7 @@ name = "kkt-api-admin"
 version = "1.1.0"
 dependencies = [
  "kkt-api-operator",
+ "kkt-db",
  "kkt-records",
  "serde",
 ]
