@@ -779,6 +779,64 @@ fn lose(
     Ok(())
 }
 
+/// Version 3 with the main org and user made by `run`.
+fn made_by(run: Copy) -> Plan {
+    let mut plan = plan();
+    let Some(Migration::Checked(migration)) = plan.migrations.last_mut() else {
+        panic!("version 3 is a checked migration");
+    };
+    for step in &mut migration.steps {
+        if let Step::Fill { run: fill, .. } = step {
+            *fill = run;
+        }
+    }
+    plan
+}
+
+/// The main org and user, made at `times` and in `runs`.
+fn make(c: &Connection, times: [&str; 2], runs: [i64; 2]) -> Result<(), DbError> {
+    let made = |table, id, i: usize| row!(table, id = id, created_at = times[i], run_id = runs[i]);
+    c.insert(&made("orgs", MAIN_ORG, 0))?;
+    c.insert(&made("users", MAIN_USER, 1).value("org", MAIN_ORG))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_main_org_and_user_must_be_made_exactly_as_stated() {
+    let cases: [(Copy, &str); 4] = [
+        (|c| make(c, [T, MADE.0], [0, 0]), "orgs: not the main org"),
+        (|c| make(c, [MADE.0; 2], [1, 0]), "orgs: not the main org"),
+        (|c| make(c, [MADE.0, T], [0, 0]), "users: not the main user"),
+        (|c| make(c, [MADE.0; 2], [0, 1]), "users: not the main user"),
+    ];
+    for (i, (run, expected)) in cases.into_iter().enumerate() {
+        for place in places() {
+            populated(&*place).await;
+            let refused = place.migrate_plans(&[made_by(run)]).expect_err(expected);
+            assert!(refused.to_string().contains(expected), "{i}: {refused}");
+            assert_eq!(place.pending_plans(&[plan()]).unwrap(), to_version_3(2));
+        }
+    }
+    for place in places() {
+        populated(&*place).await;
+        let as_stated = made_by(|c| make(c, [MADE.0; 2], [MADE.1; 2]));
+        assert_eq!(place.migrate_plans(&[as_stated]), Ok(to_version_3(2)));
+    }
+}
+
+/// The copy and the check both ask this. A counter at the highest integer
+/// is refused, where adding one would panic or wrap round.
+#[test]
+fn a_database_with_no_message_number_left_is_refused() {
+    assert_eq!(number_after(0), Ok(1));
+    assert_eq!(number_after(i64::MAX - 1), Ok(i64::MAX));
+    let refused = number_after(i64::MAX).expect_err("no number is left");
+    assert!(
+        refused.to_string().contains("no number is left"),
+        "{refused}"
+    );
+}
+
 /// Each way a copy can go wrong: the old table whose copy it is, the copy,
 /// and what the error must say.
 fn broken_copies() -> Vec<(&'static str, Copy, &'static str)> {
@@ -791,7 +849,7 @@ fn broken_copies() -> Vec<(&'static str, Copy, &'static str)> {
         (
             "lanes",
             |c| copy_lanes(c).and_then(|()| set(c, "id_counters", "next", 2)),
-            "lanes_v2: the ID counter",
+            "id_counters: not one past",
         ),
         (
             "lanes",
@@ -800,6 +858,14 @@ fn broken_copies() -> Vec<(&'static str, Copy, &'static str)> {
                 copy_lanes(c)
             },
             "orgs: not the main org alone",
+        ),
+        (
+            "lanes",
+            |c| {
+                c.insert(&row!("id_counters", name = "other", next = 1))?;
+                copy_lanes(c)
+            },
+            "id_counters: not one past",
         ),
         (
             "lane_versions",

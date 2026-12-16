@@ -29,6 +29,9 @@ pub(super) const MAIN_USER: &str = "user_main";
 const AGENT_IDS: &str = "agent";
 const LANE_IDS: &str = "lane";
 
+/// When the main org and user were made, and in which run.
+const MADE: (&str, i64) = ("1970-01-01T00:00:00Z", 0);
+
 /// How many rows a copy or a check holds at a time.
 const PAGE: usize = 500;
 
@@ -92,8 +95,8 @@ fn orgs_and_users() -> Vec<Step> {
                 let made = |table, id: &str| {
                     Insert::new(table)
                         .value("id", id)
-                        .value("created_at", "1970-01-01T00:00:00Z")
-                        .value("run_id", 0)
+                        .value("created_at", MADE.0)
+                        .value("run_id", MADE.1)
                 };
                 c.insert(&made("orgs", MAIN_ORG))?;
                 c.insert(&made("users", MAIN_USER).value("org", MAIN_ORG))?;
@@ -668,12 +671,18 @@ fn copy_messages(c: &Connection) -> Result<(), DbError> {
                 .value("agent_id", agents.of(&read[2])?))
         },
     )?;
-    let next = c.last_key()? + 1;
+    let next = number_after(c.last_key()?)?;
     for swarm in c.select(&Select::columns("swarms", &["id"]))? {
         let row = Insert::new("message_numbers").value("swarm", swarm.get::<String>(0)?);
         c.insert(&row.value("next", next))?;
     }
     Ok(())
+}
+
+/// The number the next message gets when `last` was the highest ever given.
+fn number_after(last: i64) -> Result<i64, DbError> {
+    last.checked_add(1)
+        .ok_or_else(|| failed("message_numbers", "no number is left for the next message"))
 }
 
 fn copy_memory(c: &Connection) -> Result<(), DbError> {
@@ -773,37 +782,55 @@ fn check(
     }
 }
 
-/// Checks that `table`'s IDs are 1, 2 and so on, and that its counter is
-/// one past the last.
-fn check_ids(read: &ReadOnly, table: &'static str, counter: &str) -> Result<(), DbError> {
-    let mut rows = Select::columns(table, &["id"]);
-    rows = rows.order(Sort::asc(col("id")));
+/// Checks that `table`'s IDs are 1, 2 and so on, and gives the next.
+fn next_id(read: &ReadOnly, table: &'static str) -> Result<i64, DbError> {
+    let rows = Select::columns(table, &["id"]).order(Sort::asc(col("id")));
     let mut next = 1;
     for row in read.select(&rows)? {
         require(row.get::<i64>(0)? == next, table, "the IDs are not 1 to n")?;
         next += 1;
     }
-    let counted = Select::columns("id_counters", &["next"])
-        .filter(Condition::Eq(col("name"), counter.into()));
-    let found = read.first(&counted)?.map(|row| row.get::<i64>(0));
+    Ok(next)
+}
+
+/// Checks that `id_counters` holds the next avatar ID and the next lane ID,
+/// and nothing else.
+fn check_ids(read: &ReadOnly) -> Result<(), DbError> {
+    let rows = Select::columns("id_counters", &["name", "next"]).order(Sort::asc(col("name")));
+    let counter = |name: &str, next: i64| Row::new(vec![name.into(), next.into()]);
+    let expected = [
+        counter(AGENT_IDS, next_id(read, "agents_v2")?),
+        counter(LANE_IDS, next_id(read, "lanes_v2")?),
+    ];
     require(
-        found.transpose()? == Some(next),
-        table,
-        "the ID counter is not one past the last ID",
+        read.select(&rows)? == expected,
+        "id_counters",
+        "not one past the last avatar ID and the last lane ID alone",
     )
 }
 
 /// Checks the main org and user, and that nothing else is in the tables
 /// that replace none.
 fn check_orgs(read: &ReadOnly) -> Result<(), DbError> {
-    let orgs = read.select(&Select::columns("orgs", &["id"]))?;
-    let users = read.select(&Select::columns("users", &["id", "org"]))?;
-    let row = |values: &[&str]| vec![Row::new(values.iter().map(|&v| v.into()).collect())];
-    require(orgs == row(&[MAIN_ORG]), "orgs", "not the main org alone")?;
+    let made = |ids: &[&str]| {
+        let ids = ids.iter().map(|&id| Value::from(id));
+        vec![Row::new(
+            ids.chain([MADE.0.into(), MADE.1.into()]).collect(),
+        )]
+    };
     require(
-        users == row(&[MAIN_USER, MAIN_ORG]),
+        read.select(&Select::columns("orgs", &["id", "created_at", "run_id"]))?
+            == made(&[MAIN_ORG]),
+        "orgs",
+        "not the main org alone, as it was made",
+    )?;
+    require(
+        read.select(&Select::columns(
+            "users",
+            &["id", "org", "created_at", "run_id"],
+        ))? == made(&[MAIN_USER, MAIN_ORG]),
         "users",
-        "not the main user alone",
+        "not the main user alone, as it was made",
     )?;
     for table in ["org_announcements", "user_announcements", "change_log"] {
         let filter = Condition::True;
@@ -828,8 +855,7 @@ fn check_lanes(read: &ReadOnly) -> Result<(), DbError> {
         &[(col("name"), col("name"))],
         LANE,
         &[(Was::Always(MAIN_ORG), col("org"))],
-    )?;
-    check_ids(read, "lanes_v2", LANE_IDS)
+    )
 }
 
 fn check_lane_versions(read: &ReadOnly) -> Result<(), DbError> {
@@ -859,7 +885,7 @@ fn check_agents(read: &ReadOnly) -> Result<(), DbError> {
             (Was::Always(MAIN_ORG), col("org")),
         ],
     )?;
-    check_ids(read, "agents_v2", AGENT_IDS)
+    check_ids(read)
 }
 
 fn check_channels(read: &ReadOnly) -> Result<(), DbError> {
@@ -906,7 +932,7 @@ fn check_messages(read: &ReadOnly) -> Result<(), DbError> {
         ],
     )?;
 
-    let next = read.last_key()? + 1;
+    let next = number_after(read.last_key()?)?;
     let in_order = |table, columns: &[&'static str]| {
         Select::columns(table, columns).order(Sort::asc(col(columns[0])))
     };
