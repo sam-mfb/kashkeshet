@@ -11,7 +11,7 @@
 //! that must publish absolute addresses of its own.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv6Addr, SocketAddr};
 
 /// `Host` names the server always accepts, on any port, for both `/mcp` and
 /// the web page. `--allow-host` adds more. See `hosts`.
@@ -191,25 +191,56 @@ pub fn public_address(setting: &'static str, text: &str) -> Result<PublicAddress
              query or fragment, not {text:?}"
         )));
     }
+    // The host must be one a URL names, in the form a URL writes it.
+    // `url` parses the text privately — no `url` type or error leaves
+    // this crate — and the configured host, lowercased (and without
+    // its IPv6 brackets), must equal the host the parser gives back.
+    // So an IPv4 address in another spelling (`0x7f.1`, `127.1`), a
+    // name the parser would write differently, and a name with
+    // non-ASCII letters are all refused, and the refusal says the form
+    // to write — for a non-ASCII name, its `xn--` form. The `Host`
+    // header's own parser below is unchanged.
+    let configured = if let Some(bracketed) = rest.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or(bracketed)
+    } else {
+        rest.split(':').next().unwrap_or(rest)
+    }
+    .to_lowercase();
+    let parsed = url::Url::parse(text).map_err(|_| {
+        refused(format!(
+            "must be a host name or IP address with an optional port \
+             (such as kkt.example or [::1]:8443), not {text:?}"
+        ))
+    })?;
+    let Some(canonical) = parsed.host_str() else {
+        return Err(refused(format!(
+            "must be a host name or IP address with an optional port \
+             (such as kkt.example or [::1]:8443), not {text:?}"
+        )));
+    };
+    let canonical_name = canonical
+        .strip_prefix('[')
+        .and_then(|name| name.strip_suffix(']'))
+        .unwrap_or(canonical);
+    if configured != canonical_name {
+        return Err(refused(format!(
+            "must name its host in the form a URL writes it: \
+             write {canonical:?} instead of {configured:?}, not {text:?}"
+        )));
+    }
     let Some(host) = parse(rest) else {
         return Err(refused(format!(
             "must be a host name or IP address with an optional port \
              (such as kkt.example or [::1]:8443), not {text:?}"
         )));
     };
-    // A host of nothing but digits and dots is an IPv4 address or it is
-    // nothing: a URL's host parser reads it as one, and refuses it when
-    // its numbers are out of range, so this check does the same. The
-    // `Host` header's parser keeps accepting such text, as it always
-    // has; only a public address must be a host a URL can name.
-    let is_numeric = host.name.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    if is_numeric && host.name.parse::<std::net::Ipv4Addr>().is_err() {
-        return Err(refused(format!(
-            "must be a host name or IP address with an optional port \
-             (such as kkt.example or [::1]:8443), not {text:?}"
-        )));
-    }
-    if scheme == "http" && !is_loopback_host(&host.name) {
+    let loopback = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if scheme == "http" && !loopback {
         return Err(refused(format!(
             "must be an https address, not {text:?}: plain http is \
              allowed only for a loopback host"
@@ -220,10 +251,6 @@ pub fn public_address(setting: &'static str, text: &str) -> Result<PublicAddress
         host: host.name,
         port: host.port,
     })
-}
-
-fn is_loopback_host(name: &str) -> bool {
-    name == "localhost" || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// True if `header`, a `Host` header value, names this machine's loopback
@@ -557,6 +584,67 @@ mod tests {
         // The `Host` header's own check is unchanged: it still takes
         // the numeric text as a host name, as it did before.
         assert!(hosts(&["999.999.999.999"]).allows("999.999.999.999"));
+    }
+
+    #[test]
+    fn a_public_host_with_a_numeric_final_label_is_refused() {
+        for bad in [
+            "https://kkt.1",
+            "https://kkt.09",
+            "https://kkt.0x1",
+            "https://0x100.1",
+            "https://kkt.1:8443",
+        ] {
+            let err = public_address("mcp_public_address", bad)
+                .expect_err("a name ending in a number is no URL host");
+            assert_eq!(err.name, "mcp_public_address", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_ipv4_public_host_in_another_spelling_is_refused_with_the_form_to_write() {
+        for bad in ["https://0x7f.1", "https://127.1", "http://0x7f.1"] {
+            let err = public_address("mcp_public_address", bad)
+                .expect_err("an IPv4 address in another spelling");
+            assert_eq!(err.name, "mcp_public_address", "{bad:?}");
+            assert!(err.rule.contains("\"127.0.0.1\""), "{bad:?}: {}", err.rule);
+        }
+    }
+
+    #[test]
+    fn a_public_host_a_url_writes_differently_is_refused_with_that_form() {
+        // A malformed punycode label.
+        let err = public_address("mcp_public_address", "https://xn--a.example")
+            .expect_err("a malformed punycode label");
+        assert_eq!(err.name, "mcp_public_address");
+        // A name with non-ASCII letters: the refusal gives its `xn--`
+        // form, which is the form to configure.
+        let err = public_address("mcp_public_address", "https://münchen.example")
+            .expect_err("a non-ASCII host name");
+        assert_eq!(err.name, "mcp_public_address");
+        assert!(err.rule.contains("xn--mnchen-3ya.example"), "{}", err.rule);
+        // The `xn--` form itself is a good host.
+        let valid = public_address("mcp_public_address", "https://xn--mnchen-3ya.example")
+            .expect("the ASCII form");
+        assert_eq!(valid.url("/mcp"), "https://xn--mnchen-3ya.example/mcp");
+    }
+
+    #[test]
+    fn every_accepted_public_address_url_parses_back_to_the_same_origin() {
+        for text in [
+            "https://kkt.example",
+            "https://kkt.example:8443",
+            "https://192.0.2.1:8443",
+            "https://[::1]:8443",
+            "http://localhost:7420",
+            "http://127.0.0.1",
+        ] {
+            let address = public_address("mcp_public_address", text).expect("a public address");
+            let built = url::Url::parse(&address.url("/x")).expect("a URL");
+            let configured = url::Url::parse(&format!("{text}/x")).expect("a URL");
+            assert_eq!(built.origin(), configured.origin(), "{text}");
+            assert_eq!(built.path(), "/x", "{text}");
+        }
     }
 
     #[test]
