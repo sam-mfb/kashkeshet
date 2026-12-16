@@ -80,10 +80,7 @@ impl Rules {
     ) -> Result<Registration> {
         let max_agents = self.settings().max_agents;
         let entropy = self.inner.deps.entropy.clone();
-        let wanted = match proposed {
-            Some(handle) => Wanted::Proposed(handle),
-            None => Wanted::Drawn(self.settings().name_pack.agent_handle(entropy.as_ref())),
-        };
+        let wanted = self.wanted_handle(proposed);
         let token = auth::token(entropy.as_ref());
         let hash = auth::hash_token(&token);
         let recovery_code = auth::recovery_code(entropy.as_ref());
@@ -109,7 +106,7 @@ impl Rules {
                     .transpose()?;
                 // A cap too large for the database's count type is no cap.
                 let cap = i64::try_from(max_agents).unwrap_or(i64::MAX);
-                if store.active_agent_count(swarm, )? >= cap {
+                if store.active_agent_count(swarm)? >= cap {
                     return Err(RuleError::new(
                         Code::LimitReached,
                         format!(
@@ -118,30 +115,21 @@ impl Rules {
                         ),
                     ));
                 }
-                let handle = match wanted {
-                    Wanted::Drawn(base) => free_handle(store, swarm, &base)?,
-                    Wanted::Proposed(handle) => {
-                        if store.agent_name_taken(swarm, &handle)? {
-                            return Err(RuleError::new(
-                                Code::HandleTaken,
-                                format!(
-                                    "the handle {handle} is taken: handles are unique ignoring case, \
-                                     and those of hidden and unregistered avatars stay taken"
-                                ),
-                            ));
-                        }
-                        handle
-                    }
-                };
-                store.insert_agent(swarm, &owner, &NewAgentRecord {
-                    name: handle.clone(),
-                    token_hash: Some(hash),
-                    recovery_hash: Some(recovery_hash),
-                    created_at: now.clone(),
-                    last_seen: Some(now.clone()),
-                    run_id,
-                })?;
-                store.set_agent_client(swarm,
+                let handle = wanted.choose(store, swarm)?;
+                store.insert_agent(
+                    swarm,
+                    &owner,
+                    &NewAgentRecord {
+                        name: handle.clone(),
+                        token_hash: Some(hash),
+                        recovery_hash: Some(recovery_hash),
+                        created_at: now.clone(),
+                        last_seen: Some(now.clone()),
+                        run_id,
+                    },
+                )?;
+                store.set_agent_client(
+                    swarm,
                     &handle,
                     client
                         .map(|c| crate::AgentClient {
@@ -154,7 +142,8 @@ impl Rules {
                 )?;
                 if let Some(lane) = lane {
                     // A new avatar is in no channel, so there is no one to tell.
-                    store.set_agent_lane(swarm,
+                    store.set_agent_lane(
+                        swarm,
                         &handle,
                         Some(&crate::TakenLaneRecord {
                             lane: lane.name,
@@ -164,10 +153,15 @@ impl Rules {
                         }),
                     )?;
                 }
-                let announcement = store
-                    .current_server_announcement()?;
+                let announcement = store.current_server_announcement()?;
                 let held = super::lanes::held_lane(store, swarm, &handle)?;
-                audit.record(store, ChangeBy::Newcomer(&owner), ChangeAt::Swarm(swarm), "register", &handle)?;
+                audit.record(
+                    store,
+                    ChangeBy::Newcomer(&owner),
+                    ChangeAt::Swarm(swarm),
+                    "register",
+                    &handle,
+                )?;
                 Ok::<_, RuleError>((handle, announcement, held))
             })
             .await?;
@@ -344,11 +338,44 @@ impl Rules {
 }
 
 /// The handle a new agent asks for.
-enum Wanted {
+pub(super) enum Wanted {
     /// Drawn from the name pack: numbered if taken.
     Drawn(String),
     /// Proposed by the agent: refused if taken.
     Proposed(String),
+}
+
+impl Rules {
+    pub(super) fn wanted_handle(&self, proposed: Option<String>) -> Wanted {
+        match proposed {
+            Some(handle) => Wanted::Proposed(handle),
+            None => Wanted::Drawn(
+                self.settings()
+                    .name_pack
+                    .agent_handle(self.inner.deps.entropy.as_ref()),
+            ),
+        }
+    }
+}
+
+impl Wanted {
+    pub(super) fn choose(self, store: &Reader<'_>, swarm: &SwarmId) -> Result<String> {
+        match self {
+            Self::Drawn(base) => free_handle(store, swarm, &base),
+            Self::Proposed(handle) => {
+                if store.agent_name_taken(swarm, &handle)? {
+                    return Err(RuleError::new(
+                        Code::HandleTaken,
+                        format!(
+                            "the handle {handle} is taken: handles are unique ignoring case, \
+                             and those of hidden and unregistered avatars stay taken"
+                        ),
+                    ));
+                }
+                Ok(handle)
+            }
+        }
+    }
 }
 
 /// `base` if no agent has it, else the first free numbered form of it.
@@ -369,7 +396,7 @@ fn free_handle(store: &Reader<'_>, swarm: &SwarmId, base: &str) -> Result<String
 }
 
 /// Trimmed description text, or `None` if it is empty.
-fn clean_description(text: &str, max_chars: usize) -> Result<Option<String>> {
+pub(super) fn clean_description(text: &str, max_chars: usize) -> Result<Option<String>> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);

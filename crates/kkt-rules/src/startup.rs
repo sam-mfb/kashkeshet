@@ -4,6 +4,8 @@
 
 use crate::store::{Db, NewChange, NewServerRunRecord, StoreResult};
 use crate::{ChangeLogRetention, Deps, OperatorWording, Rules, Settings};
+#[cfg(feature = "multi_org")]
+use kkt_api_admin::{Atomic, Endings};
 use kkt_api_agent::SwarmId;
 use kkt_clock::{self as clock, Clock};
 use kkt_entropy::Entropy;
@@ -48,6 +50,29 @@ pub async fn start(
     retention: ChangeLogRetention,
 ) -> StoreResult<Rules> {
     start_rules(run, startup, retention, false).await
+}
+
+/// The rules and the two handles a product keeps for its own operations.
+#[cfg(feature = "multi_org")]
+pub struct ProductRules {
+    pub rules: Rules,
+    pub atomic: Arc<dyn Atomic>,
+    pub endings: Arc<dyn Endings>,
+}
+
+/// Starts the rules for a product, whose operators are bound to swarms.
+#[cfg(feature = "multi_org")]
+pub async fn start_for_product(
+    run: NewServerRun,
+    startup: Startup,
+    retention: ChangeLogRetention,
+) -> StoreResult<ProductRules> {
+    let rules = start_rules(run, startup, retention, true).await?;
+    Ok(ProductRules {
+        atomic: Arc::new(crate::atomic::AtomicRules(rules.clone())),
+        endings: Arc::new(crate::endings::AccessEndings(rules.clone())),
+        rules,
+    })
 }
 
 pub(crate) async fn start_rules(
