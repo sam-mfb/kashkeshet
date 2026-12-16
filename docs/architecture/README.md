@@ -75,9 +75,10 @@ records kkt's commit, but not sst's.
 
 The 2.0.0 candidate map uses `concerns.json` for crate judgments and
 carries earlier route judgments forward where the source evidence still
-matches. The refresh reviews new direct uses and implementations. It
-keeps the remaining value flows visible for review. Declaration locations
-for generated files outside the checkout are omitted.
+matches. The refresh reviews new direct uses, implementations, and value
+flows. Every route has a relationship judgment or a recorded reason for
+setting it aside. Declaration locations for generated files outside the
+checkout are omitted.
 
 ## Layers and kinds
 
