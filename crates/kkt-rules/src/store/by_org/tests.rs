@@ -883,6 +883,23 @@ fn broken_copies() -> Vec<(&'static str, Copy, &'static str)> {
             "\"hidden\"",
         ),
         (
+            "agents",
+            |c| copy_agents(c).and_then(|()| set(c, "agents_v2", "token_hash", Value::Null)),
+            "\"token_hash\"",
+        ),
+        (
+            // One avatar's alone, the others' as they were.
+            "agents",
+            |c| {
+                copy_agents(c)?;
+                let one = Condition::Eq(col("id"), 2.into());
+                let blanked = Update::new("agents_v2", one).set("token_hash", Vec::<u8>::new());
+                assert_eq!(c.update(&blanked)?, 1);
+                Ok(())
+            },
+            "\"token_hash\"",
+        ),
+        (
             "channels",
             |c| copy_channels(c).and_then(|()| set(c, "channels_v2", "owner", 1)),
             "owner",
@@ -956,6 +973,37 @@ async fn a_copy_that_goes_wrong_is_caught_and_changes_nothing() {
                 assert_eq!(rows(&*db, &before, table.name).await, was, "{}", table.name);
             }
         }
+    }
+}
+
+/// A change made outside any server run is recorded with no run, and one
+/// that names a run names one there is.
+#[tokio::test]
+async fn a_change_is_logged_with_its_run_or_with_none() {
+    for place in places() {
+        let db = place.open_plans(&[plan()]).expect("version 3");
+        let logged = |run: Option<i64>| {
+            row!(
+                "change_log",
+                at = T,
+                run_id = run,
+                surface = "command-line",
+                kind = "revoke",
+                subject = "someone"
+            )
+        };
+        write(&*db, vec![logged(None)]).await.expect("no run");
+        let refused = write(&*db, vec![logged(Some(7))]).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DbError::Constraint {
+                    kind: ConstraintKind::Reference,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
     }
 }
 

@@ -94,20 +94,20 @@ pub(super) enum LaneWrite {
 
 /// The lane save rule, shared by the operator's save and by import: a
 /// retired lane is not changed, a save that matches the current version
-/// changes nothing, and otherwise the lane is created if `found` is `None`
-/// and gets its next version. `found` is the stored lane of `save`'s name.
+/// changes nothing, and otherwise the lane is created if `org` has none of
+/// its name, and gets its next version.
 /// `run_id` is asked for only when something is written. `save` is checked
 /// already ([`checked_save`]).
 pub(super) fn write_lane(
     s: &Writer<'_>,
-    found: Option<LaneRecord>,
+    org: &OrgId,
     save: LaneSave,
     at: &str,
     run_id: impl FnOnce(&Writer<'_>) -> Result<i64>,
     saved_by_admin: Option<String>,
     source: Option<LaneSourceRecord>,
 ) -> Result<LaneWrite> {
-    let created = match found {
+    let created = match s.lane(org, &save.name)? {
         Some(lane) if lane.retired.is_some() => return Ok(LaneWrite::Retired),
         Some(lane)
             if lane.current.description == save.description && lane.current.text == save.text =>
@@ -119,17 +119,20 @@ pub(super) fn write_lane(
     };
     let run_id = run_id(s)?;
     if created {
-        s.insert_lane(&save.name, at, run_id)?;
+        s.insert_lane(org, &save.name, at, run_id)?;
     }
-    let saved = s.append_lane_version(&NewLaneVersionRecord {
-        lane: save.name,
-        description: save.description,
-        text: save.text,
-        saved_at: at.to_string(),
-        run_id,
-        saved_by_admin,
-        source,
-    })?;
+    let saved = s.append_lane_version(
+        org,
+        &NewLaneVersionRecord {
+            lane: save.name,
+            description: save.description,
+            text: save.text,
+            saved_at: at.to_string(),
+            run_id,
+            saved_by_admin,
+            source,
+        },
+    )?;
     Ok(LaneWrite::Saved {
         created,
         version: saved.version,
@@ -173,7 +176,10 @@ impl Rules {
     pub async fn lanes(&self, operator: &Operator) -> Result<Vec<Lane>> {
         self.may(operator, Permission::Read, Scope::Org)?;
         self.db()
-            .read(|s, _| Ok(s.lanes()?.into_iter().map(Lane::from).collect()))
+            .read(|s, swarm| {
+                let lanes = s.lanes(&s.org_of(swarm)?)?;
+                Ok(lanes.into_iter().map(Lane::from).collect())
+            })
             .await
     }
 
@@ -192,9 +198,10 @@ impl Rules {
                 .map_err(|_| RuleError::invalid("cursor is not one list_lanes gave"))?;
         }
         self.db()
-            .read(move |s, _| {
+            .read(move |s, swarm| {
+                let org = s.org_of(swarm)?;
                 let mut items: Vec<Lane> = s
-                    .lanes_after(cursor.as_deref(), limit + 1)?
+                    .lanes_after(&org, cursor.as_deref(), limit + 1)?
                     .into_iter()
                     .map(Lane::from)
                     .collect();
@@ -213,8 +220,9 @@ impl Rules {
     pub async fn lane(&self, operator: &Operator, name: String) -> Result<Lane> {
         self.may(operator, Permission::Read, Scope::Org)?;
         self.db()
-            .read(move |s, _| {
-                s.lane(&name)?
+            .read(move |s, swarm| {
+                let org = s.org_of(swarm)?;
+                s.lane(&org, &name)?
                     .map(Lane::from)
                     .ok_or_else(|| RuleError::lane_not_found(&name))
             })
@@ -225,13 +233,14 @@ impl Rules {
     pub async fn lane_history(&self, operator: &Operator, name: String) -> Result<LaneHistory> {
         self.may(operator, Permission::Read, Scope::Org)?;
         self.db()
-            .read(move |s, _| {
+            .read(move |s, swarm| {
+                let org = s.org_of(swarm)?;
                 let lane = s
-                    .lane(&name)?
+                    .lane(&org, &name)?
                     .map(Lane::from)
                     .ok_or_else(|| RuleError::lane_not_found(&name))?;
                 let versions = s
-                    .lane_history(&name)?
+                    .lane_history(&org, &name)?
                     .into_iter()
                     .map(LaneVersion::from)
                     .collect();
@@ -281,8 +290,9 @@ impl Rules {
         let at = self.now_text();
         let run_id = self.inner.deps.run_id;
         self.db()
-            .write(move |s, _| {
-                let found = s.lane(&name)?;
+            .write(move |s, swarm| {
+                let org = s.org_of(swarm)?;
+                let found = s.lane(&org, &name)?;
                 match (&found, must_be) {
                     (Some(_), Some(LaneMustBe::New)) => {
                         return Err(RuleError::invalid(format!(
@@ -299,14 +309,14 @@ impl Rules {
                     description,
                     text,
                 };
-                let wrote = write_lane(s, found, save, &at, |_| Ok(run_id), saved_by_admin, None)?;
+                let wrote = write_lane(s, &org, save, &at, |_| Ok(run_id), saved_by_admin, None)?;
                 match wrote {
                     LaneWrite::Retired => Err(RuleError::invalid(format!(
                         "the lane {name} is retired, so it cannot be changed"
                     ))),
                     LaneWrite::Unchanged(lane) => Ok(Lane::from(*lane)),
                     LaneWrite::Saved { .. } => s
-                        .lane(&name)?
+                        .lane(&org, &name)?
                         .map(Lane::from)
                         .ok_or_else(|| RuleError::lane_not_found(&name)),
                 }
@@ -322,12 +332,14 @@ impl Rules {
         let at = self.now_text();
         let run_id = self.inner.deps.run_id;
         self.db()
-            .write(move |s, _| {
+            .write(move |s, swarm| {
+                let org = s.org_of(swarm)?;
                 let lane = s
-                    .lane(&name)?
+                    .lane(&org, &name)?
                     .ok_or_else(|| RuleError::lane_not_found(&name))?;
                 if lane.retired.is_none() {
                     s.retire_lane(
+                        &org,
                         &name,
                         &LaneRetiredRecord {
                             at,
@@ -336,7 +348,7 @@ impl Rules {
                         },
                     )?;
                 }
-                s.lane(&name)?
+                s.lane(&org, &name)?
                     .map(Lane::from)
                     .ok_or_else(|| RuleError::lane_not_found(&name))
             })
@@ -356,9 +368,10 @@ impl Rules {
                 .map_err(|_| RuleError::invalid("cursor is not one list_lanes gave"))?;
         }
         self.db()
-            .read(move |s, _| {
+            .read(move |s, swarm| {
+                let org = s.org_of(swarm)?;
                 let mut items: Vec<Lane> = s
-                    .takeable_lanes_after(cursor.as_deref(), limit + 1)?
+                    .takeable_lanes_after(&org, cursor.as_deref(), limit + 1)?
                     .into_iter()
                     .map(Lane::from)
                     .collect();
@@ -444,7 +457,7 @@ impl Rules {
             .lane
             .map(AgentLane::from);
         let target = wanted
-            .map(|name| takeable_lane(store, name, nothing))
+            .map(|name| takeable_lane(store, swarm, name, nothing))
             .transpose()?;
         let change = match (&before, &target) {
             (None, None) => LaneChange::Unchanged,
@@ -483,8 +496,13 @@ impl Rules {
 /// The lane named `name`, if an agent may take it: it exists and is not
 /// retired. A refusal is `lane_unavailable` and ends with `nothing`, which
 /// says what was left undone.
-pub(super) fn takeable_lane(store: &Reader<'_>, name: &str, nothing: &str) -> Result<LaneRecord> {
-    match store.lane(name)? {
+pub(super) fn takeable_lane(
+    store: &Reader<'_>,
+    swarm: &SwarmId,
+    name: &str,
+    nothing: &str,
+) -> Result<LaneRecord> {
+    match store.lane(&store.org_of(swarm)?, name)? {
         None => Err(RuleError::new(
             Code::LaneUnavailable,
             format!("no lane named {name}: `list_lanes` shows the lanes you can take. {nothing}"),
@@ -512,7 +530,7 @@ pub(super) fn held_lane(
         return Ok(None);
     };
     let version = store
-        .lane_version(&lane.name, lane.version)?
+        .lane_version(&store.org_of(swarm)?, &lane.name, lane.version)?
         .ok_or_else(|| {
             RuleError::new(
                 Code::Internal,

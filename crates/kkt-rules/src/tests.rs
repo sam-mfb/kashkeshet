@@ -2218,9 +2218,10 @@ async fn legacy_agents_keep_their_token_but_have_no_recovery_code() {
         .write(move |store| {
             store.insert_agent(
                 &SwarmId::main(),
+                &UserId::main(),
                 &NewAgentRecord {
                     name: "legacy-agent".into(),
-                    token_hash: auth::hash_token("old-token"),
+                    token_hash: Some(auth::hash_token("old-token")),
                     recovery_hash: None,
                     created_at: "old-time".into(),
                     last_seen: None,
@@ -4929,9 +4930,10 @@ async fn the_stores_channel_filters_agree_with_decide() {
         for name in [ME, OTHER] {
             w.insert_agent(
                 &SwarmId::main(),
+                &UserId::main(),
                 &NewAgentRecord {
                     name: name.into(),
-                    token_hash: name.as_bytes().to_vec(),
+                    token_hash: Some(name.as_bytes().to_vec()),
                     recovery_hash: None,
                     created_at: AT.into(),
                     last_seen: None,

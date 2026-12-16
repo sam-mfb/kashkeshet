@@ -315,6 +315,76 @@ async fn file_plan_adopts_and_migrates_in_one_transaction_and_preserves_journal_
     }
 }
 
+/// The names of the files in `folder`.
+fn files_in(folder: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A finished copy, before its plan's last upgrade and after it, says which
+/// tables it has and gives its rows. It keeps write-ahead mode, in which an ordinary
+/// open would make files beside it; none is made, and the file is unchanged.
+#[tokio::test]
+async fn a_finished_copy_is_described_and_read_by_its_plan_and_left_alone() {
+    let scratch = kkt_scratch::Dir::new("sqlite-plan-snapshot");
+    let path = scratch.join("copy.db");
+    let place = SqlitePlace::new(&path, Options::DEFAULT);
+    let full = legacy_plan();
+    let first = Plan {
+        name: full.name,
+        migrations: full.migrations[..1].to_vec(),
+    };
+    for (plan, table) in [(first, "notes"), (full, "new_notes")] {
+        if table == "notes" {
+            drop(place.create_plans(std::slice::from_ref(&plan)).unwrap());
+            let conn = Connection::open(&path).unwrap();
+            conn.execute("INSERT INTO notes VALUES (9, 'kept')", [])
+                .unwrap();
+        } else {
+            place.migrate_plans(std::slice::from_ref(&plan)).unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "wal").unwrap();
+        drop(conn);
+        // The opens above made the guard; a copy comes with none.
+        std::fs::remove_file(scratch.join("copy.db.guard")).unwrap();
+        let (files, bytes) = (files_in(&scratch), std::fs::read(&path).unwrap());
+        assert_eq!(files, ["copy.db"]);
+
+        for named in ["notes", "new_notes"] {
+            let has = place.snapshot_has_table(named).unwrap();
+            assert_eq!(has, named == table, "{named}");
+        }
+        let db = place.open_snapshot_plans(&[plan]).unwrap();
+        let rows = BackendExt::read(&*db, move |c| c.select(&Select::columns(table, &["body"])))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<String>(0).unwrap(), "kept", "{table}");
+        let written = BackendExt::write(&*db, move |c| {
+            c.insert(&Insert::new(table).value("body", "new"))
+        })
+        .await;
+        assert!(written.is_err(), "{table}");
+        assert_eq!(files_in(&scratch), files, "{table}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{table}");
+    }
+}
+
+#[test]
+fn creating_by_plans_refuses_a_file_that_is_there() {
+    let scratch = kkt_scratch::Dir::new("sqlite-plan-create");
+    let path = scratch.join("there.db");
+    std::fs::write(&path, "someone's file").unwrap();
+    let made = SqlitePlace::new(&path, Options::DEFAULT).create_plans(&[legacy_plan()]);
+    assert!(matches!(made, Err(crate::CreateError::Exists)));
+    assert_eq!(std::fs::read(&path).unwrap(), b"someone's file");
+}
+
 fn partition_plan() -> Plan {
     Plan {
         name: "notes",
