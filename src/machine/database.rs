@@ -21,7 +21,7 @@ pub enum OpenError {
     Upgrade {
         path: PathBuf,
         #[source]
-        source: UpgradeError,
+        source: Box<UpgradeError>,
     },
 }
 
@@ -61,7 +61,7 @@ pub fn open(path: &Path) -> Result<Db, OpenError> {
             .and_then(Locked::upgrade)
             .map_err(|source| OpenError::Upgrade {
                 path: path.to_path_buf(),
-                source,
+                source: Box::new(source),
             })?;
     }
     let place = place(path);

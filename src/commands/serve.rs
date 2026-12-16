@@ -81,7 +81,7 @@ pub enum ServeError {
     Upgrade {
         upgrade: PendingUpgrade,
         #[source]
-        source: kkt_db_sqlite::UpgradeError,
+        source: Box<kkt_db_sqlite::UpgradeError>,
         backup: Option<PathBuf>,
     },
 }

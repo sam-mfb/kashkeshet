@@ -55,7 +55,7 @@ async fn upgrade(
         Err(source) => {
             return Err(ServeError::Upgrade {
                 upgrade: found,
-                source,
+                source: Box::new(source),
                 backup: None,
             });
         }
@@ -176,7 +176,7 @@ async fn failed(own: Own, upgrade: PendingUpgrade, source: UpgradeError) -> Serv
     }
     ServeError::Upgrade {
         upgrade,
-        source,
+        source: Box::new(source),
         // A removal cut short leaves a partial backup, which is no use.
         backup: kept.filter(|backup| Files.exists(backup)),
     }

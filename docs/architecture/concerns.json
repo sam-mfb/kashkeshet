@@ -231,7 +231,7 @@
   },
   "kkt-backup": {
    "layer": "operations",
-   "concern": "Backups, as a contract: each backup's name, contents, file modes and retention, which server a backup acts on, which key files it holds, and where it goes. `Backups` writes a backup into a folder and prunes old ones, `UnfinishedBackups` handles those of upgrades that did not finish, and an operating-system crate implements both.",
+   "concern": "Backups, as a contract: each backup's name, contents, file modes and retention, which server a backup acts on, which key files it holds, and where it goes. `Backups` writes a backup into a folder and prunes old ones, `UnfinishedBackups` settles those of interrupted upgrades, and an operating-system crate implements both.",
    "kind": "contract"
   },
   "kkt-backup-os": {
