@@ -706,6 +706,29 @@ mod tests {
         assert_eq!(events.buffers(), 0);
     }
 
+    #[cfg(feature = "multi_org")]
+    #[test]
+    fn dropping_product_feeds_cleans_up_their_user_entries() {
+        let events = Events::new(Settings::DEFAULT);
+        let swarm = events.in_swarm("sw_a");
+        let alice = UserId::new("user_alice");
+        let bob = UserId::new("user_bob");
+        let first = swarm.subscribe_for(&alice);
+        let second = swarm.subscribe_for(&alice);
+        let other = swarm.subscribe_for(&bob);
+        assert_eq!(events.bus.swarms()["sw_a"].feeds[&alice].len(), 2);
+
+        drop(first);
+        assert_eq!(events.bus.swarms()["sw_a"].feeds[&alice].len(), 1);
+        drop(second);
+        let swarms = events.bus.swarms();
+        let active = &swarms["sw_a"];
+        assert!(!active.feeds.contains_key(&alice));
+        assert_eq!(active.feeds[&bob].len(), 1);
+        drop(swarms);
+        drop(other);
+    }
+
     /// A subscription made while the swarm's last other one is being
     /// dropped either joins that buffer before it goes or makes a new one;
     /// either way it hears what is published next. Another thread keeps
