@@ -7,11 +7,13 @@
 mod fixtures;
 
 use super::{Point, StepError, UpgradeError, UpgradeStep, recover, staging_path, upgrade_at};
-use crate::guard::{Guard, guard_path};
+use crate::guard::{Guard, Locking, guard_path};
 use crate::{SqlitePlace, copy_database};
 use fixtures::{Database, IN_LOG, IN_MAIN, injected, move_notes, sets};
 use kkt_db::DbError;
 use rusqlite::Connection;
+use std::fs::TryLockError;
+use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -31,14 +33,24 @@ const UPGRADE: [Point; 9] = [
 ];
 
 fn upgrade(db: &Path) -> Result<(), UpgradeError> {
-    upgrade_at(db, |copy| move_notes(copy, false, || {}), &mut |_| Ok(()))
+    upgrade_at(
+        db,
+        Locking::SYSTEM,
+        |copy| move_notes(copy, false, || {}),
+        &mut |_| Ok(()),
+    )
 }
 
 /// Upgrades with a failure at `point`.
 fn upgrade_failing_at(db: &Path, point: Point) -> UpgradeError {
-    upgrade_at(db, |copy| move_notes(copy, false, || {}), &mut |p| {
-        if p == point { Err(injected()) } else { Ok(()) }
-    })
+    upgrade_at(
+        db,
+        Locking::SYSTEM,
+        |copy| move_notes(copy, false, || {}),
+        &mut |p| {
+            if p == point { Err(injected()) } else { Ok(()) }
+        },
+    )
     .expect_err("the injected failure")
 }
 
@@ -101,9 +113,12 @@ fn a_failed_check_leaves_the_original_and_says_what_failed() {
     let db = Database::new("check");
     let before = db.bytes();
 
-    let err = upgrade_at(&db.path, |copy| move_notes(copy, true, || {}), &mut |_| {
-        Ok(())
-    })
+    let err = upgrade_at(
+        &db.path,
+        Locking::SYSTEM,
+        |copy| move_notes(copy, true, || {}),
+        &mut |_| Ok(()),
+    )
     .expect_err("the check fails");
 
     assert!(
@@ -156,6 +171,7 @@ fn a_failure_while_undoing_says_so_and_the_next_open_undoes_it() {
 
     let err = upgrade_at(
         &db.path,
+        Locking::SYSTEM,
         |copy| move_notes(copy, false, || {}),
         &mut |p| match p {
             Point::SetAside | Point::PutBack => Err(injected()),
@@ -211,6 +227,7 @@ fn an_upgrade_that_leaves_the_copy_open_is_refused() {
 
     let err = upgrade_at(
         &db.path,
+        Locking::SYSTEM,
         |copy| {
             left = Some(
                 SqlitePlace::new(copy, fixtures::options())
@@ -245,13 +262,18 @@ fn the_new_file_keeps_the_old_ones_permissions() {
             .expect("set mode");
         let mut staged = None;
 
-        upgrade_at(&db.path, |copy| move_notes(copy, false, || {}), &mut |p| {
-            if p == Point::Copied {
-                let folder = std::fs::metadata(staging_path(&db.path)).expect("staging");
-                staged = Some(folder.mode() & 0o777);
-            }
-            Ok(())
-        })
+        upgrade_at(
+            &db.path,
+            Locking::SYSTEM,
+            |copy| move_notes(copy, false, || {}),
+            &mut |p| {
+                if p == Point::Copied {
+                    let folder = std::fs::metadata(staging_path(&db.path)).expect("staging");
+                    staged = Some(folder.mode() & 0o777);
+                }
+                Ok(())
+            },
+        )
         .expect("upgrade");
 
         assert_eq!(staged, Some(0o700), "only the owner enters the folder");
@@ -500,22 +522,132 @@ fn an_old_log_without_the_marker_never_goes_back() {
 }
 
 /// If another program has made a log of its own since the interruption, the
-/// old one is not put over it; nothing is lost, and the error says why.
+/// database is that program's now: it opens as it is, and what was set
+/// aside is kept out of its way.
 #[test]
 fn a_log_made_since_the_interruption_is_not_replaced() {
     let db = Database::new("new-log");
     db.upgrade_killed_at(&format!("{:?}", Point::SetAside));
     std::fs::write(db.file("-wal"), "another program's log").expect("a new log");
 
-    let refused = db.place().open(&sets()).map(drop).expect_err("refused");
+    db.recover_by_opening();
+
+    let log = std::fs::read(db.file("-wal")).expect("the new log");
+    assert_eq!(log, b"another program's log");
+    assert!(db.file(".interrupted-upgrade-1/original-wal").exists());
+}
+
+/// A person who restores a backup after an interrupted upgrade, as they
+/// would with no upgrade, gets the backup: nothing of the old database is
+/// put beside it, at whatever point the upgrade or its recovery stopped.
+#[test]
+fn a_backup_restored_over_an_interrupted_upgrade_is_what_opens() {
+    let points = UPGRADE.map(|p| (p, None)).into_iter().chain([
+        (Point::SetAside, Some(Point::PutBack)),
+        (Point::Renamed, Some(Point::OldSidecarsRemoved)),
+        (Point::Published, Some(Point::MarkerRemoved)),
+    ]);
+    for (upgrade_stops, recovery_stops) in points {
+        let at = format!("{upgrade_stops:?}-{recovery_stops:?}");
+        let db = Database::new(&format!("restore-{at}"));
+        // The main file alone, so that the old log would fit it but for the
+        // changed notes.
+        let backup = db.path.with_file_name("backup.db");
+        std::fs::copy(&db.path, &backup).expect("a backup");
+        Connection::open(&backup)
+            .and_then(|c| c.execute("UPDATE notes SET text = 'from the backup'", []))
+            .expect("what only the backup says");
+        db.upgrade_killed_at(&format!("{upgrade_stops:?}"));
+        if let Some(point) = recovery_stops {
+            db.recovery_killed_at(point);
+        }
+
+        db.restore(&backup);
+        let opened = db.place().open(&sets()).expect("open the backup");
+        drop(opened);
+
+        assert!(!staging_path(&db.path).exists(), "{at}");
+        assert_eq!(
+            fixtures::notes(&db.path, "notes"),
+            fixtures::notes(&backup, "notes"),
+            "{at}"
+        );
+        // The old log is kept when it had been set aside and not used.
+        let kept = matches!(upgrade_stops, Point::FirstSetAside | Point::SetAside)
+            && recovery_stops.is_none();
+        assert_eq!(
+            db.file(".interrupted-upgrade-1/original-wal").exists(),
+            kept,
+            "{at}: {:?}",
+            db.names()
+        );
+        upgrade(&db.path).expect("the restored database upgrades");
+    }
+}
+
+/// Each folder that is kept has its own name.
+#[test]
+fn a_second_interrupted_upgrade_does_not_replace_what_the_first_left() {
+    let db = Database::new("left-twice");
+    std::fs::create_dir(db.file(".interrupted-upgrade-1")).expect("an earlier one");
+    db.upgrade_killed_at(&format!("{:?}", Point::SetAside));
+    std::fs::write(db.file("-wal"), "another program's log").expect("a new log");
+
+    db.recover_by_opening();
+
+    assert!(db.file(".interrupted-upgrade-2/original-wal").exists());
+}
+
+/// A file system without `flock`.
+const NO_LOCKS: Locking = Locking {
+    shared: |_| Err(TryLockError::Error(ErrorKind::Unsupported.into())),
+    exclusive: |_| Err(TryLockError::Error(ErrorKind::Unsupported.into())),
+};
+
+#[test]
+fn a_database_opens_where_there_are_no_file_locks() {
+    let db = Database::new("no-locks-open");
+    let place = db.place_locking(NO_LOCKS);
+
+    let opened = place.open(&sets()).expect("open as before");
+    place.pending(&sets()).expect("pending");
 
     assert!(
-        refused.to_string().contains("another program has opened"),
-        "{refused}"
+        !guard_path(&db.path).exists(),
+        "a guard that guards nothing"
     );
-    assert!(staging_path(&db.path).join("original-wal").exists());
-    let err = upgrade(&db.path).expect_err("refused");
-    assert!(matches!(err, UpgradeError::Unfinished(_)), "{err}");
+    drop(opened);
+    db.assert_old();
+}
+
+#[test]
+fn an_upgrade_where_there_are_no_file_locks_is_refused_before_it_writes() {
+    let db = Database::new("no-locks-upgrade");
+    let (before, names) = (db.bytes(), db.names());
+    let place = db.place_locking(NO_LOCKS);
+
+    let err = place
+        .upgrade_staged(|_| panic!("the upgrade started"))
+        .expect_err("refused");
+
+    assert!(matches!(err, UpgradeError::NoFileLocks(_)), "{err}");
+    let said = err.to_string();
+    assert!(said.contains("move the database to a local disk"), "{said}");
+    assert!(said.contains("the database was not changed"), "{said}");
+    assert!(db.bytes() == before && db.names() == names);
+    assert!(!guard_path(&db.path).exists(), "a file was written");
+}
+
+/// Only a file system with no locks lets an open go on without one: any
+/// other failure to lock refuses it.
+#[test]
+fn an_open_whose_lock_fails_is_refused() {
+    let db = Database::new("lock-fails");
+    let place = db.place_locking(Locking {
+        shared: |_| Err(TryLockError::Error(ErrorKind::Other.into())),
+        ..Locking::SYSTEM
+    });
+    assert!(place.open(&sets()).is_err());
 }
 
 /// Two programs may find the same unfinished upgrade. The one that does not
@@ -597,13 +729,23 @@ fn limit_a_program_without_the_guard_that_opens_first_misses_the_log() {
 #[test]
 fn the_wait_for_the_guard_ends() {
     let db = Database::new("guard-wait");
-    let guard = Guard::exclusive(&db.path).expect("lock").expect("free");
+    let guard = Guard::exclusive(&db.path, Locking::SYSTEM)
+        .expect("lock")
+        .expect("free");
     // Held throughout: the wait gives up, for an upgrade and for an open.
-    assert!(Guard::exclusive(&db.path).expect("lock").is_none());
+    assert!(
+        Guard::exclusive(&db.path, Locking::SYSTEM)
+            .expect("lock")
+            .is_none()
+    );
     assert!(db.place().open(&sets()).is_err());
 
     let got = std::thread::scope(|s| {
-        let waiting = s.spawn(|| Guard::exclusive(&db.path).expect("lock").is_some());
+        let waiting = s.spawn(|| {
+            Guard::exclusive(&db.path, Locking::SYSTEM)
+                .expect("lock")
+                .is_some()
+        });
         fixtures::moment();
         drop(guard);
         waiting.join().expect("the wait")

@@ -4,7 +4,7 @@
 use crate::Options;
 use crate::adopt::adopt;
 use crate::conn::{SqliteConnection, db_error, index_words};
-use crate::guard::{Guard, IfMissing};
+use crate::guard::{Guard, IfMissing, Locking};
 use crate::staged::{self, UpgradeError};
 use crate::{MANAGED, ddl, sql};
 use kkt_db::Legacy;
@@ -411,6 +411,7 @@ pub struct SqlitePlace {
     pub(crate) path: std::path::PathBuf,
     options: Options,
     legacy: Option<Legacy>,
+    pub(crate) locking: Locking,
 }
 
 impl SqlitePlace {
@@ -424,6 +425,7 @@ impl SqlitePlace {
             path: path.to_path_buf(),
             options,
             legacy: None,
+            locking: Locking::SYSTEM,
         }
     }
 
@@ -441,7 +443,7 @@ impl SqlitePlace {
             return Ok(None);
         }
         // Declared first, so dropped after the connection.
-        let _guard = Guard::for_open(&self.path, IfMissing::GoOn)?;
+        let _guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
         let conn = read_only(&self.path)?;
         match found(&conn, self.legacy.as_ref())? {
             Found::Adopt(_) => conn
@@ -463,7 +465,7 @@ impl SqlitePlace {
     /// Opens the file (creating it if needed) and brings its tables up to
     /// date with `sets`.
     pub fn open(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
-        let guard = Guard::for_open(&self.path, IfMissing::Make)?;
+        let guard = Guard::for_open(&self.path, IfMissing::Make, self.locking)?;
         let writer = Connection::open(&self.path).map_err(failed)?;
         configure(&writer, self.options.busy_timeout)?;
         // Nothing is written before the file is known to be one kkt opens,
@@ -512,6 +514,13 @@ impl SqlitePlace {
     /// its place, it and the files beside it stay byte for byte as they
     /// were. If the process ends at any point, the next open through this
     /// crate finds the old database with every commit, or the upgraded one.
+    /// If by then the database was replaced, as when a backup was restored,
+    /// or changed, that open uses it as it is, and moves what the upgrade
+    /// had set aside to `<database>.interrupted-upgrade-<n>/`.
+    ///
+    /// The upgrade needs file locks (`flock`). Where the file system has
+    /// none, it is refused before anything is written, though the database
+    /// still opens as usual.
     ///
     /// The new file has the old one's owner and permissions. The folder
     /// needs room for a second copy of the database and for what upgrading
@@ -520,11 +529,12 @@ impl SqlitePlace {
         &self,
         upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,
     ) -> Result<(), UpgradeError> {
-        staged::upgrade(&self.path, |copy| {
+        staged::upgrade(&self.path, self.locking, |copy| {
             upgrade(&SqlitePlace {
                 path: copy.to_path_buf(),
                 options: self.options,
                 legacy: self.legacy.clone(),
+                locking: self.locking,
             })
         })
     }
@@ -546,7 +556,7 @@ impl SqlitePlace {
     /// immutable connection takes no lock the upgrade could see: each
     /// connection goes on reading the file it opened, old or new.
     pub fn open_read_only(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
-        let guard = Guard::for_open(&self.path, IfMissing::GoOn)?;
+        let guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
         let first = immutable(&self.path)?;
         configure(&first, self.options.busy_timeout)?;
         let writer = Arc::new(Mutex::new(first));
@@ -576,7 +586,7 @@ impl SqlitePlace {
     /// a column absent from the copy fails at read time. It uses the guard as
     /// [`SqlitePlace::open_read_only`] does.
     pub fn open_snapshot(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
-        let guard = Guard::for_open(&self.path, IfMissing::GoOn)?;
+        let guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
         let conn = immutable(&self.path)?;
         conn.busy_timeout(Duration::ZERO).map_err(failed)?;
         Ok(Arc::new(Store(Arc::new(Connections {
@@ -594,7 +604,7 @@ impl SqlitePlace {
         if !self.path.exists() {
             return Empty.pending(sets);
         }
-        let _guard = Guard::for_open(&self.path, IfMissing::GoOn)?;
+        let _guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
         let conn = read_only(&self.path)?;
         if let Found::Adopt(version) = found(&conn, self.legacy.as_ref())? {
             // After adopting, the legacy set is at that version and the
@@ -739,7 +749,7 @@ pub fn copy_database(
     busy_timeout: Duration,
 ) -> Result<(), DbError> {
     use rusqlite::backup::{Backup, StepResult};
-    let _guard = Guard::for_open(from, IfMissing::GoOn)?;
+    let _guard = Guard::for_open(from, IfMissing::GoOn, Locking::SYSTEM)?;
     let source = read_only(from)?;
     configure(&source, busy_timeout)?;
     // Reserve a private destination before SQLite opens it. create_new also

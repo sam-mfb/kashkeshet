@@ -91,38 +91,57 @@ pub(crate) fn real_path(db: &Path) -> Result<PathBuf, StepError> {
     }
 }
 
-/// The guard file, open; `None` when the open goes on without one.
-fn shared_file(db: &Path, if_missing: IfMissing) -> io::Result<Option<File>> {
-    let path = guard_path(db);
-    let opened = match File::open(&path) {
-        Err(e) if e.kind() == ErrorKind::NotFound && if_missing == IfMissing::Make => {
-            exclusive_file(&path)
-        }
-        opened => opened,
+/// How the guard file is locked, without waiting: the operating system's
+/// way, or a test's.
+#[derive(Clone, Copy)]
+pub(crate) struct Locking {
+    pub(crate) shared: fn(&File) -> Result<(), TryLockError>,
+    pub(crate) exclusive: fn(&File) -> Result<(), TryLockError>,
+}
+
+impl Locking {
+    pub(crate) const SYSTEM: Locking = Locking {
+        shared: File::try_lock_shared,
+        exclusive: File::try_lock,
     };
-    match opened {
-        Ok(file) => Ok(Some(file)),
-        // Not to be made, or its folder is missing, which SQLite says when
-        // it opens the database.
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
 }
 
-fn exclusive_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+/// Whether a lock failed because the file system has no such locks, rather
+/// than because it is held or could not be had this time.
+pub(crate) fn unsupported(e: &io::Error) -> bool {
+    e.kind() == ErrorKind::Unsupported
 }
 
-fn held(file: File, locked: Result<(), TryLockError>) -> io::Result<Option<Guard>> {
-    match locked {
+/// Opens the guard file with `open`, making it if `make`, and locks it with
+/// `lock`; `None` if another process holds it. Where there are no such
+/// locks, a file made here is removed again, since it guards nothing.
+fn take(
+    path: &Path,
+    open: &OpenOptions,
+    make: bool,
+    lock: fn(&File) -> Result<(), TryLockError>,
+) -> io::Result<Option<Guard>> {
+    let (file, made) = match open.open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound && make => (
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?,
+            true,
+        ),
+        opened => (opened?, false),
+    };
+    match lock(&file) {
         Ok(()) => Ok(Some(Guard { _file: file })),
         Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(e),
+        Err(TryLockError::Error(e)) => {
+            if made && unsupported(&e) {
+                std::fs::remove_file(path)?;
+            }
+            Err(e)
+        }
     }
 }
 
@@ -137,9 +156,9 @@ fn pause() {
 impl Guard {
     /// The guard exclusive, or `None` if it is still held after the wait.
     /// `db` is a [`real_path`].
-    pub(crate) fn exclusive(db: &Path) -> Result<Option<Guard>, StepError> {
+    pub(crate) fn exclusive(db: &Path, locking: Locking) -> Result<Option<Guard>, StepError> {
         for _ in 0..TRIES {
-            if let Some(guard) = Guard::try_exclusive(db)? {
+            if let Some(guard) = Guard::try_exclusive(db, locking)? {
                 return Ok(Some(guard));
             }
             pause();
@@ -147,22 +166,25 @@ impl Guard {
         Ok(None)
     }
 
-    fn try_exclusive(db: &Path) -> Result<Option<Guard>, StepError> {
+    fn try_exclusive(db: &Path, locking: Locking) -> Result<Option<Guard>, StepError> {
         let path = guard_path(db);
-        exclusive_file(&path)
-            .and_then(|file| {
-                let locked = file.try_lock();
-                held(file, locked)
-            })
-            .map_err(|source| StepError::file("lock", &path, source))
+        take(
+            &path,
+            OpenOptions::new().read(true).write(true),
+            true,
+            locking.exclusive,
+        )
+        .map_err(|source| StepError::file("lock", &path, source))
     }
 
     /// The guard shared, for an open of the database at `path`, once no
     /// upgrade is running or left unfinished. `None` when the open goes on
-    /// without one.
+    /// without one: a read with no guard file, or any open where the file
+    /// system has no such locks, since no upgrade can run there.
     pub(crate) fn for_open(
         path: &Path,
         if_missing: IfMissing,
+        locking: Locking,
     ) -> Result<Option<Guard>, GuardError> {
         let db = real_path(path).map_err(GuardError::Guard)?;
         let unfinished = || staged::unfinished(&db).map_err(GuardError::Guard);
@@ -170,23 +192,29 @@ impl Guard {
             if unfinished()? {
                 // Another open may finish it first and hold the guard
                 // shared from then on, so each try looks again.
-                if let Some(_guard) = Guard::try_exclusive(&db).map_err(GuardError::Guard)? {
+                if let Some(_guard) =
+                    Guard::try_exclusive(&db, locking).map_err(GuardError::Guard)?
+                {
                     staged::recover(&db).map_err(GuardError::Unfinished)?;
                     continue;
                 }
             } else {
-                let failed =
-                    |source| GuardError::Guard(StepError::file("lock", &guard_path(&db), source));
-                let Some(file) = shared_file(&db, if_missing).map_err(failed)? else {
-                    return Ok(None);
-                };
-                let locked = file.try_lock_shared();
-                // An upgrade may have started and been killed since the
-                // look above. None can start while this guard is held.
-                if let Some(guard) = held(file, locked).map_err(failed)?
-                    && !unfinished()?
-                {
-                    return Ok(Some(guard));
+                let path = guard_path(&db);
+                let make = if_missing == IfMissing::Make;
+                match take(&path, OpenOptions::new().read(true), make, locking.shared) {
+                    // An upgrade may have started and been killed since the
+                    // look above. None can start while this guard is held.
+                    Ok(Some(guard)) => {
+                        if !unfinished()? {
+                            return Ok(Some(guard));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) if unsupported(&e) => return Ok(None),
+                    // Not to be made, or its folder is missing, which
+                    // SQLite says when it opens the database.
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(GuardError::Guard(StepError::file("lock", &path, e))),
                 }
             }
             pause();

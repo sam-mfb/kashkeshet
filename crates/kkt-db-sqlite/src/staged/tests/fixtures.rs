@@ -2,7 +2,7 @@
 //! hold, upgrade or recover a database.
 
 use super::super::{Point, StepError, beside, recover_at, staging_path, upgrade_at};
-use crate::guard::{Guard, IfMissing};
+use crate::guard::{Guard, IfMissing, Locking};
 use crate::{Options, SqlitePlace};
 use kkt_db::{Column, DbError, Set, Step, Table};
 use rusqlite::Connection;
@@ -202,6 +202,13 @@ impl Database {
         SqlitePlace::new(&self.path, options())
     }
 
+    /// The place on a file system whose locks behave as `locking` says.
+    pub fn place_locking(&self, locking: Locking) -> SqlitePlace {
+        let mut place = self.place();
+        place.locking = locking;
+        place
+    }
+
     pub fn main(&self) -> Option<Vec<u8>> {
         std::fs::read(&self.path).ok()
     }
@@ -223,8 +230,31 @@ impl Database {
     /// files a test then compares.
     pub fn recover_by_opening(&self) {
         assert!(staging_path(&self.path).exists(), "nothing to recover");
-        drop(Guard::for_open(&self.path, IfMissing::Make).expect("recover"));
+        drop(Guard::for_open(&self.path, IfMissing::Make, Locking::SYSTEM).expect("recover"));
         assert!(!staging_path(&self.path).exists());
+    }
+
+    /// Restores a backup as the documentation says: the files beside the
+    /// database go, and the backup is copied over it.
+    pub fn restore(&self, backup: &Path) {
+        for suffix in ["-wal", "-shm"] {
+            let file = self.file(suffix);
+            if file.exists() {
+                std::fs::remove_file(file).expect("remove a file beside it");
+            }
+        }
+        std::fs::copy(backup, &self.path).expect("copy the backup over it");
+    }
+
+    /// The names beside the database, the guard left out.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.path.parent().expect("folder"))
+            .expect("list")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "kkt.db.guard")
+            .collect();
+        names.sort();
+        names
     }
 
     pub fn assert_old(&self) {
@@ -425,13 +455,20 @@ pub fn run_child() {
                     die();
                 }
             };
-            match upgrade_at(&db, |copy| move_notes(copy, false, inside), &mut at) {
+            match upgrade_at(
+                &db,
+                Locking::SYSTEM,
+                |copy| move_notes(copy, false, inside),
+                &mut at,
+            ) {
                 Ok(()) => say("upgraded"),
                 Err(e) => say(&e.to_string()),
             }
         }
         "recover" => {
-            let _guard = Guard::exclusive(&db).expect("lock").expect("free");
+            let _guard = Guard::exclusive(&db, Locking::SYSTEM)
+                .expect("lock")
+                .expect("free");
             recover_at(&db, &mut at).expect("recover");
         }
         "idle" | "reading" => {

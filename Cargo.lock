@@ -1319,6 +1319,7 @@ name = "kkt-db-sqlite"
 version = "1.1.0"
 dependencies = [
  "kkt-db",
+ "kkt-hash",
  "kkt-scratch",
  "kkt-search",
  "libc",
