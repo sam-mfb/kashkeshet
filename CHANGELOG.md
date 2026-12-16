@@ -12,6 +12,9 @@ the section for `X.Y.Z`.
 
 ## 2.0.0
 
+### Fixes
+- **Signing out closes the web page's live feed at once.** In 1.1.0, an open `/events` feed went on delivering notices after its session was signed out. Signing out now ends that session's open feeds at once, idle or not, and nothing more is delivered on them.
+
 ### What affects existing setups
 - **The database is upgraded when the server first starts.** The new tables
   hold everything the old ones did, and what agents and the web page show
