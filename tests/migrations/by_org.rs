@@ -98,9 +98,10 @@ fn write(
     Ok(())
 }
 
-/// The fixture's database, at the core's version 2, in `place`.
-async fn fixture_in(place: &dyn CheckedPlace) -> Arc<dyn Backend> {
-    let dir = temp_dir("v1_1_0-by-org");
+/// The fixture's database, at the core's version 2, in `place`. `test` names
+/// the folder it is read from, so tests that run at once do not share one.
+async fn fixture_in(place: &dyn CheckedPlace, test: &str) -> Arc<dyn Backend> {
+    let dir = temp_dir(test);
     let path = v1_1_0::copy_fixture(dir.path(), "v1_1_0.sqlite");
     let file = SqlitePlace::new(&path, Options::DEFAULT)
         .open(&[kkt_rules::schema()])
@@ -306,7 +307,7 @@ async fn a_v1_1_0_database_moves_to_the_main_org_with_every_row() {
         Box::new(MemoryPlace::new()),
     ];
     for place in places {
-        let was = said(&*fixture_in(&*place).await).await;
+        let was = said(&*fixture_in(&*place, "v1_1_0-by-org").await).await;
         let applied = place.migrate_plans(&[kkt_rules::plan()]);
         let applied = applied.expect("version 3");
         assert_eq!((applied[0].from, applied[0].to), (2, 3));
@@ -501,7 +502,7 @@ async fn a_later_version_and_a_products_tables_apply_after_version_3() {
             Box::new(MemoryPlace::new()),
         ];
         for place in places {
-            let was = said(&*fixture_in(&*place).await).await;
+            let was = said(&*fixture_in(&*place, "v1_1_0-later-in-memory").await).await;
             a_later_upgrade_applies(
                 |p| place.migrate_plans(p),
                 |p| place.open_plans(p),
