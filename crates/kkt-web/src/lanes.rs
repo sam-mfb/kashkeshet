@@ -12,7 +12,7 @@ use kkt_api_operator::LaneSave;
 use kkt_names::MAX_LANE_NAME_CHARS;
 use serde::Deserialize;
 
-pub(super) const LANES_PATH: &str = "/lanes";
+pub(crate) const LANES_PATH: &str = "/lanes";
 
 #[derive(Template)]
 #[template(path = "lanes.html")]

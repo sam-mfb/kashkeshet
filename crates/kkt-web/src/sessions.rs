@@ -116,6 +116,22 @@ impl<T: Held> Sessions<T> {
         id
     }
 
+    /// The sessions' clock's time now, for a caller timing state of
+    /// its own by the same clock (a pending sign-in, kept for a
+    /// lifetime).
+    pub fn now(&self) -> Time {
+        self.clock.now()
+    }
+
+    /// A new random ID of the kind session IDs use, for a caller that
+    /// keeps short-lived state of its own under an ID it gives out and
+    /// takes back later. Nothing is kept here; the caller holds the
+    /// state the ID names.
+    pub fn new_id(&self) -> String {
+        self.entropy
+            .random_chars(RANDOM_CHARS, WEB_SESSION_ID_CHARS)
+    }
+
     /// The session with ID `id`, if the request carries one. An expired
     /// session is dropped.
     pub fn session(&self, id: Option<&str>) -> Session<T> {

@@ -15,6 +15,8 @@
 mod change;
 mod gate;
 mod lanes;
+#[cfg(feature = "multi_org")]
+mod redirect;
 mod sessions;
 mod settings;
 mod sign_in;
@@ -22,6 +24,8 @@ mod toast;
 mod viewing;
 
 pub use gate::{Admit, Gate, SignIn, SignInRefused, Viewer};
+#[cfg(feature = "multi_org")]
+pub use redirect::{OpenAccess, Redirect, RedirectGate, RedirectSignIn};
 pub use sessions::{Access, Held, Session, Sessions, WEB_SESSION_ID_CHARS};
 pub use settings::{MAX_WEB_PAGE_MESSAGES, PageLimits, Problem, Settings};
 
@@ -33,7 +37,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Redirect as HttpRedirect, Response};
 use axum::routing::{get, post};
 use change::{Change, NoFields};
 use futures::{Stream, StreamExt};
@@ -137,7 +141,9 @@ impl Pages {
     /// The token this viewer's forms carry; empty if the viewer has none.
     fn form_token(&self, headers: &HeaderMap) -> String {
         self.gate
-            .form_token(sign_in::session_cookie(headers).as_deref())
+            .form_token(
+                sign_in::session_cookie_named(headers, self.gate.session_cookie_name()).as_deref(),
+            )
             .unwrap_or_default()
     }
 
@@ -175,6 +181,7 @@ pub fn router<S: Held>(
     let forms: Arc<dyn Forms> = Arc::new(GateForms {
         gate: gate.clone(),
         sessions: sessions.clone(),
+        session_cookie: sign_in::WEB_SESSION_COOKIE.to_string(),
     });
     let viewing = Arc::new(Viewing {
         gate,
@@ -235,6 +242,104 @@ pub fn router<S: Held>(
         HostGate { hosts, log },
         check_host,
     ))
+}
+
+/// The web page behind sign-in by redirect, for a product built on
+/// the shared crates whose people sign in through a provider. The
+/// pages, their HTML and their routes are the ones [`router`] serves;
+/// the differences are how a viewer gets in and how long an answer is
+/// trusted:
+///
+/// - There is no key form and no `/login`. A viewer the gate does not
+///   admit is sent on the gate's redirect round trip, and back to the
+///   path they asked for once the callback admits them.
+/// - Every answer, and every notice on the live feed, is checked
+///   again through the gate for the same session before it is sent:
+///   it must still admit the viewer the request began with, or the
+///   answer is discarded.
+/// - Signing out ends the session, so an open feed fails its next
+///   check and ends.
+///
+/// Refused with [`OpenAccess`] when `sessions` were made with
+/// [`Access::Open`]: this page is always behind sign-in.
+#[cfg(feature = "multi_org")]
+pub fn router_with_redirect<S: Held>(
+    api: Arc<dyn OperatorApi>,
+    hosts: AllowedHosts,
+    gate: Arc<dyn RedirectGate<SignedIn = S>>,
+    sessions: Arc<Sessions<S>>,
+    log: Arc<dyn Log>,
+    settings: Settings,
+    sign_in: RedirectSignIn,
+) -> Result<Router, OpenAccess> {
+    if sessions.access() == Access::Open {
+        return Err(OpenAccess);
+    }
+    let forms: Arc<dyn Forms> = Arc::new(GateForms {
+        gate: gate.clone() as Arc<dyn Gate<SignedIn = S>>,
+        sessions: sessions.clone(),
+        session_cookie: sign_in.session_cookie.clone(),
+    });
+    let site = Arc::new(redirect::RedirectSite {
+        gate: gate.clone(),
+        sessions: sessions.clone(),
+        api: api.clone(),
+        pending: Arc::new(redirect::Pending::new(sign_in.pending_lifetime)),
+        sign_in: sign_in.clone(),
+        log: log.clone(),
+    });
+    let state = Site {
+        gate: forms.clone(),
+        log: log.clone(),
+        sign_out: true,
+        settings,
+    };
+    let pages = Router::new()
+        .route("/", get(index))
+        .route("/channels/create", post(create_channel))
+        .route("/channels/{id}", get(channel))
+        .route("/channels/{id}/messages", get(earlier_messages))
+        .route("/channels/{id}/purpose", post(set_purpose))
+        .route("/channels/{id}/visibility", post(set_visibility))
+        .route("/channels/{id}/members/add", post(add_member))
+        .route("/channels/{id}/members/remove", post(remove_member))
+        .route("/channels/{id}/owner", post(set_owner))
+        .route("/channels/{id}/hide", post(hide_channel))
+        .route("/agents/{handle}", get(agent))
+        .route("/agents/{handle}/hide", post(hide_agent))
+        .route("/agents/{handle}/recovery-code", post(new_recovery_code))
+        .route("/stale-agents", get(stale_agents))
+        .route("/stale-agents/hide", post(hide_stale_agents))
+        .route("/history", get(history))
+        .route(sign_in::EVENTS_PATH, get(events_with_recheck))
+        .route(
+            ANNOUNCEMENT_PATH,
+            get(server_announcement).post(save_server_announcement),
+        )
+        .route("/instructions", get(old_announcement_address))
+        .route(
+            lanes::LANES_PATH,
+            get(lanes::lanes).post(lanes::create_lane),
+        )
+        .route("/lanes/{name}", get(lanes::lane).post(lanes::save_lane))
+        .route("/lanes/{name}/retire", post(lanes::retire_lane))
+        .route_layer(middleware::from_fn_with_state(
+            site.clone(),
+            redirect::admit_redirect::<S>,
+        ))
+        .with_state(state.clone());
+    let rest = Router::new()
+        .route(&sign_in.callback_path, get(redirect::callback::<S>))
+        .with_state(site)
+        .merge(
+            Router::new()
+                .route("/logout", post(redirect::logout_redirect))
+                .with_state(state),
+        );
+    Ok(pages.merge(rest).layer(middleware::from_fn_with_state(
+        HostGate { hosts, log },
+        check_host,
+    )))
 }
 
 #[derive(Clone)]
@@ -717,7 +822,7 @@ async fn create_channel(
         .create_channel_as_operator(pages.actor(), new)
         .await
     {
-        Ok(c) => Redirect::to(&format!("/channels/{}", url_path(&c.id))).into_response(),
+        Ok(c) => HttpRedirect::to(&format!("/channels/{}", url_path(&c.id))).into_response(),
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -740,7 +845,7 @@ async fn set_purpose(
         .set_purpose(pages.actor(), id.clone(), form.purpose)
         .await
     {
-        Ok(_) => Redirect::to(&format!("/channels/{}", url_path(&id))).into_response(),
+        Ok(_) => HttpRedirect::to(&format!("/channels/{}", url_path(&id))).into_response(),
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -767,7 +872,7 @@ async fn channel_change(
         .change_channel(pages.actor(), id.clone(), change)
         .await
     {
-        Ok(()) => Redirect::to(
+        Ok(()) => HttpRedirect::to(
             if hidden {
                 "/".to_string()
             } else {
@@ -847,7 +952,7 @@ async fn hide_agent(
     Change(_): Change<change::NoFields>,
 ) -> Response {
     match pages.api.hide_agent(pages.actor(), handle).await {
-        Ok(()) => Redirect::to("/").into_response(),
+        Ok(()) => HttpRedirect::to("/").into_response(),
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -1114,6 +1219,38 @@ async fn events(pages: Pages, headers: HeaderMap) -> Response {
         .into_response()
 }
 
+/// The live feed behind sign-in by redirect: as [`events`], but the
+/// viewer is checked again before each notice is sent, and the feed
+/// ends at the first notice whose check fails — when their session
+/// has ended or their access has gone — instead of sending it.
+#[cfg(feature = "multi_org")]
+async fn events_with_recheck(
+    pages: Pages,
+    headers: HeaderMap,
+    axum::Extension(recheck): axum::Extension<redirect::Recheck>,
+) -> Response {
+    let notices = match pages.api.subscribe(&pages.operator).await {
+        Ok(notices) => notices,
+        Err(e) => return pages.error(e, &headers),
+    };
+    let log = pages.log.clone();
+    let stream = futures::stream::unfold((notices, recheck), |(mut notices, recheck)| async move {
+        let notice = notices.next().await?;
+        if !recheck.passes().await {
+            return None;
+        }
+        Some((notice, (notices, recheck)))
+    })
+    .map(move |notice| Ok::<_, Infallible>(sse_event(log.as_ref(), &notice)));
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(pages.settings.keep_alive)
+                .text("keep-alive"),
+        )
+        .into_response()
+}
+
 /// `notices` as a stream, which ends when they do.
 fn notices_stream(notices: Box<dyn Notices>) -> impl Stream<Item = Notice> {
     futures::stream::unfold(notices, |mut notices| async move {
@@ -1355,7 +1492,7 @@ struct ServerAnnouncementPage {
     form_token: String,
 }
 async fn old_announcement_address() -> Response {
-    Redirect::permanent(ANNOUNCEMENT_PATH).into_response()
+    HttpRedirect::permanent(ANNOUNCEMENT_PATH).into_response()
 }
 async fn server_announcement(pages: Pages, headers: HeaderMap) -> Response {
     match pages.api.server_announcement_history(&pages.operator).await {
@@ -1386,7 +1523,7 @@ async fn save_server_announcement(
         .save_server_announcement(pages.actor(), form.text)
         .await
     {
-        Ok(_) => Redirect::to(ANNOUNCEMENT_PATH).into_response(),
+        Ok(_) => HttpRedirect::to(ANNOUNCEMENT_PATH).into_response(),
         Err(e) => pages.error(e, &headers),
     }
 }

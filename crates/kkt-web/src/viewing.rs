@@ -76,6 +76,9 @@ pub(crate) async fn admit<S: Held>(
 /// What the pages, the forms and signing in and out need, with no viewer:
 /// the gate's sign-in check over the page's sessions.
 pub(crate) trait Forms: Send + Sync {
+    /// The name of the cookie that carries a session ID for this page.
+    fn session_cookie_name(&self) -> &str;
+
     /// Whether the viewer with this session (if any) was let in: admitted,
     /// or refused for who they are ([`Admit::Refused`]). Either way their
     /// session is live, and signing out ends it.
@@ -103,9 +106,15 @@ pub(crate) trait Forms: Send + Sync {
 pub(crate) struct GateForms<S> {
     pub gate: Arc<dyn Gate<SignedIn = S>>,
     pub sessions: Arc<Sessions<S>>,
+    /// The name of the cookie that carries a session ID.
+    pub session_cookie: String,
 }
 
 impl<S: Held> Forms for GateForms<S> {
+    fn session_cookie_name(&self) -> &str {
+        &self.session_cookie
+    }
+
     fn let_in<'a>(&'a self, session_id: Option<&'a str>) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let session = self.sessions.session(session_id);
