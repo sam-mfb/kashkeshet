@@ -19,6 +19,7 @@ use kkt_rules::Rules;
 use kkt_shutdown::Shutdown;
 use serde_json::json;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
 use tower::ServiceExt;
 
 const AGENT_METADATA: &str = "https://kkt.example/.well-known/agents";
@@ -40,6 +41,8 @@ struct Grant {
     good: bool,
     /// The swarm its agent is in.
     agent_in: SwarmId,
+    /// The avatar its agent is, by its token, whatever token a call gives.
+    agent_is: Option<String>,
     user: UserId,
     /// The swarms its operator may act in, the first for a call that names
     /// none.
@@ -65,6 +68,7 @@ impl Access {
             grant: Mutex::new(Grant {
                 good: true,
                 agent_in: main(),
+                agent_is: None,
                 user: UserId::main(),
                 operates: vec![main(), other()],
                 permissions: vec![Permission::Read, Permission::Change],
@@ -125,7 +129,9 @@ impl Identify for Access {
         token: Option<&'a str>,
     ) -> Identifying<'a, Identified<Agent>> {
         Box::pin(async move {
-            let swarm = self.ask("avatar", principal)?.agent_in;
+            let grant = self.ask("avatar", principal)?;
+            let swarm = grant.agent_in;
+            let token = grant.agent_is.as_deref().or(token);
             let actor = tokens.authenticate(swarm.clone(), token).await?;
             Ok(Identified { swarm, actor })
         })
@@ -206,6 +212,7 @@ where
         name: name.into(),
         description: format!("What {name} does."),
         parameters,
+        required: Vec::new(),
         handler: Arc::new(Does(does)),
         needs,
     }
@@ -581,6 +588,63 @@ async fn a_clash_of_names_or_parameters_is_refused_when_the_endpoint_is_built() 
     }
     assert_eq!(build(Vec::new(), declares("swarm")), reserved("swarm"));
     assert_eq!(build(declares("swarm"), Vec::new()), Ok(()));
+
+    let requires = |parameter: &str| {
+        let mut tool = tool("paint", READS, echo);
+        tool.required.push(parameter.into());
+        vec![tool]
+    };
+    // One the endpoint adds is not the tool's to require.
+    for parameter in ["shade", "token"] {
+        let undeclared = Err(ToolRefused::Undeclared {
+            tool: "paint".into(),
+            parameter: parameter.into(),
+        });
+        assert_eq!(build(requires(parameter), Vec::new()), undeclared);
+        assert_eq!(build(Vec::new(), requires(parameter)), undeclared);
+    }
+}
+
+#[tokio::test]
+async fn a_required_parameter_is_listed_and_a_call_without_it_does_not_reach_the_tool() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let paint = || {
+        let ran = ran.clone();
+        let mut tool = tool("paint", READS_A_SWARM, move |_| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            Ok(says("painted"))
+        });
+        for name in ["colour", "shade"] {
+            tool.parameters
+                .insert(name.into(), json!({ "type": "string" }));
+        }
+        tool.required = vec!["colour".into(), "colour".into()];
+        tool
+    };
+    let product = Product::with(vec![paint()], |_| vec![paint()]).await;
+    let (token, _) = product.seeded(main(), "apples").await;
+    for (path, required) in [
+        ("/mcp", json!(["colour"])),
+        ("/mcp-admin", json!(["swarm", "colour"])),
+    ] {
+        let tools = product.tools(path).await;
+        let listed = tools.iter().find(|tool| tool["name"] == "paint");
+        let schema = &listed.expect("listed")["inputSchema"];
+        assert_eq!(schema["required"], required, "{path}");
+
+        let mut arguments = match path {
+            "/mcp" => json!({ "token": token, "shade": "dark" }),
+            _ => json!({ "swarm": "sw_main", "shade": "dark" }),
+        };
+        let before = ran.load(Ordering::Relaxed);
+        let reply = product.call(path, "paint", arguments.clone()).await;
+        assert!(reply.refused("invalid_argument").contains("`colour`"));
+        assert_eq!(ran.load(Ordering::Relaxed), before, "{path}: it ran");
+
+        arguments["colour"] = json!("red");
+        let reply = product.call(path, "paint", arguments).await;
+        assert_eq!(reply.text(), "painted");
+    }
 }
 
 // ---- Wording ----
@@ -1045,6 +1109,35 @@ async fn a_message_sent_after_access_ended_is_not_given_to_a_wait() {
     };
     let (reply, ()) = tokio::join!(product.agent("wait_for_messages", wait), late);
     reply.challenged(AGENT_METADATA);
+}
+
+/// The credential stays good and in the same swarm, but acts for another
+/// avatar by the time the wait has its message.
+#[tokio::test]
+async fn a_wait_whose_credential_comes_to_act_for_another_avatar_gives_it_nothing() {
+    let product = Product::new().await;
+    let (token, channel) = product.seeded(main(), "apples").await;
+    let rules = product.rules.clone();
+    let someone = rules.register().await.expect("another avatar").token;
+    let wait = json!({ "token": token, "after_id": 1, "timeout_s": 5 });
+    let late = async {
+        while product.access.asked.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let sender = rules.authenticate(Some(&someone)).await.expect("itself");
+        product
+            .access
+            .change(|grant| grant.agent_is = Some(someone.clone()));
+        Channels::join_channel(&rules, &sender, channel.clone())
+            .await
+            .expect("joined");
+        Messages::send(&rules, &sender, channel, "secret".into())
+            .await
+            .expect("sent");
+    };
+    let (reply, ()) = tokio::join!(product.agent("wait_for_messages", wait), late);
+    assert_eq!(reply.challenge, None);
+    assert!(!reply.refused("unauthenticated").contains("secret"));
 }
 
 #[tokio::test]
