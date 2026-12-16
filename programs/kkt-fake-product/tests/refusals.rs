@@ -4,11 +4,10 @@
 //! gets nothing on `/mcp` or the web page.
 //!
 //! Also one thing the inventory's markers cannot see, because no foreign
-//! text appears in it: a handle another swarm holds is refused as taken.
-//! That is known and kept: handles are unique per org, and one org holds
-//! every swarm, so the refusal says the handle exists in some swarm of the
-//! org, and nothing more. Server-wide message IDs are the same: their gaps
-//! count other swarms' messages.
+//! text appears in it: a handle another swarm of the same org holds is
+//! refused as taken. That is known and kept: handles are unique in an org, so
+//! the refusal says the handle exists in some swarm of the org, and nothing
+//! more. In another org the handle is free.
 
 #[expect(
     dead_code,
@@ -17,7 +16,7 @@
 mod client;
 
 use client::Client;
-use kkt_fake_product::{Bearers, Product, main, other};
+use kkt_fake_product::{Bearers, Product, main, other, second};
 use reqwest::StatusCode;
 use serde_json::json;
 
@@ -106,7 +105,7 @@ async fn an_unknown_bearer_gets_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_handle_taken_in_the_other_swarm_is_taken_and_nothing_more() {
+async fn a_handle_taken_in_the_org_is_taken_and_free_in_another_org() {
     let product = Product::start(
         memory(),
         system_clock(),
@@ -123,23 +122,35 @@ async fn a_handle_taken_in_the_other_swarm_is_taken_and_nothing_more() {
         )
         .await;
     assert!(!first.is_error, "{}", first.text);
-    let second = client
+    // Whatever its case, and with nothing of who has it.
+    let token = first.json()["token"].as_str().expect("a token").to_string();
+    for handle in ["pick-me", "Pick-Me"] {
+        let taken = client
+            .tool(
+                Bearers::agents(&second()),
+                "register",
+                json!({ "handle": handle, "format": "json" }),
+            )
+            .await;
+        assert!(taken.is_error, "{}", taken.text);
+        assert!(taken.text.contains("handle_taken"), "{}", taken.text);
+        for word in [main().as_str(), &token] {
+            assert!(!taken.raw.contains(word), "{}", taken.raw);
+        }
+    }
+    let elsewhere = client
         .tool(
             Bearers::agents(&other()),
             "register",
             json!({ "handle": "pick-me", "format": "json" }),
         )
         .await;
-    assert!(second.is_error, "{}", second.text);
-    assert!(second.text.contains("handle_taken"), "{}", second.text);
-    let token = first.json()["token"].as_str().expect("a token").to_string();
-    for word in [main().as_str(), &token] {
-        assert!(!second.raw.contains(word), "{}", second.raw);
-    }
+    assert!(!elsewhere.is_error, "{}", elsewhere.text);
+    assert_eq!(elsewhere.json()["handle"], "pick-me");
     // An unused handle there is free, as anywhere.
     let third = client
         .tool(
-            Bearers::agents(&other()),
+            Bearers::agents(&second()),
             "register",
             json!({ "handle": "pick-me-too", "format": "json" }),
         )

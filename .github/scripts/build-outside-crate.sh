@@ -3,7 +3,10 @@
 # shared crates (kkt-api-agent, kkt-rules, kkt-server and kkt-listen)
 # the way kkt-pro will: by git, at one commit. It fails when a shared crate
 # cannot be used from outside the workspace, for example when it reaches a
-# file or a setting that only exists inside it.
+# file or a setting that only exists inside it, and when a contract breaks
+# code written against an earlier release in a way outside-kkt/ beside this
+# script does not say: unchanged.rs must compile as it did with 1.1.0, and
+# required.rs holds every method an implementation has had to add since.
 #
 # Usage: build-outside-crate.sh <repository URL> <commit> <empty folder>
 #
@@ -18,6 +21,7 @@ fi
 url=$1
 rev=$2
 dir=$3
+code=$(cd "$(dirname "$0")" && pwd -P)/outside-kkt
 root=$(dirname "$(cargo locate-project --workspace --message-format plain)")
 
 mkdir -p "$dir/src"
@@ -50,7 +54,14 @@ kkt-rules = { git = "$url", rev = "$rev" }
 kkt-server = { git = "$url", rev = "$rev" }
 # Binding an address and serving the router kkt-server builds.
 kkt-listen = { git = "$url", rev = "$rev" }
+# The contracts a product implements, for outside-kkt/.
+kkt-admission = { git = "$url", rev = "$rev" }
+kkt-api-operator = { git = "$url", rev = "$rev" }
+kkt-db = { git = "$url", rev = "$rev" }
+kkt-identity = { git = "$url", rev = "$rev" }
+kkt-web = { git = "$url", rev = "$rev" }
 TOML
+cp "$code/unchanged.rs" "$code/required.rs" "$dir/src/"
 cat > "$dir/src/lib.rs" <<'RUST'
 //! Uses kashkeshet's shared crates from outside its workspace.
 
@@ -58,6 +69,8 @@ use kkt_api_agent::SwarmId;
 use kkt_rules::Rules;
 use kkt_server::Parts;
 
+pub mod required;
+pub mod unchanged;
 
 /// `rules` acting in the swarm named `id`.
 pub fn in_swarm(rules: &Rules, id: &str) -> Rules {

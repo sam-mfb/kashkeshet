@@ -1,8 +1,10 @@
-//! The inventory, over HTTP: two swarms seeded with words that name them,
-//! then everything each swarm's callers can read, read as them. No
+//! The inventory, over HTTP: two orgs' three swarms seeded with words that
+//! name them, then everything each swarm's callers can read, read as them. No
 //! complete result, in text or JSON, at any page size, may carry anything
-//! of the other swarm: its words, handles, channel IDs, tokens or recovery
-//! codes. Each read is also checked to show the reader's own swarm, so a
+//! of another swarm: its words, handles, channel IDs, tokens or recovery
+//! codes; nor of another org: its lanes' text or its announcement. The two
+//! orgs have avatars of the same handles and a lane of the same name, so a
+//! read that finds either by name alone finds the wrong one. Each read is also checked to show the reader's own swarm, so a
 //! read that shows nothing at all does not pass for one that hides well.
 //!
 //! What is read (roadmap section 5, in core form):
@@ -22,9 +24,9 @@
 //! Markers catch foreign text, not foreign numbers: a count, an order or a
 //! page boundary that the other swarm changes carries no marker. So the
 //! same reads are also made twice, over a fixed clock and seeded entropy,
-//! once with the other swarm empty and once beside it, and must be the
+//! once with the other swarms empty and once beside them, and must be the
 //! same byte for byte
-//! (`each_swarm_reads_the_same_whether_or_not_the_other_is_there`).
+//! (`each_swarm_reads_the_same_whether_or_not_the_others_are_there`).
 
 #[expect(
     dead_code,
@@ -36,7 +38,7 @@ use client::{Answer, Client, Event};
 use kkt_api_agent::SwarmId;
 use kkt_clock::Clock;
 use kkt_clock_system::SystemClock;
-use kkt_fake_product::{Bearers, Product, main, other};
+use kkt_fake_product::{Bearers, Product, Settings, main, org_of, other, second};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,7 +52,31 @@ struct Avatar {
     recovery_code: String,
 }
 
+/// The lane both orgs have, with its org's own word in its text.
+const LANE: &str = "review";
+
+/// The word in everything `swarm`'s org shares: its lane's text. Each
+/// swarm of the org may see it, and no other org's.
+fn org_word(swarm: &SwarmId) -> &'static str {
+    if org_of(swarm) == org_of(&main()) {
+        "firstorg"
+    } else {
+        "lastorg"
+    }
+}
+
+/// The handles `swarm`'s avatars propose: the same in `sw_main` and
+/// `sw_other`, which are in different orgs.
+fn handles(swarm: &SwarmId) -> [&'static str; 4] {
+    if *swarm == second() {
+        ["swift-badger", "soft-anchovy", "old-wren", "keen-marten"]
+    } else {
+        ["amber-falcon", "brave-otter", "calm-heron", "quiet-lynx"]
+    }
+}
+
 /// What a swarm was seeded with.
+#[derive(Clone)]
 struct Seeded {
     swarm: SwarmId,
     /// The word in everything written in this swarm, and nowhere else.
@@ -63,6 +89,8 @@ struct Seeded {
     channels: Vec<String>,
     /// Every message sent in it.
     messages: Vec<i64>,
+    /// What names it but is also the reader's, so is no sign of it.
+    shared: Vec<String>,
 }
 
 impl Seeded {
@@ -83,7 +111,30 @@ impl Seeded {
             markers.push(agent.recovery_code.clone());
         }
         markers.extend(self.channels.iter().cloned());
+        markers.push(org_word(&self.swarm).to_string());
+        markers.retain(|marker| !self.shared.contains(marker));
         markers
+    }
+
+    /// This swarm as `reader` must not see it: a handle both have, and the
+    /// word of an org both are in, are the reader's own.
+    fn hidden_from(&self, reader: &Seeded) -> Seeded {
+        let own = reader.markers();
+        Seeded {
+            shared: self
+                .markers()
+                .into_iter()
+                .filter(|m| own.contains(m))
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    /// Its avatars whose handles are no one's in the reader's swarm.
+    fn only_here(&self) -> impl Iterator<Item = &Avatar> {
+        self.agents
+            .iter()
+            .filter(|agent| !self.shared.contains(&agent.handle))
     }
 
     /// Fails if `text`, shown to the other swarm at `place`, names this
@@ -144,13 +195,21 @@ async fn ok(client: &Client, bearer: &str, tool: &str, arguments: Value) -> Valu
 /// Seeds `swarm` over HTTP, as its agents and its operator.
 async fn seed(client: &Client, swarm: SwarmId, tag: &'static str) -> Seeded {
     let bearer = Bearers::agents(&swarm);
+    // The org's lane, unless another of its swarms made it.
+    let admin = Bearers::admin(&swarm);
+    let made = client
+        .admin(admin, "get_lane", json!({ "lane": LANE }))
+        .await;
+    if made.is_error {
+        let word = org_word(&swarm);
+        let lane = json!({ "lane": LANE, "description": format!("{word}-about"), "text": format!("{word}-text") });
+        let saved = client.admin(admin, "set_lane", lane).await;
+        assert!(!saved.is_error, "{}", saved.text);
+    }
     let mut agents = Vec::new();
-    for _ in 0..4 {
-        agents.push(avatar(
-            &client
-                .tool(bearer, "register", json!({ "format": "json" }))
-                .await,
-        ));
+    for handle in handles(&swarm) {
+        let new = json!({ "handle": handle, "lane": LANE, "format": "json" });
+        agents.push(avatar(&client.tool(bearer, "register", new).await));
     }
     let [a0, a1, a2, a3] = [0, 1, 2, 3].map(|i| agents[i].clone());
     for (agent, what) in [(&a0, "desc-0"), (&a2, "desc-2"), (&a3, "desc-3")] {
@@ -260,6 +319,7 @@ async fn seed(client: &Client, swarm: SwarmId, tag: &'static str) -> Seeded {
         agents,
         channels,
         messages,
+        shared: Vec::new(),
     }
 }
 
@@ -352,6 +412,20 @@ async fn agent_reads(client: &Client, reader: &Seeded, foreign: &Seeded) -> Stri
     r.pages("list_channels", json!({ "member_only": true }))
         .await;
     r.pages("list_agents", json!({})).await;
+    r.both("list_agents", json!({ "lane": LANE }), &[]).await;
+    r.both("take_lane", json!({ "lane": LANE }), &[]).await;
+    // Needs no avatar: the bearer says which org.
+    for format in ["text", "json"] {
+        let listed = client
+            .tool(reader.bearer(), "list_lanes", json!({ "format": format }))
+            .await;
+        assert!(
+            listed.text.contains(org_word(&reader.swarm)),
+            "{}",
+            listed.text
+        );
+        r.check("list_lanes", &listed, &[]);
+    }
     r.both("list_agents", json!({ "query": "desc" }), &[]).await;
     r.both("list_channels", json!({ "query": "sharedword" }), &[])
         .await;
@@ -453,7 +527,7 @@ async fn agent_reads(client: &Client, reader: &Seeded, foreign: &Seeded) -> Stri
         )
         .await;
     }
-    for agent in &foreign.agents {
+    for agent in foreign.only_here() {
         let asked = [agent.handle.as_str()];
         // Neither a filter nor a member: nothing to find.
         let filtered = r
@@ -515,6 +589,7 @@ async fn web_reads(client: &Client, cookie: &str, reader: &Seeded, foreign: &See
         "/stale-agents?hours=1".to_string(),
         "/history".to_string(),
         "/lanes".to_string(),
+        format!("/lanes/{LANE}"),
         "/announcement".to_string(),
     ];
     for channel in &reader.channels {
@@ -542,7 +617,7 @@ async fn web_reads(client: &Client, cookie: &str, reader: &Seeded, foreign: &See
             channel,
         ));
     }
-    for agent in &foreign.agents {
+    for agent in foreign.only_here() {
         missing.push((format!("/agents/{}", agent.handle), &agent.handle));
     }
     for (path, asked) in &missing {
@@ -573,6 +648,9 @@ async fn admin_reads(client: &Client, reader: &Seeded, foreign: &Seeded) -> Stri
         check(tool, json!({}), &[], true).await;
         check(tool, json!({ "limit": 1 }), &[], true).await;
     }
+    check("list_agents", json!({ "lane": LANE }), &[], true).await;
+    check("list_lanes", json!({}), &[], true).await;
+    check("get_lane", json!({ "lane": LANE }), &[], true).await;
     check("activity", json!({ "after_id": 0 }), &[], true).await;
     check("new_messages", json!({ "after_id": 0 }), &[], true).await;
     check(
@@ -625,7 +703,7 @@ async fn admin_reads(client: &Client, reader: &Seeded, foreign: &Seeded) -> Stri
             check(tool, json!({ "channel_id": channel }), &[channel], false).await;
         }
     }
-    for agent in &foreign.agents {
+    for agent in foreign.only_here() {
         let asked = [agent.handle.as_str()];
         check(
             "get_agent",
@@ -669,24 +747,19 @@ fn assert_shows_own(place: &str, seen: &str, own: &Seeded, channels: usize, agen
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn nothing_of_one_swarm_reaches_the_other() {
-    let product = Product::start(
-        memory(),
-        system_clock(),
-        os_entropy(),
-        kkt_fake_product::Settings::DEFAULT,
-    )
-    .await;
+async fn nothing_of_one_swarm_reaches_another() {
+    let product = Product::start(memory(), system_clock(), os_entropy(), settings()).await;
     let client = Client::new(&product);
 
     // Each swarm's operator watches the live feed from the start.
     let mut feeds = Vec::new();
-    for swarm in [main(), other()] {
+    for swarm in [main(), second(), other()] {
         let cookie = client.sign_in(Bearers::operator(&swarm)).await;
         feeds.push(client.events(&cookie).await);
     }
     let seeded = [
         seed(&client, main(), "mainx").await,
+        seed(&client, second(), "secondx").await,
         seed(&client, other(), "otherx").await,
     ];
 
@@ -752,7 +825,8 @@ async fn nothing_of_one_swarm_reaches_the_other() {
         assert!(listening, "{} shows its own wait", s.swarm.as_str());
     }
 
-    for (reader, foreign) in [(&seeded[0], &seeded[1]), (&seeded[1], &seeded[0])] {
+    for (reader, foreign) in readers(&seeded) {
+        let foreign = &foreign;
         let place = format!("{}'s agent tools", reader.swarm.as_str());
         let seen = agent_reads(&client, reader, foreign).await;
         assert_shows_own(&place, &seen, reader, 3, &[0, 1, 3]);
@@ -787,12 +861,9 @@ async fn nothing_of_one_swarm_reaches_the_other() {
             "{}",
             answer.text
         );
-        let foreign = if s.swarm == main() {
-            &seeded[1]
-        } else {
-            &seeded[0]
-        };
-        foreign.assert_absent("a wait", &answer.raw, &[]);
+        for foreign in others(&seeded, s) {
+            foreign.assert_absent("a wait", &answer.raw, &[]);
+        }
         assert!(sent["message_id"].is_i64());
     }
 
@@ -805,24 +876,43 @@ async fn nothing_of_one_swarm_reaches_the_other() {
             json!({ "token": s.owner().token, "channel_id": s.channels[0], "body": body(s.tag, "last"), "format": "json" }),
         )
         .await;
-        let foreign = if s.swarm == main() {
-            &seeded[1]
-        } else {
-            &seeded[0]
-        };
+        let foreign = others(&seeded, s);
         let place = format!("{}'s live feed", s.swarm.as_str());
         let events = feed
             .until(&body(s.tag, "last"), |e| {
-                foreign.assert_absent(&place, &format!("{}: {}", e.name, e.data), &[])
+                for foreign in &foreign {
+                    foreign.assert_absent(&place, &format!("{}: {}", e.name, e.data), &[]);
+                }
             })
             .await;
-        assert_feed(s, foreign, &events);
+        assert_feed(s, &foreign, &events);
     }
 }
 
-/// Fails if `events`, `own`'s live feed, names `foreign`, or lacks any kind
+/// Every swarm but `reader`'s, as it must not see them.
+fn others(seeded: &[Seeded], reader: &Seeded) -> Vec<Seeded> {
+    seeded
+        .iter()
+        .filter(|foreign| foreign.swarm != reader.swarm)
+        .map(|foreign| foreign.hidden_from(reader))
+        .collect()
+}
+
+/// Each swarm, with each other one as it must not see it.
+fn readers(seeded: &[Seeded]) -> Vec<(&Seeded, Seeded)> {
+    seeded
+        .iter()
+        .flat_map(|reader| {
+            others(seeded, reader)
+                .into_iter()
+                .map(move |foreign| (reader, foreign))
+        })
+        .collect()
+}
+
+/// Fails if `events`, `own`'s live feed, names one of `foreign`, or lacks any kind
 /// of event `own` made.
-fn assert_feed(own: &Seeded, foreign: &Seeded, events: &[Event]) {
+fn assert_feed(own: &Seeded, foreign: &[Seeded], events: &[Event]) {
     let place = format!("{}'s live feed", own.swarm.as_str());
     let names: BTreeSet<&str> = events.iter().map(|e| e.name.as_str()).collect();
     for name in [
@@ -844,8 +934,21 @@ fn assert_feed(own: &Seeded, foreign: &Seeded, events: &[Event]) {
         .iter()
         .map(|e| format!("{}: {}\n", e.name, e.data))
         .collect();
-    foreign.assert_absent(&place, &all, &[]);
+    for foreign in foreign {
+        foreign.assert_absent(&place, &all, &[]);
+    }
     assert_shows_own(&place, &all, own, 3, &[0, 1, 2, 3]);
+}
+
+/// The defaults, with room for every swarm's avatars to register at once.
+fn settings() -> Settings {
+    Settings {
+        rules: kkt_rules::Settings {
+            registrations_per_minute: 1_000,
+            ..kkt_rules::Settings::DEFAULT
+        },
+        ..Settings::DEFAULT
+    }
 }
 
 /// A new database in memory, with the core's tables.
@@ -879,29 +982,35 @@ async fn transcript(client: &Client, cookie: &str, reader: &Seeded, foreign: &Se
 }
 
 /// A product with a fixed clock and seeded entropy, in which `reader` is
-/// seeded first, then, if `foreign` is given, the other swarm. Returns the
-/// reader's transcript and what the other swarm was seeded with.
+/// seeded first, then the swarms of `foreign`. Returns what the reader reads,
+/// asking for each of `foreign`, or of `probes` when it is empty, and what
+/// `foreign` was seeded with.
 async fn run(
-    reader: (SwarmId, &'static str),
-    foreign: Option<(SwarmId, &'static str)>,
-    probes: Option<&Seeded>,
-) -> (String, Option<Seeded>) {
+    reader: &(SwarmId, &'static str),
+    foreign: &[(SwarmId, &'static str)],
+    probes: &[Seeded],
+) -> (String, Vec<Seeded>) {
     let product = Product::start(
         memory(),
         fixed_clock(),
         std::sync::Arc::new(kkt_entropy::SeededEntropy::new(42)),
-        kkt_fake_product::Settings::DEFAULT,
+        settings(),
     )
     .await;
     let client = Client::new(&product);
-    let own = seed(&client, reader.0, reader.1).await;
+    let own = seed(&client, reader.0.clone(), reader.1).await;
     let cookie = client.sign_in(Bearers::operator(&own.swarm)).await;
-    let theirs = match foreign {
-        Some((swarm, tag)) => Some(seed(&client, swarm, tag).await),
-        None => None,
-    };
-    let asked = theirs.as_ref().or(probes).expect("names to ask for");
-    let seen = transcript(&client, &cookie, &own, asked).await;
+    let mut theirs = Vec::new();
+    for (swarm, tag) in foreign {
+        let seeded = seed(&client, swarm.clone(), tag).await;
+        theirs.push(seeded.hidden_from(&own));
+    }
+    let asked = if theirs.is_empty() { probes } else { &theirs };
+    assert!(!asked.is_empty(), "names to ask for");
+    let mut seen = String::new();
+    for foreign in asked {
+        seen += &transcript(&client, &cookie, &own, foreign).await;
+    }
     (seen, theirs)
 }
 
@@ -917,7 +1026,7 @@ fn assert_same(reader: &str, alone: &str, beside: &str) {
         .position(|(x, y)| x != y)
         .unwrap_or(a.len().min(b.len()));
     panic!(
-        "{reader} reads differently beside the other swarm, at line {at}:\n\
+        "{reader} reads differently beside the other swarms, at line {at}:\n\
          alone:  {}\nbeside: {}",
         a.get(at).unwrap_or(&"(end)"),
         b.get(at).unwrap_or(&"(end)"),
@@ -926,22 +1035,23 @@ fn assert_same(reader: &str, alone: &str, beside: &str) {
 
 /// The markers above see foreign text; this sees everything else. Each
 /// swarm's reads are made twice, by the same steps over a fixed clock and
-/// seeded entropy: once with the other swarm empty, once after the other
-/// swarm was seeded. Every answer and page must be the same, byte for
-/// byte, so no count, order, page boundary or ID that the other swarm
-/// could change reaches the reader. The reader's swarm is seeded first in
-/// both runs, so its message IDs are the same in both, and it sends nothing
-/// after the other swarm is seeded: the plan's known crossings (a taken
-/// handle, gaps in message IDs) are not what is compared here.
+/// seeded entropy: once with the other swarms empty, once after they were
+/// seeded. Every answer and page must be the same, byte for byte, so no
+/// count, order, page boundary or ID that another swarm could change reaches
+/// the reader. The reader's swarm is seeded first in both runs, so it draws
+/// the same random values in both. What one swarm may know of another of its
+/// org, a taken handle, is not what is compared here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn each_swarm_reads_the_same_whether_or_not_the_other_is_there() {
-    for (reader, foreign) in [
-        ((main(), "mainx"), (other(), "otherx")),
-        ((other(), "otherx"), (main(), "mainx")),
-    ] {
-        let name = reader.0.as_str().to_string();
-        let (beside, theirs) = run(reader.clone(), Some(foreign), None).await;
-        let (alone, _) = run(reader, None, theirs.as_ref()).await;
-        assert_same(&name, &alone, &beside);
+async fn each_swarm_reads_the_same_whether_or_not_the_others_are_there() {
+    let swarms = [
+        (main(), "mainx"),
+        (second(), "secondx"),
+        (other(), "otherx"),
+    ];
+    for reader in &swarms {
+        let foreign: Vec<_> = swarms.iter().filter(|s| *s != reader).cloned().collect();
+        let (beside, theirs) = run(reader, &foreign, &[]).await;
+        let (alone, _) = run(reader, &[], &theirs).await;
+        assert_same(reader.0.as_str(), &alone, &beside);
     }
 }

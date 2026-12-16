@@ -797,9 +797,13 @@ async fn message_times_since_finds_every_message_in_the_window() {
 }
 
 #[tokio::test]
-async fn two_swarms_stay_apart() {
-    if let Err(leak) = testing::swarms_stay_apart_in(&memory()).await {
-        panic!("{leak}");
+async fn two_swarms_and_two_orgs_stay_apart() {
+    let plain = kkt_db::testing::MemoryPlace::new();
+    let plain = plain.open_plans(&[plan()]).expect("the core's tables");
+    for db in [memory(), Db::new(plain)] {
+        if let Err(leak) = testing::swarms_stay_apart_in(&db).await {
+            panic!("{leak}");
+        }
     }
 }
 
