@@ -1,0 +1,757 @@
+//! Version 3 on a database at version 2 that holds rows of every sort, on
+//! both of kkt-db's databases in memory: what each row becomes, what the
+//! new tables refuse, and that a copy that goes wrong is caught and leaves
+//! the database as it was.
+
+use super::super::schema::{plan, schema};
+use super::*;
+use kkt_api_agent::{OrgId, UserId};
+use kkt_db::testing::{CheckedPlace, FastPlace, MemoryPlace};
+use kkt_db::{
+    Backend, BackendExt, ConstraintKind, Delete, Migration, Plan, Schema, Update, Upgrade,
+};
+
+const T: &str = "2026-10-23T14:00:00Z";
+
+/// A fresh place on each database.
+fn places() -> Vec<Box<dyn CheckedPlace>> {
+    vec![
+        Box::new(FastPlace::new().expect("a fast database")),
+        Box::new(MemoryPlace::new()),
+    ]
+}
+
+macro_rules! row {
+    ($table:literal, $($column:ident = $value:expr),* $(,)?) => {
+        Insert::new($table)$(.value(stringify!($column), $value))*
+    };
+}
+
+async fn write(db: &dyn Backend, rows: Vec<Insert>) -> Result<(), DbError> {
+    BackendExt::write(db, move |c| {
+        for row in &rows {
+            c.insert(row)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Every row of `tables`, with every column, by primary key.
+async fn rows(db: &dyn Backend, schema: &Schema, table: &'static str) -> Vec<Row> {
+    let table = schema.table(table).expect("the table").clone();
+    BackendExt::read(db, move |c| {
+        let columns: Vec<_> = table.columns.iter().map(|c| c.name).collect();
+        let mut select = Select::columns(table.name, &columns);
+        for name in &table.primary_key {
+            select = select.order(Sort::asc(col(name)));
+        }
+        c.select(&select)
+    })
+    .await
+    .expect("rows")
+}
+
+/// These columns of every row of `table`, ordered by the first.
+async fn read(
+    db: &dyn Backend,
+    table: &'static str,
+    columns: &'static [&'static str],
+) -> Vec<Vec<Value>> {
+    BackendExt::read(db, move |c| {
+        c.select(&Select::columns(table, columns).order(Sort::asc(col(columns[0]))))
+    })
+    .await
+    .expect("rows")
+    .into_iter()
+    .map(Row::into_values)
+    .collect()
+}
+
+macro_rules! values {
+    ($([$($value:expr),* $(,)?]),* $(,)?) => {
+        vec![$(vec![$(Value::from($value)),*]),*]
+    };
+}
+
+const NONE: Option<i64> = None;
+
+/// A database at version 2 with rows of every sort. `zoe` is older than
+/// `amy`, so the order of IDs is not that of names. The newest message (6)
+/// and the newest membership (4) have been deleted.
+async fn populated(place: &dyn CheckedPlace) -> std::sync::Arc<dyn Backend> {
+    let db = place.open(&[schema()]).expect("version 2");
+    let run = || {
+        row!(
+            "server_runs",
+            started_at = T,
+            version = "1.1.0",
+            git_commit = "abc",
+            settings = "",
+            instructions_sha256 = "00",
+        )
+    };
+    let version = |lane: &str, version: i64, text: &str| {
+        row!(
+            "lane_versions",
+            lane = lane,
+            version = version,
+            description = "d",
+            text = text,
+            saved_at = T,
+            run_id = 1,
+            source_folder = "lanes",
+        )
+    };
+    let member = |channel: &str, agent: &str| {
+        row!(
+            "memberships",
+            channel_id = channel,
+            agent = agent,
+            joined_at = T
+        )
+    };
+    let message = |channel: &str, agent: &str, body: &str| {
+        row!(
+            "messages",
+            channel_id = channel,
+            agent = agent,
+            body = body,
+            created_at = T,
+            run_id = 2,
+        )
+    };
+    let entry = |agent: &str, name: &str, run: Option<i64>| {
+        row!(
+            "memory_entries",
+            agent = agent,
+            name = name,
+            text = "kept",
+            saved_at = T,
+            run_id = run,
+        )
+    };
+    write(
+        &*db,
+        vec![
+            run(),
+            run(),
+            row!("lanes", name = "review", created_at = T, run_id = 1),
+            row!(
+                "lanes",
+                name = "build",
+                created_at = T,
+                run_id = 1,
+                retired_at = T,
+                retired_by_admin = "admin-sentinel",
+                retired_run_id = 2,
+            ),
+            version("review", 1, "first"),
+            version("review", 2, "second"),
+            version("build", 1, "only"),
+            row!(
+                "agents",
+                name = "zoe",
+                token_hash = vec![1u8],
+                created_at = "2026-01-01T00:00:00Z",
+                lane = "review",
+                lane_version = 1,
+                lane_taken_at = T,
+                lane_run_id = 1,
+            ),
+            row!(
+                "agents",
+                name = "amy",
+                token_hash = vec![2u8],
+                recovery_hash = vec![3u8],
+                created_at = T,
+                last_seen = T,
+                run_id = 1,
+                revoked_at = T,
+                description = "reviews",
+                hidden = true,
+                client_name = "a client",
+                client_version = "1",
+                client_recorded_at = T,
+                client_run_id = 2,
+            ),
+            row!(
+                "channels",
+                id = "ch_a",
+                name = "room",
+                purpose = "work",
+                is_open = true,
+                created_by = "zoe",
+                created_at = T,
+                note = "read me",
+                note_edited_by = "amy",
+                note_edited_at = T,
+                note_run_id = 2,
+                owner = "zoe",
+                run_id = 1,
+            ),
+            row!(
+                "channels",
+                id = "ch_b",
+                name = "room",
+                is_open = false,
+                created_by = OPERATOR,
+                created_at = T,
+                hidden = true,
+            ),
+            member("ch_b", "amy"),
+            member("ch_a", "zoe"),
+            member("ch_a", "amy"),
+            member("ch_b", "zoe"),
+            message("ch_a", "zoe", "green lamp"),
+            message("ch_b", "amy", "blue lamp"),
+            message("ch_a", OPERATOR, "from the operator"),
+            message("ch_a", "amy", "deleted"),
+            message("ch_a", "amy", "red lamp"),
+            message("ch_b", "zoe", "deleted"),
+            entry("zoe", "handoff", Some(2)),
+            entry("amy", "handoff", None),
+            entry("amy", "ideas", Some(1)),
+        ],
+    )
+    .await
+    .expect("seed");
+    BackendExt::write(&*db, |c| {
+        let gone = vec![4.into(), 6.into()];
+        c.delete(&Delete::new("messages", Condition::OneOf(col("id"), gone)))?;
+        let last = Condition::Eq(col("seq"), 4.into());
+        c.delete(&Delete::new("memberships", last)).map(drop)
+    })
+    .await
+    .map_err(|e: DbError| e)
+    .expect("deletes");
+    db
+}
+
+fn to_version_3(from: u32) -> Vec<Upgrade> {
+    vec![Upgrade {
+        set: "core",
+        from,
+        to: 3,
+    }]
+}
+
+#[test]
+fn the_migrations_ids_are_the_shared_crates() {
+    assert_eq!(MAIN_ORG, OrgId::main().as_str());
+    assert_eq!(MAIN_USER, UserId::main().as_str());
+}
+
+#[tokio::test]
+async fn every_row_moves_to_the_main_org_and_keeps_its_values() {
+    for place in places() {
+        populated(&*place).await;
+        assert_eq!(place.migrate_plans(&[plan()]).unwrap(), to_version_3(2));
+        assert_eq!(place.pending_plans(&[plan()]).unwrap(), []);
+        let db = place.open_plans(&[plan()]).unwrap();
+
+        assert_eq!(
+            read(&*db, "swarms", &["id", "org", "run_id"]).await,
+            values![["sw_main", "org_main", 0]]
+        );
+        assert_eq!(
+            read(
+                &*db,
+                "lanes_v2",
+                &[
+                    "id",
+                    "org",
+                    "name",
+                    "retired_at",
+                    "retired_by_admin",
+                    "retired_run_id"
+                ]
+            )
+            .await,
+            values![
+                [1, "org_main", "build", T, "admin-sentinel", 2],
+                [2, "org_main", "review", NONE, NONE, NONE],
+            ]
+        );
+        let versions = read(&*db, "lane_versions_v2", &["text", "lane_id", "version"]).await;
+        assert_eq!(
+            versions,
+            values![["first", 2, 1], ["only", 1, 1], ["second", 2, 2]]
+        );
+        assert_eq!(
+            read(
+                &*db,
+                "agents_v2",
+                &[
+                    "id",
+                    "org",
+                    "swarm",
+                    "owner",
+                    "name",
+                    "token_hash",
+                    "recovery_hash",
+                    "hidden",
+                    "description",
+                    "client_run_id",
+                    "lane_id",
+                    "lane_version",
+                ]
+            )
+            .await,
+            values![
+                [
+                    1,
+                    "org_main",
+                    "sw_main",
+                    "user_main",
+                    "zoe",
+                    vec![1u8],
+                    NONE,
+                    false,
+                    NONE,
+                    NONE,
+                    2,
+                    1
+                ],
+                [
+                    2,
+                    "org_main",
+                    "sw_main",
+                    "user_main",
+                    "amy",
+                    vec![2u8],
+                    vec![3u8],
+                    true,
+                    "reviews",
+                    2,
+                    NONE,
+                    NONE
+                ],
+            ]
+        );
+        assert_eq!(
+            read(
+                &*db,
+                "channels_v2",
+                &[
+                    "id",
+                    "org",
+                    "swarm",
+                    "is_open",
+                    "hidden",
+                    "note",
+                    "created_by",
+                    "note_edited_by",
+                    "owner",
+                ]
+            )
+            .await,
+            values![
+                [
+                    "ch_a", "org_main", "sw_main", true, false, "read me", 1, 2, 1
+                ],
+                [
+                    "ch_b", "org_main", "sw_main", false, true, "", NONE, NONE, NONE
+                ],
+            ]
+        );
+        assert_eq!(
+            read(&*db, "memberships_v2", &["seq", "channel_id", "agent_id"]).await,
+            values![[1, "ch_b", 2], [2, "ch_a", 1], [3, "ch_a", 2]]
+        );
+        assert_eq!(
+            read(
+                &*db,
+                "messages_v2",
+                &[
+                    "id",
+                    "number",
+                    "org",
+                    "swarm",
+                    "channel_id",
+                    "agent_id",
+                    "body"
+                ]
+            )
+            .await,
+            values![
+                [1, 1, "org_main", "sw_main", "ch_a", 1, "green lamp"],
+                [2, 2, "org_main", "sw_main", "ch_b", 2, "blue lamp"],
+                [
+                    3,
+                    3,
+                    "org_main",
+                    "sw_main",
+                    "ch_a",
+                    NONE,
+                    "from the operator"
+                ],
+                [5, 5, "org_main", "sw_main", "ch_a", 2, "red lamp"],
+            ]
+        );
+        let memory = read(&*db, "memory_entries_v2", &["agent_id", "name", "run_id"]).await;
+        assert_eq!(memory.len(), 3);
+        for entry in values![[1, "handoff", 2], [2, "handoff", NONE], [2, "ideas", 1]] {
+            assert!(memory.contains(&entry), "{entry:?}");
+        }
+        assert_eq!(
+            read(&*db, "id_counters", &["name", "next"]).await,
+            values![["agent", 3], ["lane", 3]]
+        );
+    }
+}
+
+/// The next message's key and number are the same, one past the highest
+/// ever given, though the newest message and membership were deleted.
+#[tokio::test]
+async fn counters_go_on_past_deleted_rows() {
+    for place in places() {
+        populated(&*place).await;
+        place.migrate_plans(&[plan()]).unwrap();
+        let db = place.open_plans(&[plan()]).unwrap();
+        assert_eq!(
+            read(&*db, "message_numbers", &["swarm", "next"]).await,
+            values![["sw_main", 7]]
+        );
+        let (message, membership) = BackendExt::write(&*db, |c| {
+            let message = c.insert(&message("sw_main", "org_main", 7))?;
+            let rejoins = row!(
+                "memberships_v2",
+                channel_id = "ch_b",
+                agent_id = 1,
+                joined_at = T
+            );
+            Ok::<_, DbError>((message, c.insert(&rejoins)?))
+        })
+        .await
+        .unwrap();
+        assert_eq!((message, membership), (Some(7), Some(5)));
+    }
+}
+
+#[tokio::test]
+async fn a_new_or_empty_database_starts_every_count_at_one() {
+    for (place, at_version_2) in places().into_iter().zip([true, false]) {
+        let from = if at_version_2 {
+            place.open(&[schema()]).unwrap();
+            2
+        } else {
+            0
+        };
+        assert_eq!(place.migrate_plans(&[plan()]).unwrap(), to_version_3(from));
+        let db = place.open_plans(&[plan()]).unwrap();
+        assert_eq!(
+            read(&*db, "id_counters", &["name", "next"]).await,
+            values![["agent", 1], ["lane", 1]]
+        );
+        assert_eq!(
+            read(&*db, "message_numbers", &["swarm", "next"]).await,
+            values![["sw_main", 1]]
+        );
+    }
+}
+
+/// More rows than a copy or a check holds at a time.
+#[tokio::test]
+async fn rows_past_the_first_page_move_too() {
+    for place in places() {
+        let db = populated(&*place).await;
+        let more = (0..2 * PAGE).map(|i| {
+            row!(
+                "messages",
+                channel_id = "ch_a",
+                agent = "zoe",
+                body = format!("more {i}"),
+                created_at = T,
+            )
+        });
+        write(&*db, more.collect()).await.unwrap();
+        place.migrate_plans(&[plan()]).unwrap();
+        let db = place.open_plans(&[plan()]).unwrap();
+        let moved = read(&*db, "messages_v2", &["id", "number", "body"]).await;
+        assert_eq!(moved.len(), 4 + 2 * PAGE);
+        let last = 6 + 2 * PAGE as i64;
+        let body = format!("more {}", 2 * PAGE - 1);
+        assert_eq!(moved.last(), values![[last, last, body]].first());
+    }
+}
+
+fn message(swarm: &str, org: &str, number: i64) -> Insert {
+    row!(
+        "messages_v2",
+        channel_id = "ch_a",
+        swarm = swarm,
+        org = org,
+        number = number,
+        body = "new",
+        created_at = T,
+    )
+}
+
+#[tokio::test]
+async fn the_new_tables_refuse_rows_that_mix_orgs() {
+    for place in places() {
+        populated(&*place).await;
+        place.migrate_plans(&[plan()]).unwrap();
+        let db = place.open_plans(&[plan()]).unwrap();
+        let agent = |name: &str, id: i64, org: &str, owner: &str| {
+            row!(
+                "agents_v2",
+                id = id,
+                org = org,
+                swarm = "sw_other",
+                owner = owner,
+                name = name,
+                token_hash = vec![id as u8 + 9],
+                created_at = T,
+            )
+        };
+        let user =
+            |id: &str, org: &str| row!("users", id = id, org = org, created_at = T, run_id = 1);
+        write(
+            &*db,
+            vec![
+                row!("orgs", id = "org_other", created_at = T, run_id = 1),
+                user("user_other", "org_other"),
+                row!(
+                    "swarms",
+                    id = "sw_other",
+                    org = "org_other",
+                    created_at = T,
+                    run_id = 1,
+                ),
+                // Each org has its own handles and lane names.
+                agent("zoe", 3, "org_other", "user_other"),
+                row!(
+                    "lanes_v2",
+                    id = 3,
+                    org = "org_other",
+                    name = "review",
+                    created_at = T,
+                    run_id = 1,
+                ),
+            ],
+        )
+        .await
+        .expect("another org");
+
+        let channel = row!(
+            "channels_v2",
+            id = "ch_c",
+            org = "org_main",
+            swarm = "sw_other",
+            name = "room",
+            is_open = true,
+            created_at = T,
+        );
+        for (what, row, kind) in [
+            (
+                "an avatar outside its swarm's org",
+                agent("new", 4, "org_main", "user_main"),
+                ConstraintKind::Reference,
+            ),
+            (
+                "an owner in another org",
+                agent("new", 4, "org_other", "user_main"),
+                ConstraintKind::Reference,
+            ),
+            (
+                "a channel outside its swarm's org",
+                channel,
+                ConstraintKind::Reference,
+            ),
+            (
+                "a message outside its channel's swarm",
+                message("sw_other", "org_main", 7),
+                ConstraintKind::Reference,
+            ),
+            (
+                "a message outside its channel's org",
+                message("sw_main", "org_other", 7),
+                ConstraintKind::Reference,
+            ),
+            (
+                "a number given twice in a swarm",
+                message("sw_main", "org_main", 5),
+                ConstraintKind::Unique,
+            ),
+        ] {
+            let table = row.table;
+            let before = read(&*db, table, &["id"]).await;
+            match write(&*db, vec![row]).await {
+                Err(DbError::Constraint { kind: found, .. }) if found == kind => {}
+                other => panic!("{what}: {other:?}"),
+            }
+            assert_eq!(read(&*db, table, &["id"]).await, before, "{what}");
+        }
+    }
+}
+
+type Copy = fn(&Connection) -> Result<(), DbError>;
+
+fn set(
+    c: &Connection,
+    table: &'static str,
+    column: &'static str,
+    value: impl Into<Value>,
+) -> Result<(), DbError> {
+    let changed = c.update(&Update::new(table, Condition::True).set(column, value))?;
+    assert!(changed > 0, "the test's own change to {table}");
+    Ok(())
+}
+
+fn lose(
+    c: &Connection,
+    table: &'static str,
+    column: &'static str,
+    value: impl Into<Value>,
+) -> Result<(), DbError> {
+    let lost = c.delete(&Delete::new(
+        table,
+        Condition::Eq(col(column), value.into()),
+    ))?;
+    assert_eq!(lost, 1, "the test's own loss from {table}");
+    Ok(())
+}
+
+/// Each way a copy can go wrong: the old table whose copy it is, the copy,
+/// and what the error must say.
+fn broken_copies() -> Vec<(&'static str, Copy, &'static str)> {
+    vec![
+        (
+            "lanes",
+            |c| copy_lanes(c).and_then(|()| set(c, "lanes_v2", "retired_at", T)),
+            "\"retired_at\"",
+        ),
+        (
+            "lanes",
+            |c| copy_lanes(c).and_then(|()| set(c, "id_counters", "next", 2)),
+            "lanes_v2: the ID counter",
+        ),
+        (
+            "lanes",
+            |c| {
+                c.insert(&row!("orgs", id = "org_x", created_at = T, run_id = 0,))?;
+                copy_lanes(c)
+            },
+            "orgs: not the main org alone",
+        ),
+        (
+            "lane_versions",
+            |_| Ok(()),
+            "lane_versions_v2: rows are missing",
+        ),
+        (
+            "agents",
+            |c| copy_agents(c).and_then(|()| set(c, "agents_v2", "lane_id", 1)),
+            "lane_id",
+        ),
+        (
+            "agents",
+            |c| copy_agents(c).and_then(|()| set(c, "agents_v2", "hidden", false)),
+            "\"hidden\"",
+        ),
+        (
+            "channels",
+            |c| copy_channels(c).and_then(|()| set(c, "channels_v2", "owner", 1)),
+            "owner",
+        ),
+        (
+            "channels",
+            |c| copy_channels(c).and_then(|()| set(c, "channels_v2", "created_by", 1)),
+            "created_by",
+        ),
+        (
+            "memberships",
+            |c| copy_memberships(c).and_then(|()| lose(c, "memberships_v2", "seq", 2)),
+            "memberships_v2: rows are missing",
+        ),
+        (
+            "messages",
+            |c| copy_messages(c).and_then(|()| lose(c, "messages_v2", "id", 5)),
+            "messages_v2: rows are missing",
+        ),
+        (
+            "messages",
+            |c| copy_messages(c).and_then(|()| set(c, "messages_v2", "agent_id", 1)),
+            "agent_id",
+        ),
+        (
+            "messages",
+            |c| copy_messages(c).and_then(|()| set(c, "messages_v2", "body", "other")),
+            "\"body\"",
+        ),
+        (
+            // One past the newest message left: a deleted one's number.
+            "messages",
+            |c| copy_messages(c).and_then(|()| set(c, "message_numbers", "next", 6)),
+            "message_numbers: a swarm's next number",
+        ),
+        (
+            "memory_entries",
+            |c| copy_memory(c).and_then(|()| lose(c, "memory_entries_v2", "name", "ideas")),
+            "memory_entries_v2: rows are missing",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_copy_that_goes_wrong_is_caught_and_changes_nothing() {
+    let before = Schema::latest(&[schema()]).unwrap();
+    for (old, copy, expected) in broken_copies() {
+        for place in places() {
+            let db = populated(&*place).await;
+            let mut was = Vec::new();
+            for table in before.tables() {
+                was.push(rows(&*db, &before, table.name).await);
+            }
+
+            let mut broken = plan();
+            let Some(Migration::Checked(migration)) = broken.migrations.last_mut() else {
+                panic!("version 3 is a checked migration");
+            };
+            let pair = migration.pairs.iter_mut().find(|pair| pair.old == old);
+            pair.expect("the pair").copy = copy;
+
+            let refused = place.migrate_plans(&[broken]).expect_err(expected);
+            assert!(
+                refused.to_string().contains(expected),
+                "{expected}: {refused}"
+            );
+
+            assert_eq!(place.pending_plans(&[plan()]).unwrap(), to_version_3(2));
+            let db = place.open(&[schema()]).unwrap();
+            for (table, was) in before.tables().iter().zip(was) {
+                assert_eq!(rows(&*db, &before, table.name).await, was, "{}", table.name);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn later_migrations_and_a_products_own_tables_build_on_version_3() {
+    for place in places() {
+        populated(&*place).await;
+        place.migrate_plans(&[plan()]).unwrap();
+        let mut core = plan();
+        core.migrations
+            .push(Migration::Ordinary(vec![Step::AddColumn {
+                table: "agents_v2",
+                column: Column::text("later").nullable(),
+            }]));
+        let product = Plan {
+            name: "product",
+            migrations: vec![Migration::Ordinary(vec![Step::AddTable(Table::new(
+                "stars",
+                vec![Column::int("message").references("messages_v2", "id")],
+                vec!["message"],
+            ))])],
+        };
+        let plans = [core, product];
+        assert_eq!(place.migrate_plans(&plans).unwrap().len(), 2);
+        let db = place.open_plans(&plans).unwrap();
+        write(&*db, vec![row!("stars", message = 5)]).await.unwrap();
+        let refused = write(&*db, vec![row!("stars", message = 4)]).await;
+        assert!(refused.is_err(), "message 4 was deleted");
+    }
+}
