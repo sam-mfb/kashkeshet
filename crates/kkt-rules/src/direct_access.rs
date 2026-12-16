@@ -39,7 +39,7 @@ impl DirectAccess {
     /// Every agent of the swarm, most recently seen first, revoked ones
     /// included. Needs Read.
     pub async fn agents(&self, operator: &Operator) -> Result<Vec<AgentStatus>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         self.db
             .read(|store, swarm| {
                 Ok(store
@@ -61,7 +61,7 @@ impl DirectAccess {
     /// is of the whole database and message IDs are unique across the
     /// server. Needs Read.
     pub async fn highest_message_id(&self, operator: &Operator) -> Result<Option<i64>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Server)?;
         self.db
             .read(|store, _swarm| Ok(store.highest_message_id()?))
             .await
@@ -72,7 +72,7 @@ impl DirectAccess {
     /// handle, memberships and messages are kept. `not_found` if there is no
     /// such agent. Needs Change.
     pub async fn revoke(&self, operator: &Operator, handle: String) -> Result<Revoked> {
-        operator.may(Permission::Change)?;
+        self.may(operator, Permission::Change, Scope::Swarm)?;
         let now = clock::to_text(self.clock.now());
         self.db
             .write(move |store, swarm| {

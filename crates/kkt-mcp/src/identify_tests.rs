@@ -8,7 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use kkt_admission::{Principal, ServerKey};
-use kkt_api_agent::{Agent, Audit, Operator, SwarmId};
+use kkt_api_agent::{Agent, Audit, Operator, OrgId, SwarmId, UserId};
 use kkt_api_agent::{Code, RuleError};
 use kkt_clock::Time;
 use kkt_clock::testing::FixedClock;
@@ -26,10 +26,25 @@ use tower::ServiceExt;
 
 /// Sends every call to one swarm that is not the endpoint's own, as a
 /// product with several swarms would. Newcomers go there too when
-/// `newcomers`; otherwise they are refused.
+/// `newcomers`; otherwise they are refused. A caller with no avatar is in
+/// `org`, and its new avatars are `owner`'s.
 struct Elsewhere {
     swarm: SwarmId,
     newcomers: bool,
+    org: OrgId,
+    owner: UserId,
+}
+
+impl Elsewhere {
+    /// In `swarm`, in the org and for the user the rules have.
+    fn new(swarm: SwarmId, newcomers: bool) -> Elsewhere {
+        Elsewhere {
+            swarm,
+            newcomers,
+            org: OrgId::main(),
+            owner: UserId::main(),
+        }
+    }
 }
 
 impl Identify for Elsewhere {
@@ -58,6 +73,14 @@ impl Identify for Elsewhere {
                 "avatars are made elsewhere here",
             ))
         })
+    }
+
+    fn org<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, OrgId> {
+        Box::pin(async { Ok(self.org.clone()) })
+    }
+
+    fn newcomer_owner<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, UserId> {
+        Box::pin(async { Ok(self.owner.clone()) })
     }
 
     fn operator<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, Identified<Operator>> {
@@ -217,10 +240,7 @@ async fn every_call_acts_in_the_swarm_identify_names() {
     let me = theirs.authenticate(Some(&reg.token)).await.expect("auth");
     let router = endpoints(
         &rules,
-        Arc::new(Elsewhere {
-            swarm: other,
-            newcomers: false,
-        }),
+        Arc::new(Elsewhere::new(other, false)),
         Some(Principal::Anyone),
     );
 
@@ -309,10 +329,7 @@ async fn register_and_reclaim_act_in_the_swarm_identify_names() {
     let other = SwarmId::new("sw_other");
     let router = endpoints(
         &rules,
-        Arc::new(Elsewhere {
-            swarm: other.clone(),
-            newcomers: true,
-        }),
+        Arc::new(Elsewhere::new(other.clone(), true)),
         Some(Principal::Anyone),
     );
     let theirs = rules.in_swarm(other);
@@ -380,4 +397,30 @@ async fn a_missing_principal_is_reported_to_the_injected_log() {
             .1
             .contains("the server could not tell who is calling")
     );
+}
+
+#[tokio::test]
+async fn register_and_list_lanes_ask_for_the_user_and_org_identify_names() {
+    let rules = rules().await;
+    let router = endpoints(
+        &rules,
+        Arc::new(Elsewhere {
+            org: OrgId::new("org_none"),
+            owner: UserId::new("user_none"),
+            ..Elsewhere::new(SwarmId::main(), true)
+        }),
+        Some(Principal::Anyone),
+    );
+    let refused = call(&router, "/mcp", "register", json!({})).await;
+    assert_eq!(refused["error"]["code"], "not_found", "{refused}");
+    let refused = call(&router, "/mcp", "list_lanes", json!({})).await;
+    assert_eq!(refused["error"]["code"], "not_found", "{refused}");
+
+    let key_mode = endpoints(
+        &rules,
+        Arc::new(KeyMode::new(None)),
+        Some(Principal::KeyHolder(ServerKey::Access)),
+    );
+    let listed = call(&key_mode, "/mcp", "list_lanes", json!({})).await;
+    assert_eq!(listed["lanes"], json!([]), "{listed}");
 }

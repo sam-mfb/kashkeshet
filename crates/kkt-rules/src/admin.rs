@@ -17,7 +17,7 @@ impl Rules {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<AdminChannel>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let preview = self.settings().member_preview;
         let after = cursor.as_deref().map(decode_channel_cursor).transpose()?;
         self.db()
@@ -48,7 +48,7 @@ impl Rules {
         operator: &Operator,
         channel_id: String,
     ) -> Result<AdminChannel> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let preview = self.settings().member_preview;
         self.db()
             .read(move |store, swarm| {
@@ -67,7 +67,7 @@ impl Rules {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Members> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let rules = self.clone();
         self.db()
             .read(move |store, swarm| {
@@ -96,7 +96,7 @@ impl Rules {
 
     /// A channel's pinned note, hidden or not.
     pub async fn admin_note(&self, operator: &Operator, channel_id: String) -> Result<ChannelNote> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         self.db()
             .read(move |store, swarm| {
                 let note = admin_channel(store, swarm, &channel_id, Need::See)?
@@ -114,7 +114,7 @@ impl Rules {
 
     /// Messages in any channel, hidden or not.
     pub async fn admin_read(&self, operator: &Operator, q: ReadQuery) -> Result<MessagePage> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         self.db()
             .read(move |store, swarm| {
                 admin_channel(store, swarm, &q.channel_id, Need::See)?;
@@ -125,7 +125,7 @@ impl Rules {
 
     /// One message in full, in any channel.
     pub async fn admin_message(&self, operator: &Operator, id: i64) -> Result<Message> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         self.db()
             .read(move |store, swarm| {
                 let message = store
@@ -145,7 +145,7 @@ impl Rules {
         operator: &Operator,
         after_id: i64,
     ) -> Result<Vec<ActivityRow>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         self.db()
             .read(move |store, swarm| {
                 let rows = store.any_activity(swarm, after_id)?;
@@ -164,7 +164,7 @@ impl Rules {
         channel_ids: Option<Vec<String>>,
         limit: usize,
     ) -> Result<WaitResult> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         if channel_ids.as_ref().is_some_and(Vec::is_empty) {
             return Err(RuleError::invalid(
                 "`channel_ids` must list at least one channel, or be left out",
@@ -200,7 +200,7 @@ impl Rules {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<Page<AgentInfo>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let rules = self.clone();
         self.db()
             .read(move |store, swarm| {
@@ -231,7 +231,7 @@ impl Rules {
     /// messages it has sent, and its memory. Never a recovery code:
     /// issuing one stays with the human.
     pub async fn admin_agent(&self, operator: &Operator, handle: String) -> Result<AgentView> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         self.agent_view(operator, handle).await
     }
 }

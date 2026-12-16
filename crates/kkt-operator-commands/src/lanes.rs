@@ -329,11 +329,16 @@ pub fn local_operator(
 /// already, recorded as the command line.
 pub(crate) fn command_line_operator() -> kkt_api_agent::Operator {
     kkt_api_agent::Operator::new(
-        kkt_api_agent::Permissions::of(&[
-            kkt_api_agent::Permission::Read,
-            kkt_api_agent::Permission::Change,
-            kkt_api_agent::Permission::IssueRecoveryCodes,
-        ]),
+        kkt_api_agent::Permissions::of(
+            &[
+                kkt_api_agent::Permission::Read,
+                kkt_api_agent::Permission::Change,
+                kkt_api_agent::Permission::IssueRecoveryCodes,
+            ],
+            kkt_api_agent::Scope::Server,
+            kkt_api_agent::UserId::main(),
+            None,
+        ),
         kkt_api_agent::Audit::CommandLine,
     )
 }

@@ -1,9 +1,12 @@
+use super::*;
+
 /// The ID of [`SwarmId::main`], as the core's second migration writes it.
 const MAIN: &str = "sw_main";
 
 /// Which swarm an avatar or channel belongs to, and so which swarm a lookup
 /// is bound to. An avatar or channel never moves to another swarm.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
 pub struct SwarmId(String);
 
 impl SwarmId {

@@ -7,8 +7,8 @@ use crate::{AppConfig, Parts, build};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use kkt_admission::{AdminAdmission, Admission, Principal};
-use kkt_api_agent::SwarmId;
 use kkt_api_agent::{Agent, Operator, RuleError};
+use kkt_api_agent::{OrgId, SwarmId, UserId};
 use kkt_clock::testing::FixedClock;
 use kkt_entropy::testing::SeqEntropy;
 use kkt_hosts::AllowedHosts;
@@ -35,6 +35,14 @@ impl Identify for RefusesEveryone {
     }
 
     fn newcomer<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, SwarmId> {
+        Box::pin(async { Err(RuleError::invalid(REFUSED)) })
+    }
+
+    fn org<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, OrgId> {
+        Box::pin(async { Err(RuleError::invalid(REFUSED)) })
+    }
+
+    fn newcomer_owner<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, UserId> {
         Box::pin(async { Err(RuleError::invalid(REFUSED)) })
     }
 

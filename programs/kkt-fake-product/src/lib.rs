@@ -14,11 +14,12 @@
 
 use kkt_admission::{AdminAdmission, Admission, Principal};
 use kkt_api_admin::Swarms;
-use kkt_api_agent::{Agent, Audit, Code, Operator, Permission, Permissions, RuleError, SwarmId};
+use kkt_api_agent::{
+    Agent, Audit, Code, Operator, OrgId, Permission, Permissions, RuleError, Scope, SwarmId, UserId,
+};
 use kkt_clock::Clock;
 use kkt_entropy::Entropy;
 use kkt_identity::{Identified, Identify, Identifying};
-use kkt_identity_keymode::KeyMode;
 use kkt_names::AdminName;
 use kkt_rules::{Db, NewServerRun, Startup};
 use kkt_server::{AppConfig, Parts};
@@ -87,7 +88,8 @@ enum Role {
 }
 
 /// Who each caller is, in the fake product: a made-up bearer names a swarm
-/// and a role. Every other caller is refused.
+/// and a role. An operator or admin is bound to its swarm. Every other caller
+/// is refused.
 pub struct FakeIdentify;
 
 impl FakeIdentify {
@@ -136,26 +138,50 @@ impl Identify for FakeIdentify {
         Box::pin(async move { FakeIdentify::agents_swarm(principal) })
     }
 
+    /// Both swarms are in `org_main`.
+    fn org<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, OrgId> {
+        Box::pin(async move { FakeIdentify::agents_swarm(principal).map(|_| OrgId::main()) })
+    }
+
+    fn newcomer_owner<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, UserId> {
+        Box::pin(async move { FakeIdentify::agents_swarm(principal).map(|_| UserId::main()) })
+    }
+
     fn operator<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, Identified<Operator>> {
         Box::pin(async move {
             match FakeIdentify::bearer(principal)? {
                 (swarm, Role::Operator) => Ok(Identified {
-                    swarm,
                     actor: Operator::new(
-                        Permissions::of(&[
-                            Permission::Read,
-                            Permission::Change,
-                            Permission::IssueRecoveryCodes,
-                        ]),
+                        Permissions::of(
+                            &[
+                                Permission::Read,
+                                Permission::Change,
+                                Permission::IssueRecoveryCodes,
+                            ],
+                            Scope::Server,
+                            UserId::main(),
+                            Some(swarm.clone()),
+                        ),
                         Audit::WebPage,
                     ),
+                    swarm,
                 }),
                 (swarm, Role::Admin) => {
                     let name = AdminName::new(ADMIN_NAME, kkt_names::MAX_ADMIN_NAME_CHARS)
                         .map_err(|e| RuleError::new(Code::Internal, e.to_string()))?;
                     Ok(Identified {
+                        actor: Operator::new(
+                            Permissions::of(
+                                &[Permission::Read, Permission::Change],
+                                Scope::Server,
+                                UserId::main(),
+                                Some(swarm.clone()),
+                            ),
+                            Audit::AdminEndpoint {
+                                key_name: Some(name.to_string()),
+                            },
+                        ),
                         swarm,
-                        actor: KeyMode::admin_operator(Some(name)),
                     })
                 }
                 (_, Role::Agents) => Err(RuleError::new(

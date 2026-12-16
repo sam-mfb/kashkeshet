@@ -8,8 +8,8 @@ use std::time::Duration;
 
 impl Rules {
     /// The front page: every channel with how much it is used, every agent
-    /// with the channels it is in, and this server run. Each channel's
-    /// recent activity covers the last `window`, counted in stretches of
+    /// with the channels it is in, and this server run, for an operator who
+    /// may read server runs. Each channel's recent activity covers the last `window`, counted in stretches of
     /// `bucket`: the caller gives the activity chart's shape.
     pub async fn overview(
         &self,
@@ -17,9 +17,11 @@ impl Rules {
         window: Duration,
         bucket: Duration,
     ) -> Result<Overview> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let rules = self.clone();
-        let run_id = self.inner.deps.run_id;
+        // The run and its settings are the server's, not the swarm's.
+        let reads_runs = self.may(operator, Permission::Read, Scope::Server).is_ok();
+        let run_id = reads_runs.then_some(self.inner.deps.run_id);
         let preview = self.settings().member_preview;
         let (since, now) = self.activity_window(window)?;
         self.db()
@@ -49,7 +51,10 @@ impl Rules {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let current_run = store.server_runs()?.into_iter().find(|r| r.id == run_id);
+                let current_run = match run_id {
+                    Some(id) => store.server_runs()?.into_iter().find(|r| r.id == id),
+                    None => None,
+                };
                 Ok(Overview {
                     channels,
                     agents,
@@ -70,7 +75,7 @@ impl Rules {
         window: Duration,
         bucket: Duration,
     ) -> Result<Vec<ChannelActivity>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let preview = self.settings().member_preview;
         let (since, _) = self.activity_window(window)?;
         self.db()
@@ -89,7 +94,7 @@ impl Rules {
 
     /// Every server run, newest first: the server's upgrade history.
     pub async fn server_runs(&self, operator: &Operator) -> Result<Vec<ServerRunInfo>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Server)?;
         self.db()
             .read(|store, _| Ok(store.server_runs()?.into_iter().collect()))
             .await
@@ -113,7 +118,7 @@ impl Rules {
         before_id: Option<i64>,
         page_messages: usize,
     ) -> Result<ChannelView> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let rules = self.clone();
         let preview = self.settings().member_preview;
         self.db()
@@ -164,7 +169,7 @@ impl Rules {
     }
 
     pub async fn agent_view(&self, operator: &Operator, handle: String) -> Result<AgentView> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let rules = self.clone();
         let preview = self.settings().member_preview;
         self.db()
@@ -195,7 +200,7 @@ impl Rules {
     /// `reclaim`. Only a hash is stored, so the code is returned once and
     /// never again. A revoked agent cannot be reclaimed, so gets none.
     pub async fn new_recovery_code(&self, operator: &Operator, handle: String) -> Result<String> {
-        operator.may(Permission::IssueRecoveryCodes)?;
+        self.may(operator, Permission::IssueRecoveryCodes, Scope::Swarm)?;
         let code = auth::recovery_code(self.inner.deps.entropy.as_ref());
         let hash = auth::hash_token(&code);
         self.db()

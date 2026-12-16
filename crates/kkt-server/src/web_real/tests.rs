@@ -6,7 +6,9 @@
 use super::AdmissionGate;
 use axum::http::StatusCode;
 use kkt_admission::{Admission, Principal, ServerKey, SharedKey, WebAdmission};
-use kkt_api_agent::{Agent, Audit, Code, NewChannel, Operator, Permission, RuleError, SwarmId};
+use kkt_api_agent::{
+    Agent, Audit, Code, NewChannel, Operator, OrgId, Permission, RuleError, SwarmId, UserId,
+};
 use kkt_api_operator::{ChannelChange, ChannelHidden, Left, Notice};
 use kkt_clock::Span;
 use kkt_clock::testing::FixedClock;
@@ -221,7 +223,12 @@ async fn the_lane_page_says_where_an_imported_version_came_from() {
         .await
         .expect("lane");
     let command_line = Operator::new(
-        kkt_api_agent::Permissions::of(&[kkt_api_agent::Permission::Change]),
+        kkt_api_agent::Permissions::of(
+            &[kkt_api_agent::Permission::Change],
+            kkt_api_agent::Scope::Server,
+            kkt_api_agent::UserId::main(),
+            None,
+        ),
         kkt_api_agent::Audit::CommandLine,
     );
     operator
@@ -694,9 +701,14 @@ async fn announcement_editor_works_through_rules() {
 }
 /// An admin agent at the admin endpoint, under the admin key named `name`.
 fn admin_agent(name: kkt_names::AdminName) -> kkt_api_agent::Actor {
-    use kkt_api_agent::{Audit, Operator, Permission, Permissions};
+    use kkt_api_agent::{Audit, Operator, Permission, Permissions, Scope};
     kkt_api_agent::Actor::Operator(Operator::new(
-        Permissions::of(&[Permission::Read, Permission::Change]),
+        Permissions::of(
+            &[Permission::Read, Permission::Change],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::AdminEndpoint {
             key_name: Some(name.to_string()),
         },
@@ -872,6 +884,14 @@ impl Identify for Elsewhere {
     }
 
     fn newcomer<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, SwarmId> {
+        Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
+    }
+
+    fn org<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, OrgId> {
+        Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
+    }
+
+    fn newcomer_owner<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, UserId> {
         Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
     }
 

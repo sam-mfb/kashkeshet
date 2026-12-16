@@ -123,7 +123,6 @@ pub(crate) use store::{
 };
 
 use access::{Decision, Need, Viewer, Who};
-use agents::may_change;
 use events::{
     AgentHidden, ChannelHidden, ChannelMembers, Events, Joined, Left, NewAgent,
     NewChannel as NewChannelEvent, Subscription, SwarmEvents,

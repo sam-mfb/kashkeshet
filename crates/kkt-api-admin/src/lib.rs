@@ -5,6 +5,15 @@
 //!
 //! A contract crate: traits and plain values. kkt-rules implements it. The
 //! records every level shares are kkt-records'.
+//!
+//! The feature `multi_org` adds what only a product with several orgs uses:
+//! making orgs, the swarms in them and users, and users' announcements.
+
+#[cfg(feature = "multi_org")]
+mod orgs;
+
+#[cfg(feature = "multi_org")]
+pub use orgs::*;
 
 use kkt_api_operator::OperatorApi;
 use kkt_records::{
