@@ -1,15 +1,15 @@
 //! The staged upgrade, with a stand-in for the upgrade itself: the notes
 //! are moved to a new table, checked, and the old table dropped, in one
-//! transaction. The processes that hold, upgrade or recover a database are
+//! transaction. The processes that hold, write or upgrade a database are
 //! this test program run again (`fixtures::child`), so one can be killed
 //! with no cleanup, and SQLite's locks, which belong to a process, are real.
 
 mod fixtures;
 
-use super::{Point, StepError, UpgradeError, UpgradeStep, recover, staging_path, upgrade_at};
+use super::{Point, SETTLE_TRIES, StepError, UpgradeError, UpgradeStep, staging_path, upgrade_at};
 use crate::guard::{Guard, Locking, guard_path};
 use crate::{SqlitePlace, copy_database};
-use fixtures::{Backup, Database, IN_LOG, IN_MAIN, Restore, injected, move_notes, sets};
+use fixtures::{Backup, Database, IN_LOG, IN_MAIN, WRITERS, injected, move_notes, sets};
 use kkt_db::DbError;
 use rusqlite::Connection;
 use std::fs::TryLockError;
@@ -19,18 +19,16 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::time::Duration;
 
-/// Every point an upgrade that succeeds passes, in order.
-const UPGRADE: [Point; 9] = [
-    Point::Copied,
-    Point::Upgraded,
-    Point::Synced,
-    Point::FirstSetAside,
-    Point::SetAside,
-    Point::Renamed,
-    Point::Published,
-    Point::OldSidecarsRemoved,
-    Point::MarkerRemoved,
-];
+/// The points at which SQLite writes the original's log into it, in order.
+const SETTLE: [Point; 3] = [Point::LogFound, Point::Settling, Point::Settled];
+/// The points after those and before the copy takes the original's place.
+const STAGE: [Point; 3] = [Point::Copied, Point::Upgraded, Point::Synced];
+/// The points after the copy took the original's place.
+const PUBLISH: [Point; 2] = [Point::Renamed, Point::Published];
+
+fn every_point() -> impl Iterator<Item = Point> {
+    SETTLE.into_iter().chain(STAGE).chain(PUBLISH)
+}
 
 fn upgrade(db: &Path) -> Result<(), UpgradeError> {
     upgrade_at(
@@ -69,30 +67,25 @@ fn commits_only_in_the_log_are_kept() {
 /// mode has half the transaction in its main file. What undoes it is in the
 /// `-journal`.
 #[test]
-fn a_rollback_journal_left_by_a_killed_program_is_applied_to_the_copy_only() {
+fn a_transaction_left_by_a_killed_program_is_undone_before_the_copy() {
     let db = Database::with_hot_journal("hot-journal");
-    let before = db.bytes();
 
-    let err = upgrade_failing_at(&db.path, Point::SetAside);
+    let err = upgrade_failing_at(&db.path, Point::Copied);
     assert!(matches!(err, UpgradeError::NotChanged { .. }), "{err}");
-    assert!(db.bytes() == before, "the original or its journal changed");
+    db.assert_whole_and_old();
 
     upgrade(&db.path).expect("upgrade");
-    assert!(!db.file("-journal").exists(), "the old journal is gone");
     db.assert_upgraded();
 }
 
 #[test]
 fn a_failure_before_the_copy_takes_its_place_leaves_the_original() {
-    for (point, step) in [
-        (Point::Copied, UpgradeStep::Copy),
-        (Point::Upgraded, UpgradeStep::Upgrade),
-        (Point::Synced, UpgradeStep::Sync),
-        (Point::FirstSetAside, UpgradeStep::SetAside),
-        (Point::SetAside, UpgradeStep::SetAside),
-    ] {
+    for (point, step) in
+        STAGE
+            .into_iter()
+            .zip([UpgradeStep::Copy, UpgradeStep::Upgrade, UpgradeStep::Sync])
+    {
         let db = Database::new(&format!("fail-{point:?}"));
-        let before = db.bytes();
 
         let err = upgrade_failing_at(&db.path, point);
 
@@ -103,16 +96,88 @@ fn a_failure_before_the_copy_takes_its_place_leaves_the_original() {
         let said = err.to_string();
         assert!(said.contains("the database was not changed"), "{said}");
         assert!(said.contains(&step.to_string()), "{said}");
-        assert!(db.bytes() == before, "{point:?}: the original changed");
-        assert!(!staging_path(&db.path).exists(), "{point:?}");
+        db.assert_whole_and_old();
+    }
+}
+
+#[test]
+fn a_failure_before_anything_is_copied_says_it_did_not_start() {
+    for point in SETTLE {
+        let db = Database::new(&format!("not-started-{point:?}"));
+
+        let err = upgrade_failing_at(&db.path, point);
+
+        assert!(matches!(err, UpgradeError::NotStarted(_)), "{point:?}");
+        assert!(
+            err.to_string().contains("the database was not changed"),
+            "{err}"
+        );
+        db.assert_old();
+    }
+}
+
+/// With no log there is nothing to write into the main file, and nothing
+/// opens it for writing.
+#[test]
+fn a_database_with_no_log_stays_byte_for_byte_until_it_is_replaced() {
+    let db = Database::new("no-log");
+    db.close_cleanly();
+    let file = || {
+        let m = std::fs::metadata(&db.path).expect("the main file");
+        (m.ino(), m.ctime(), m.ctime_nsec())
+    };
+    let before = (db.bytes(), file());
+    let mut points = Vec::new();
+
+    upgrade_at(
+        &db.path,
+        Locking::SYSTEM,
+        |copy| move_notes(copy, false, || {}),
+        &mut |p| {
+            points.push(p);
+            if p == Point::Synced {
+                Err(injected())
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .expect_err("the injected failure");
+
+    assert_eq!(points, STAGE, "SQLite opened the original");
+    assert!((db.bytes(), file()) == before, "the original changed");
+}
+
+/// While SQLite writes the log into the main file it has its own files
+/// there, and no others; then there are none.
+#[test]
+fn only_sqlites_own_files_are_beside_the_original_while_it_is_made_whole() {
+    let wal = Database::new("sidecars-wal");
+    let journal = Database::with_hot_journal("sidecars-journal");
+    for (db, while_open) in [
+        (&wal, &["kkt.db", "kkt.db-shm", "kkt.db-wal"][..]),
+        (&journal, &["kkt.db"]),
+    ] {
+        let mut seen = Vec::new();
+        upgrade_at(
+            &db.path,
+            Locking::SYSTEM,
+            |copy| move_notes(copy, false, || {}),
+            &mut |p| {
+                if matches!(p, Point::Settling | Point::Settled) {
+                    seen.push(db.names());
+                }
+                Ok(())
+            },
+        )
+        .expect("upgrade");
+        assert_eq!(seen, [while_open, &["kkt.db"]]);
     }
 }
 
 #[test]
 fn a_failed_check_leaves_the_original_and_says_what_failed() {
     let db = Database::new("check");
-    let before = db.bytes();
-
     let err = upgrade_at(
         &db.path,
         Locking::SYSTEM,
@@ -132,77 +197,81 @@ fn a_failed_check_leaves_the_original_and_says_what_failed() {
         "{err}"
     );
     assert!(err.to_string().contains("a note was not moved"), "{err}");
-    assert!(db.bytes() == before, "the original changed");
-    assert!(!staging_path(&db.path).exists());
+    db.assert_whole_and_old();
 }
 
 /// A folder that takes no new files, as one on a full or read-only disk.
 #[test]
-fn a_staging_folder_that_cannot_be_made_leaves_the_original() {
-    let db = Database::new("no-room");
-    std::fs::write(guard_path(&db.path), "").expect("a guard file");
-    let before = db.bytes();
-    let folder = db.path.parent().expect("folder").to_path_buf();
-    let access = |mode| {
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).expect("set mode")
-    };
+fn a_folder_that_takes_no_files_leaves_the_original() {
+    for log in [false, true] {
+        let db = Database::new(&format!("no-room-{log}"));
+        if !log {
+            db.close_cleanly();
+        }
+        std::fs::write(guard_path(&db.path), "").expect("a guard file");
+        let before = db.main();
+        let folder = db.path.parent().expect("folder").to_path_buf();
+        let access = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode))
+                .expect("set mode")
+        };
 
-    access(0o500);
-    let err = upgrade(&db.path).expect_err("no folder can be made");
-    access(0o700);
+        access(0o500);
+        let err = upgrade(&db.path).expect_err("no file can be made or removed");
+        access(0o700);
 
-    assert!(
-        matches!(
-            err,
-            UpgradeError::NotChanged {
-                step: UpgradeStep::Copy,
-                ..
-            }
-        ),
-        "{err}"
-    );
-    assert!(db.bytes() == before, "the original changed");
+        if log {
+            assert!(matches!(err, UpgradeError::NotStarted(_)), "{err}");
+        } else {
+            let copy = UpgradeStep::Copy;
+            assert!(
+                matches!(err, UpgradeError::NotChanged { step, .. } if step == copy),
+                "{err}"
+            );
+            assert!(db.main() == before, "the original changed");
+        }
+        db.assert_old();
+    }
 }
 
 #[test]
-fn a_failure_while_undoing_says_so_and_the_next_open_undoes_it() {
-    let db = Database::new("not-undone");
-    let before = db.bytes();
+fn a_copy_that_cannot_be_removed_is_removed_by_the_next_open() {
+    let db = Database::new("not-cleared");
+    let access = |mode| {
+        std::fs::set_permissions(
+            staging_path(&db.path),
+            std::fs::Permissions::from_mode(mode),
+        )
+        .expect("set mode")
+    };
 
     let err = upgrade_at(
         &db.path,
         Locking::SYSTEM,
         |copy| move_notes(copy, false, || {}),
-        &mut |p| match p {
-            Point::SetAside | Point::PutBack => Err(injected()),
-            _ => Ok(()),
+        &mut |p| {
+            if p == Point::Synced {
+                access(0o500);
+                return Err(injected());
+            }
+            Ok(())
         },
     )
     .expect_err("the injected failure");
 
+    let sync = UpgradeStep::Sync;
     assert!(
-        matches!(
-            err,
-            UpgradeError::NotUndone {
-                step: UpgradeStep::SetAside,
-                ..
-            }
-        ),
+        matches!(err, UpgradeError::NotCleared { step, .. } if step == sync),
         "{err}"
     );
+    access(0o700);
     db.recover_by_opening();
-    assert!(db.bytes() == before, "the original changed");
-    db.assert_old();
+    db.assert_whole_and_old();
 }
 
 #[test]
 fn a_failure_after_the_copy_takes_its_place_says_upgraded() {
-    for point in [
-        Point::Renamed,
-        Point::Published,
-        Point::OldSidecarsRemoved,
-        Point::MarkerRemoved,
-    ] {
+    for point in PUBLISH {
         let db = Database::new(&format!("after-{point:?}"));
 
         let err = upgrade_failing_at(&db.path, point);
@@ -222,7 +291,6 @@ fn a_failure_after_the_copy_takes_its_place_says_upgraded() {
 #[test]
 fn an_upgrade_that_leaves_the_copy_open_is_refused() {
     let db = Database::new("left-open");
-    let before = db.bytes();
     let mut left = None;
 
     let err = upgrade_at(
@@ -251,7 +319,7 @@ fn an_upgrade_that_leaves_the_copy_open_is_refused() {
         "{err}"
     );
     drop(left);
-    assert!(db.bytes() == before, "the original changed");
+    db.assert_whole_and_old();
 }
 
 #[test]
@@ -382,7 +450,7 @@ fn a_read_without_a_guard_still_makes_the_upgrade_refuse() {
 
 #[test]
 fn an_open_during_the_upgrade_is_refused() {
-    for point in UPGRADE {
+    for point in every_point() {
         let db = Database::new(&format!("during-{point:?}"));
         let upgrading = db.upgrade_paused_at(point);
 
@@ -392,18 +460,157 @@ fn an_open_during_the_upgrade_is_refused() {
             "{point:?}: {opened:?}"
         );
         // Another program, which ignores the guard but takes SQLite's
-        // default locks, is refused by those.
-        let read = Connection::open(&db.path).and_then(|c| {
-            c.busy_timeout(Duration::ZERO)?;
-            c.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
-                r.get::<_, i64>(0)
-            })
-        });
-        assert!(read.is_err(), "{point:?}: another program read {read:?}");
+        // default locks, is refused by those from the copy on. What becomes
+        // of one that comes before is `a_program_that_comes_*`.
+        if !SETTLE.contains(&point) {
+            let read = Connection::open(&db.path).and_then(|c| {
+                c.busy_timeout(Duration::ZERO)?;
+                c.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            });
+            assert!(read.is_err(), "{point:?}: another program read {read:?}");
+        }
 
         assert_eq!(upgrading.resume(), "upgraded", "{point:?}");
         db.assert_upgraded();
     }
+}
+
+/// Upgrades with another program, `how` of `WRITERS`, coming and committing
+/// a note at `point`, the first `times` the upgrade passes it.
+fn upgrade_while_written(
+    db: &mut Database,
+    point: Point,
+    how: &str,
+    times: u32,
+) -> (Result<(), UpgradeError>, Option<fixtures::Held>) {
+    let (path, mut left, mut stays) = (db.path.clone(), times, None);
+    let upgraded = upgrade_at(
+        &path,
+        Locking::SYSTEM,
+        |copy| move_notes(copy, false, || {}),
+        &mut |p| {
+            if p == point && left > 0 {
+                left -= 1;
+                stays = db.written_by(how);
+            }
+            Ok(())
+        },
+    );
+    (upgraded, stays)
+}
+
+/// In a rollback journal mode there is no `-shm`, and only the lock on the
+/// main file shows a program that is reading.
+#[test]
+fn a_program_reading_in_a_rollback_journal_mode_makes_the_upgrade_refuse() {
+    let db = Database::new("held-reading-delete");
+    in_delete_mode(&db);
+    let reader = db.held_by("reading");
+
+    let err = upgrade(&db.path).expect_err("refused");
+
+    assert!(matches!(err, UpgradeError::InUse(_)), "{err}");
+    drop(reader);
+    db.assert_whole_and_old();
+}
+
+fn in_delete_mode(db: &Database) {
+    Connection::open(&db.path)
+        .and_then(|c| c.pragma_update(None, "journal_mode", "DELETE"))
+        .expect("DELETE mode");
+}
+
+/// A log SQLite is done with can stay there, emptied or with its start
+/// blanked. It holds nothing, and goes before the copy.
+#[test]
+fn a_log_that_holds_nothing_is_removed_before_the_copy() {
+    for (suffix, blank) in [("-wal", &b""[..]), ("-journal", &[0; 512])] {
+        let db = Database::new(&format!("spent{suffix}"));
+        db.close_cleanly();
+        std::fs::write(db.file(suffix), blank).expect("a spent log");
+        let mut points = Vec::new();
+
+        let err = upgrade_at(
+            &db.path,
+            Locking::SYSTEM,
+            |copy| move_notes(copy, false, || {}),
+            &mut |p| {
+                points.push(p);
+                Err(injected())
+            },
+        )
+        .expect_err("the injected failure");
+
+        assert_eq!(points, [Point::Copied], "{suffix}: {err}");
+        db.assert_whole_and_old();
+    }
+}
+
+/// Until the main file is locked, a program that does not know the guard
+/// can come, as kkt 1.1.0 would. Its commits are in the upgraded database,
+/// or the upgrade refuses.
+#[test]
+fn a_program_that_comes_before_the_locks_loses_no_commit() {
+    for point in SETTLE {
+        for how in WRITERS {
+            let case = format!("{point:?}-{how}");
+            let mut db = Database::new(&format!("comes-{case}"));
+
+            let (upgraded, stays) = upgrade_while_written(&mut db, point, how, 1);
+
+            if stays.is_some() {
+                let err = upgraded.expect_err("in use");
+                assert!(matches!(err, UpgradeError::InUse(_)), "{case}: {err}");
+                assert!(!staging_path(&db.path).exists(), "{case}");
+                db.assert_old();
+                drop(stays);
+                upgrade(&db.path).expect("upgrade once it has gone");
+            } else {
+                upgraded.expect(&case);
+            }
+            db.assert_upgraded();
+        }
+    }
+}
+
+#[test]
+fn a_program_that_comes_to_read_before_the_locks_makes_the_upgrade_refuse() {
+    let db = Database::new("comes-to-read");
+    let mut reader = None;
+
+    let err = upgrade_at(
+        &db.path,
+        Locking::SYSTEM,
+        |copy| move_notes(copy, false, || {}),
+        &mut |p| {
+            if p == Point::Settling {
+                reader = Some(db.held_by("read-only"));
+            }
+            Ok(())
+        },
+    )
+    .expect_err("in use");
+
+    assert!(matches!(err, UpgradeError::InUse(_)), "{err}");
+    drop(reader);
+    db.assert_old();
+}
+
+#[test]
+fn an_upgrade_gives_up_when_there_is_always_another_log() {
+    let mut db = Database::new("always-a-log");
+
+    let (upgraded, _) =
+        upgrade_while_written(&mut db, Point::Settled, "commit-and-die", SETTLE_TRIES);
+
+    let err = upgraded.expect_err("gives up");
+    assert!(
+        matches!(err, UpgradeError::NotStarted(StepError::LogKeepsComing(_))),
+        "{err}"
+    );
+    db.assert_old();
 }
 
 #[test]
@@ -426,26 +633,30 @@ fn another_program_with_the_database_open_makes_the_upgrade_refuse() {
     }
 }
 
+/// What is left is whole for any program: here one that does not know the
+/// guard opens it first.
 #[test]
 fn an_upgrade_killed_at_any_point_leaves_the_old_database_or_the_new() {
-    for point in UPGRADE {
-        let db = Database::new(&format!("kill-{point:?}"));
-        let before = db.bytes();
+    for point in every_point() {
+        for other_first in [false, true] {
+            let db = Database::new(&format!("kill-{point:?}-{other_first}"));
 
-        let status = db.upgrade_killed_at(&format!("{point:?}"));
-        assert_eq!(status.signal(), Some(libc::SIGKILL), "{point:?}");
+            let status = db.upgrade_killed_at(&format!("{point:?}"));
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{point:?}");
+            assert_eq!(staging_path(&db.path).exists(), !SETTLE.contains(&point));
 
-        db.recover_by_opening();
-        match point {
-            Point::Copied
-            | Point::Upgraded
-            | Point::Synced
-            | Point::FirstSetAside
-            | Point::SetAside => {
-                assert!(db.bytes() == before, "{point:?}: the original changed");
+            let new = PUBLISH.contains(&point);
+            if other_first {
+                let table = if new { "notes_v2" } else { "notes" };
+                let seen = fixtures::notes(&db.path, table);
+                assert_eq!(seen.len(), IN_MAIN + IN_LOG, "{point:?}");
+            }
+            db.recover_by_opening();
+            if new {
+                db.assert_upgraded();
+            } else {
                 db.assert_old();
             }
-            _ => db.assert_upgraded(),
         }
     }
 }
@@ -453,7 +664,6 @@ fn an_upgrade_killed_at_any_point_leaves_the_old_database_or_the_new() {
 #[test]
 fn an_upgrade_killed_in_its_own_transaction_leaves_the_old_database() {
     let db = Database::new("kill-in-transaction");
-    let before = db.bytes();
 
     let status = db.upgrade_killed_at(fixtures::IN_TRANSACTION);
 
@@ -463,95 +673,58 @@ fn an_upgrade_killed_in_its_own_transaction_leaves_the_old_database() {
         "killed with the transaction open"
     );
     db.recover_by_opening();
-    assert!(db.bytes() == before, "the original changed");
-    db.assert_old();
+    db.assert_whole_and_old();
 }
 
+/// A recovery that was itself cut short leaves part of the folder.
 #[test]
-fn a_recovery_killed_at_any_point_is_finished_by_the_next_open() {
-    for (upgrade, recovery) in [
-        (Point::SetAside, Point::PutBack),
-        (Point::Renamed, Point::OldSidecarsRemoved),
-        (Point::Published, Point::MarkerRemoved),
-    ] {
-        let db = Database::new(&format!("kill-recovery-{recovery:?}"));
-        let before = db.bytes();
-        db.upgrade_killed_at(&format!("{upgrade:?}"));
+fn a_recovery_cut_short_is_finished_by_the_next_open() {
+    let db = Database::new("recovery-cut-short");
+    db.upgrade_killed_at(&format!("{:?}", Point::Synced));
+    std::fs::remove_file(staging_path(&db.path).join("main.db")).expect("remove the copy");
 
-        let status = db.recovery_killed_at(recovery);
-        assert_eq!(status.signal(), Some(libc::SIGKILL), "{recovery:?}");
+    db.recover_by_opening();
 
-        db.recover_by_opening();
-        if recovery == Point::PutBack {
-            assert!(db.bytes() == before, "the original changed");
-            db.assert_old();
-        } else {
-            db.assert_upgraded();
-        }
-    }
+    db.assert_whole_and_old();
 }
 
-/// A backup made after an interrupted upgrade holds every commit: the copy
-/// finishes the recovery before it reads.
+/// A backup made after an interrupted upgrade holds every commit, and the
+/// copy finishes the recovery.
 #[test]
 fn a_copy_made_after_an_interrupted_upgrade_has_every_commit() {
     let db = Database::new("copy-after-kill");
-    db.upgrade_killed_at(&format!("{:?}", Point::SetAside));
+    db.upgrade_killed_at(&format!("{:?}", Point::Synced));
     let to = db.path.with_file_name("backup.db");
 
     copy_database(&db.path, &to, Duration::ZERO).expect("a backup");
 
     assert_eq!(fixtures::notes(&to, "notes").len(), IN_MAIN + IN_LOG);
+    assert!(!staging_path(&db.path).exists());
 }
 
-/// The old log never goes back beside the new file, even from a staging
-/// folder that has lost its marker, which the order of cleaning up never
-/// leaves.
+/// A program that does not know the guard may use the database after an
+/// interruption. What it committed is in its own log, and stays.
 #[test]
-fn an_old_log_without_the_marker_never_goes_back() {
-    let db = Database::new("no-marker");
-    db.upgrade_killed_at(&format!("{:?}", Point::Published));
-    let staging = staging_path(&db.path);
-    assert!(staging.join("original-wal").exists());
-    std::fs::remove_file(staging.join("ready")).expect("remove the marker");
-
-    recover(&db.path).expect("recover");
-
-    assert!(!db.file("-wal").exists(), "the old log is back");
-    db.assert_upgraded();
-}
-
-/// If another program has made a log of its own since the interruption, the
-/// database is that program's now: it opens as it is, and what was set
-/// aside is kept out of its way.
-#[test]
-fn a_log_made_since_the_interruption_is_not_replaced() {
-    let db = Database::new("new-log");
-    db.upgrade_killed_at(&format!("{:?}", Point::SetAside));
-    std::fs::write(db.file("-wal"), "another program's log").expect("a new log");
+fn a_log_made_since_the_interruption_is_kept() {
+    let mut db = Database::new("new-log");
+    db.upgrade_killed_at(&format!("{:?}", Point::Synced));
+    db.written_by("commit-and-die");
+    assert!(std::fs::metadata(db.file("-wal")).expect("its log").len() > 0);
 
     db.recover_by_opening();
 
-    let log = std::fs::read(db.file("-wal")).expect("the new log");
-    assert_eq!(log, b"another program's log");
-    assert!(db.file(".interrupted-upgrade-1/original-wal").exists());
+    db.assert_old();
 }
 
 /// A person who restores a backup after an interrupted upgrade, as they
 /// would with no upgrade, gets the backup: nothing of the old database is
-/// applied to it, at whatever point the upgrade or its recovery stopped,
-/// and however the backup was put there.
+/// applied to it, wherever the upgrade stopped.
+///
+/// The one exception is kkt 1.1.0's own: a `-journal` a killed program left
+/// is SQLite's to apply until SQLite has opened the database, and the
+/// documented steps do not remove it. `LogFound` is that moment.
 #[test]
 fn a_backup_restored_over_an_interrupted_upgrade_is_what_opens() {
-    let stops: Vec<(Point, Option<Point>)> = UPGRADE
-        .map(|p| (p, None))
-        .into_iter()
-        .chain([
-            (Point::SetAside, Some(Point::PutBack)),
-            (Point::Renamed, Some(Point::OldSidecarsRemoved)),
-            (Point::Published, Some(Point::MarkerRemoved)),
-        ])
-        .collect();
     // A main file copied with a rollback journal beside it is half a
     // transaction and no backup, so that pair is left out.
     for (kind, journal) in [
@@ -559,109 +732,30 @@ fn a_backup_restored_over_an_interrupted_upgrade_is_what_opens() {
         (Backup::Other, true),
         (Backup::SameMain, false),
     ] {
-        for (n, (upgrade_stops, recovery_stops)) in stops.iter().enumerate() {
-            // Each way of putting it there, in turn.
-            let how = [Restore::Copied, Restore::CopiedWithTime, Restore::Moved][n % 3];
-            let case =
-                format!("{kind:?}-{how:?}-journal-{journal}-{upgrade_stops:?}-{recovery_stops:?}");
-            a_restore_is_what_opens(&case, kind, how, journal, *upgrade_stops, *recovery_stops);
+        for stop in every_point().filter(|p| !(journal && *p == Point::LogFound)) {
+            let case = format!("{kind:?}-journal-{journal}-{stop:?}");
+            let name = format!("restore-{case}");
+            let db = if journal {
+                Database::with_hot_journal(&name)
+            } else {
+                Database::new(&name)
+            };
+            let backup = db.backup(kind);
+            let expected = fixtures::notes_of_copy(&backup);
+            db.upgrade_killed_at(&format!("{stop:?}"));
+
+            db.restore(&backup);
+            drop(db.place().open(&sets()).expect("open the backup"));
+
+            assert!(!staging_path(&db.path).exists(), "{case}");
+            assert!(
+                fixtures::notes(&db.path, "notes") == expected,
+                "{case}: not what the backup holds; beside it: {:?}",
+                db.names()
+            );
+            upgrade(&db.path).expect("the restored database upgrades");
         }
     }
-    // The old main file's own bytes, every way, where its log is aside.
-    for how in [Restore::Copied, Restore::CopiedWithTime, Restore::Moved] {
-        for stop in [Point::FirstSetAside, Point::SetAside] {
-            let case = format!("same-{how:?}-{stop:?}");
-            a_restore_is_what_opens(&case, Backup::SameMain, how, false, stop, None);
-        }
-    }
-}
-
-fn a_restore_is_what_opens(
-    case: &str,
-    kind: Backup,
-    how: Restore,
-    journal: bool,
-    upgrade_stops: Point,
-    recovery_stops: Option<Point>,
-) {
-    let name = format!("restore-{case}");
-    let db = if journal {
-        Database::with_hot_journal(&name)
-    } else {
-        Database::new(&name)
-    };
-    let backup = db.backup(kind);
-    let expected = fixtures::notes_of_copy(&backup);
-    db.upgrade_killed_at(&format!("{upgrade_stops:?}"));
-    if let Some(point) = recovery_stops {
-        db.recovery_killed_at(point);
-    }
-
-    db.restore(&backup, how);
-    drop(db.place().open(&sets()).expect("open the backup"));
-
-    assert!(!staging_path(&db.path).exists(), "{case}");
-    assert!(
-        fixtures::notes(&db.path, "notes") == expected,
-        "{case}: not what the backup holds; beside it: {:?}",
-        db.names()
-    );
-    upgrade(&db.path).expect("the restored database upgrades");
-}
-
-/// What a restore takes out of the way is kept, not deleted.
-#[test]
-fn the_old_log_is_kept_when_a_backup_was_restored() {
-    for (journal, stop, log) in [
-        (false, Point::SetAside, "original-wal"),
-        (true, Point::SetAside, "original-journal"),
-        (true, Point::Copied, "original-journal"),
-    ] {
-        let name = format!("kept-{journal}-{stop:?}");
-        let db = if journal {
-            Database::with_hot_journal(&name)
-        } else {
-            Database::new(&name)
-        };
-        let suffix = if journal { "-journal" } else { "-wal" };
-        let old = std::fs::read(db.file(suffix)).expect("the old log");
-        let backup = db.backup(Backup::Other);
-        db.upgrade_killed_at(&format!("{stop:?}"));
-
-        db.restore(&backup, Restore::Copied);
-        db.recover_by_opening();
-
-        let kept = db.file(&format!(".interrupted-upgrade-1/{log}"));
-        assert!(std::fs::read(kept).expect("kept") == old, "{name}");
-    }
-}
-
-/// A change of permissions is no restore: a log still beside the database
-/// stays there.
-#[test]
-fn a_log_in_place_stays_when_only_permissions_changed() {
-    let db = Database::new("chmod");
-    let before = db.bytes();
-    db.upgrade_killed_at(&format!("{:?}", Point::Synced));
-    std::fs::set_permissions(&db.path, std::fs::Permissions::from_mode(0o600)).expect("set mode");
-
-    db.recover_by_opening();
-
-    assert!(db.bytes() == before, "the log was taken");
-    db.assert_old();
-}
-
-/// Each folder that is kept has its own name.
-#[test]
-fn a_second_interrupted_upgrade_does_not_replace_what_the_first_left() {
-    let db = Database::new("left-twice");
-    std::fs::create_dir(db.file(".interrupted-upgrade-1")).expect("an earlier one");
-    db.upgrade_killed_at(&format!("{:?}", Point::SetAside));
-    std::fs::write(db.file("-wal"), "another program's log").expect("a new log");
-
-    db.recover_by_opening();
-
-    assert!(db.file(".interrupted-upgrade-2/original-wal").exists());
 }
 
 /// A file system without `flock`.
@@ -743,9 +837,7 @@ fn an_open_goes_on_when_another_has_finished_the_recovery() {
 #[test]
 fn limit_an_idle_program_in_a_rollback_journal_mode_is_not_seen() {
     let db = Database::new("limit-idle");
-    Connection::open(&db.path)
-        .and_then(|c| c.pragma_update(None, "journal_mode", "DELETE"))
-        .expect("DELETE mode");
+    in_delete_mode(&db);
     let holder = db.held_by("idle");
 
     upgrade(&db.path).expect("the upgrade does not see the program");
@@ -772,24 +864,6 @@ fn limit_a_program_that_takes_no_lock_is_neither_seen_nor_kept_out() {
 
     assert_eq!(upgrading.resume(), "upgraded");
     db.assert_upgraded();
-}
-
-/// A limit: after an interruption between setting the log aside and the
-/// rename, a program that does not know the guard reads the main file
-/// without its log. If it only read, recovery still gives every commit
-/// back. SQLite applies whatever log sits beside a main file, so no order
-/// of renames closes this.
-#[test]
-fn limit_a_program_without_the_guard_that_opens_first_misses_the_log() {
-    let db = Database::new("limit-first");
-    let before = db.bytes();
-    db.upgrade_killed_at(&format!("{:?}", Point::SetAside));
-
-    assert_eq!(fixtures::notes(&db.path, "notes").len(), IN_MAIN);
-
-    db.recover_by_opening();
-    assert!(db.main() == before.0, "the original changed");
-    db.assert_old();
 }
 
 #[test]

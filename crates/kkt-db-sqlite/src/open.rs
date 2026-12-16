@@ -499,10 +499,8 @@ impl SqlitePlace {
     /// returns, the upgraded file is closed; open it as usual.
     ///
     /// The upgrade is offline. No other program may have the database open
-    /// from its start to its end, and after one that was interrupted, none
-    /// may open it until an open through this crate has finished the
-    /// recovery. This crate's own opens keep to that by themselves. The
-    /// upgrade also refuses to start while another process holds SQLite's
+    /// from its start to its end. This crate's own opens keep to that by
+    /// themselves. The upgrade also refuses to start while another process holds SQLite's
     /// default locks on the database, and keeps such a process out until
     /// the end. It cannot see a connection that takes no lock: one opened
     /// `immutable=1` or with locking off, an idle one to a file in a
@@ -510,13 +508,15 @@ impl SqlitePlace {
     /// Nor can it see a connection of this process made outside this
     /// crate. Those are the operator's to stop.
     ///
-    /// An error says whether the original was changed; until the copy takes
-    /// its place, it and the files beside it stay byte for byte as they
-    /// were. If the process ends at any point, the next open through this
-    /// crate finds the old database with every commit, or the upgraded one.
-    /// If by then the database was replaced, as when a backup was restored,
-    /// or changed, that open uses it as it is, and moves what the upgrade
-    /// had set aside to `<database>.interrupted-upgrade-<n>/`.
+    /// Before the copy, SQLite writes what is in the database's log into its
+    /// main file, as it does when a program closes the database. That is all
+    /// that is written to the original: until the copy takes its place, an
+    /// error leaves it with the same rows, and says it was not changed. If
+    /// the process ends at any point, the file in place is the old database
+    /// with every commit, or the upgraded one, for any program that opens
+    /// it; the next open through this crate removes the unfinished copy.
+    /// Nothing is ever put back beside the database, so a backup restored
+    /// over it by then is what opens.
     ///
     /// The upgrade needs file locks (`flock`). Where the file system has
     /// none, it is refused before anything is written, though the database

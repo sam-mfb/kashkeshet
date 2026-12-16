@@ -19,7 +19,7 @@
 //! until the database is closed. An upgrade that cannot be made in place
 //! ([`SqlitePlace::upgrade_staged`]) is made on a copy in
 //! `<database>.staging/`, which then takes the original's place; the next
-//! open finishes one that was interrupted.
+//! open clears away what an interrupted one left.
 
 mod adopt;
 mod conn;

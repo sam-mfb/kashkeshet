@@ -1,12 +1,11 @@
 //! Databases to upgrade, the stand-in upgrade, and the child processes that
-//! hold, upgrade or recover a database.
+//! hold, write or upgrade a database.
 
-use super::super::{Point, StepError, beside, recover_at, staging_path, upgrade_at};
+use super::super::{Point, StepError, beside, staging_path, upgrade_at};
 use crate::guard::{Guard, IfMissing, Locking};
 use crate::{Options, SqlitePlace};
 use kkt_db::{Column, DbError, Set, Step, Table};
 use rusqlite::Connection;
-use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -17,6 +16,10 @@ use std::time::Duration;
 pub const IN_MAIN: usize = 20;
 /// Notes committed after those, which are only in the log.
 pub const IN_LOG: usize = 30;
+
+/// How a program that commits a note goes on: it stays, closes the database,
+/// or is killed with the note only in its log.
+pub const WRITERS: [&str; 3] = ["commit-and-stay", "commit-and-close", "commit-and-die"];
 
 /// Where a child is killed inside the stand-in upgrade's transaction.
 pub const IN_TRANSACTION: &str = "in-transaction";
@@ -100,17 +103,8 @@ pub fn notes_of_copy(backup: &Path) -> Vec<(i64, String)> {
 pub enum Backup {
     /// A backup made by kkt, with other notes.
     Other,
-    /// The main file as it was when the upgrade began, without its log:
-    /// the same bytes and the same time.
+    /// The main file as it was when the upgrade began, without its log.
     SameMain,
-}
-
-/// How a backup is put in the database's place: as `cp`, `cp -p` or `mv`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Restore {
-    Copied,
-    CopiedWithTime,
-    Moved,
 }
 
 /// The stand-in upgrade: `notes` to `notes_v2` in one transaction, with a
@@ -253,12 +247,17 @@ impl Database {
     }
 
     /// Finishes what was left unfinished, as every open does before SQLite
-    /// sees the database. SQLite itself is left out, because it changes the
-    /// files a test then compares.
+    /// sees the database.
     pub fn recover_by_opening(&self) {
-        assert!(staging_path(&self.path).exists(), "nothing to recover");
         drop(Guard::for_open(&self.path, IfMissing::Make, Locking::SYSTEM).expect("recover"));
         assert!(!staging_path(&self.path).exists());
+    }
+
+    /// SQLite writes what its log holds into the main file, as when a
+    /// program closes the database.
+    pub fn close_cleanly(&self) {
+        drop(self.place().open(&sets()).expect("open"));
+        assert_eq!(self.names(), ["kkt.db"]);
     }
 
     /// A backup of the database from before its latest changes.
@@ -267,14 +266,6 @@ impl Database {
         match kind {
             Backup::SameMain => {
                 std::fs::copy(&self.path, &backup).expect("copy the main file");
-                let time = std::fs::metadata(&self.path)
-                    .and_then(|m| m.modified())
-                    .expect("its time");
-                File::options()
-                    .write(true)
-                    .open(&backup)
-                    .and_then(|f| f.set_modified(time))
-                    .expect("keep its time");
             }
             Backup::Other => {
                 let older = self.dir.join("older.db");
@@ -297,29 +288,14 @@ impl Database {
 
     /// Restores a backup as the documentation says: the `-wal` and `-shm`
     /// go, and the backup takes the database's place.
-    pub fn restore(&self, backup: &Path, how: Restore) {
+    pub fn restore(&self, backup: &Path) {
         for suffix in ["-wal", "-shm"] {
             let file = self.file(suffix);
             if file.exists() {
                 std::fs::remove_file(file).expect("remove a file beside it");
             }
         }
-        match how {
-            Restore::Moved => std::fs::rename(backup, &self.path).expect("move the backup"),
-            Restore::Copied | Restore::CopiedWithTime => {
-                std::fs::copy(backup, &self.path).expect("copy the backup");
-            }
-        }
-        if how == Restore::CopiedWithTime {
-            let time = std::fs::metadata(backup)
-                .and_then(|m| m.modified())
-                .expect("its time");
-            File::options()
-                .write(true)
-                .open(&self.path)
-                .and_then(|f| f.set_modified(time))
-                .expect("keep its time");
-        }
+        std::fs::copy(backup, &self.path).expect("copy the backup");
     }
 
     /// The names beside the database, the guard left out.
@@ -331,6 +307,26 @@ impl Database {
             .collect();
         names.sort();
         names
+    }
+
+    /// The main file alone is the old database, with every commit.
+    pub fn assert_whole_and_old(&self) {
+        assert_eq!(self.names(), ["kkt.db"]);
+        assert_eq!(self.notes_without_log(), self.expected);
+    }
+
+    /// Another program, `how` of [`WRITERS`], opens the database as kkt
+    /// 1.1.0 does and commits a note. It is returned if it stays.
+    pub fn written_by(&mut self, how: &str) -> Option<Held> {
+        let next = self.expected.len();
+        self.expected
+            .push((next as i64 + 1, format!("note {next}")));
+        if how == "commit-and-stay" {
+            return Some(Held::start(self.child(how)));
+        }
+        let status = ended(self.child(how));
+        assert_eq!(status.success(), how == "commit-and-close", "{how}");
+        None
     }
 
     pub fn assert_old(&self) {
@@ -367,12 +363,6 @@ impl Database {
     pub fn upgrade_killed_at(&self, point: &str) -> ExitStatus {
         let mut child = self.child("upgrade");
         child.env(KILL, point);
-        ended(child)
-    }
-
-    pub fn recovery_killed_at(&self, point: Point) -> ExitStatus {
-        let mut child = self.child("recover");
-        child.env(KILL, format!("{point:?}"));
         ended(child)
     }
 
@@ -506,6 +496,16 @@ fn die() -> ! {
     }
 }
 
+/// The connections kkt 1.1.0 keeps: the writer, then its readers.
+fn open_like_1_1_0(db: &Path) -> Vec<Connection> {
+    let writer = Connection::open(db).expect("open the writer");
+    writer
+        .pragma_update(None, "journal_mode", "WAL")
+        .expect("WAL mode");
+    let readers = (0..4).map(|_| crate::open::read_only(db).expect("open a reader"));
+    std::iter::once(writer).chain(readers).collect()
+}
+
 /// What a child does, as its environment says; nothing in a test run that
 /// includes ignored tests.
 pub fn run_child() {
@@ -541,12 +541,6 @@ pub fn run_child() {
                 Err(e) => say(&e.to_string()),
             }
         }
-        "recover" => {
-            let _guard = Guard::exclusive(&db, Locking::SYSTEM)
-                .expect("lock")
-                .expect("free");
-            recover_at(&db, &mut at).expect("recover");
-        }
         "idle" | "reading" => {
             let conn = Connection::open(&db).expect("open");
             if role == "reading" {
@@ -563,14 +557,24 @@ pub fn run_child() {
             hold();
         }
         "like-1.1.0" => {
-            let writer = Connection::open(&db).expect("open the writer");
-            writer
-                .pragma_update(None, "journal_mode", "WAL")
-                .expect("WAL mode");
-            let _readers: Vec<Connection> = (0..4)
-                .map(|_| crate::open::read_only(&db).expect("open a reader"))
-                .collect();
+            let _open = open_like_1_1_0(&db);
             hold();
+        }
+        "commit-and-stay" | "commit-and-close" | "commit-and-die" => {
+            let open = open_like_1_1_0(&db);
+            open[0]
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .expect("no checkpoints");
+            let next: i64 = open[0]
+                .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+                .expect("count");
+            let next = usize::try_from(next).expect("a count");
+            add_notes(&open[0], next..next + 1);
+            match role.as_str() {
+                "commit-and-stay" => hold(),
+                "commit-and-die" => die(),
+                _ => {}
+            }
         }
         other => panic!("no child does {other}"),
     }

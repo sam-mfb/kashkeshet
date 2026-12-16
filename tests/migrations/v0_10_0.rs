@@ -402,7 +402,9 @@ async fn a_next_database_with_swarms_is_adopted_too() {
 
 /// Upgraded on a copy, the 0.10.0 database ends as it does when it is
 /// opened, with what was committed only in its log; and an upgrade that
-/// fails after the copy was adopted leaves a 0.10.0 database.
+/// fails after the copy was adopted leaves the 0.10.0 database as SQLite
+/// alone leaves it when a program opens and closes it: nothing is adopted
+/// or migrated in place.
 #[tokio::test]
 async fn a_v0_10_0_database_upgrades_on_a_copy() {
     use kkt_db_sqlite::{Options, SqlitePlace, UpgradeError};
@@ -423,8 +425,18 @@ async fn a_v0_10_0_database_upgrades_on_a_copy() {
             std::fs::copy(from, to).expect("copy");
         }
     }
-    let bytes = || files(&path).map(|f| std::fs::read(f).expect("read"));
-    let before = bytes();
+    let before = files(&path).map(|f| std::fs::read(f).expect("read"));
+    let again = |name: &str| {
+        let file = dir.join(name);
+        for (to, bytes) in files(&file).iter().zip(&before) {
+            std::fs::write(to, bytes).expect("the 0.10.0 database again");
+        }
+        file
+    };
+    let closed = again("closed.db");
+    Connection::open(&closed)
+        .and_then(|c| c.query_row("SELECT count(*) FROM agents", [], |_| Ok(())))
+        .expect("open and close");
     let place =
         SqlitePlace::new(&path, Options::DEFAULT).adopting(kkt_rules::legacy("too old".into()));
 
@@ -438,17 +450,19 @@ async fn a_v0_10_0_database_upgrades_on_a_copy() {
         matches!(failed, UpgradeError::NotChanged { .. }),
         "{failed}"
     );
-    assert!(bytes() == before, "the 0.10.0 database changed");
+    let [main, log] = files(&path);
+    assert!(
+        std::fs::read(main).expect("read") == std::fs::read(&closed).expect("read"),
+        "the 0.10.0 database changed"
+    );
+    assert!(!log.exists(), "its log is in it");
 
     place
         .upgrade_staged(|copy| copy.open(&[kkt_rules::schema()]).map(drop))
         .expect("upgrade");
 
     assert_eq!(shape(&path), new_shape("v0_10_0-staged-new"));
-    let opened = dir.join("opened.db");
-    for (from, bytes) in files(&opened).iter().zip(&before) {
-        std::fs::write(from, bytes).expect("the 0.10.0 database again");
-    }
+    let opened = again("opened.db");
     let mut reads = Vec::new();
     for path in [&path, &opened] {
         let db = kashkeshet::machine::database::open(path).expect("open");
