@@ -31,7 +31,7 @@ the section for `X.Y.Z`.
   2, which the rules can no longer read. A message's ID is its number in its
   swarm, so a second swarm's IDs start at 1. The operator is no longer a row.
 - **`kkt-db-sqlite`** adds `SqlitePlace::create_plans`,
-  `open_snapshot_plans` and `snapshot_upgrades`.
+  `open_snapshot_plans` and `snapshot_has_table`.
 - **`kkt-records`** is a new crate with the records every level shares.
   `kkt-api-agent` re-exports them, so their old paths still work. It adds
   `OrgId`, `UserId` and `Scope`. `Permissions::of` now also takes a scope,

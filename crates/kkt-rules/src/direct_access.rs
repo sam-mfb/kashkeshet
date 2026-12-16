@@ -68,8 +68,8 @@ impl DirectAccess {
             .await
     }
 
-    /// As [`DirectAccess::highest_message_id`], in a database from before
-    /// the core's version [`BY_ORG`](crate::BY_ORG), such as the backup made
+    /// As [`DirectAccess::highest_message_id`], in a database without
+    /// [`MESSAGES_BY_ORG`](crate::MESSAGES_BY_ORG), such as the backup made
     /// before an upgrade.
     pub async fn highest_message_id_before_orgs(&self, operator: &Operator) -> Result<Option<i64>> {
         self.may(operator, Permission::Read, Scope::Server)?;
