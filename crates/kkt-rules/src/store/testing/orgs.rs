@@ -10,7 +10,7 @@
 //! each one itself.
 
 use super::*;
-use kkt_db::{Condition, ConstraintKind, DbError, Insert, Select, Update, col};
+use kkt_db::{Condition, ConstraintKind, DbError, Insert, Select, Sort, Update, col};
 
 const LANE: &str = "shared-lane";
 /// A handle only the second org has.
@@ -125,13 +125,19 @@ pub(super) async fn orgs_stay_apart(
         .map_err(|e| e.to_string())??;
     for (what, change) in ties.changes() {
         let refused = db
-            .write(move |w| match change(w.0) {
-                Err(DbError::Constraint {
-                    kind: ConstraintKind::Reference,
-                    ..
-                }) => Ok(None),
-                Err(other) => Ok(Some(format!("failed, but as {other:?}"))),
-                Ok(()) => Err(StoreError::Database("the database took it".into())),
+            .write(move |w| {
+                let before = tied_rows(w.0)?;
+                match change(w.0) {
+                    Err(DbError::Constraint {
+                        kind: ConstraintKind::Reference,
+                        ..
+                    }) => {}
+                    Err(other) => return Ok(Some(format!("failed, but as {other:?}"))),
+                    Ok(()) => return Ok(Some("was taken by the database".into())),
+                }
+                // In the same write, so before anything is rolled back.
+                let left = tied_rows(w.0)? != before;
+                Ok::<_, StoreError>(left.then(|| "was refused, but left something".into()))
             })
             .await
             .map_err(|e| format!("{what}: {e}"))?;
@@ -140,6 +146,21 @@ pub(super) async fn orgs_stay_apart(
         }
     }
     Ok(())
+}
+
+/// What the changes in [`Ties::changes`] would add to or alter.
+fn tied_rows(c: &kkt_db::Connection<'_>) -> Result<Vec<Vec<kkt_db::Value>>, DbError> {
+    let mut rows = Vec::new();
+    for (table, columns) in [
+        ("agents_v2", &["id", "lane_id"][..]),
+        ("channels_v2", &["id", "owner", "note_edited_by"]),
+        ("messages_v2", &["id"]),
+        ("change_log", &["id"]),
+    ] {
+        let select = Select::columns(table, columns).order(Sort::asc(col("id")));
+        rows.extend(c.select(&select)?.into_iter().map(|row| row.into_values()));
+    }
+    Ok(rows)
 }
 
 fn reads_and_changes(

@@ -59,6 +59,7 @@ async fn an_unknown_bearer_gets_nothing() {
     ] {
         for (tool, arguments) in [
             ("register", json!({})),
+            ("list_lanes", json!({})),
             ("whoami", json!({ "token": token })),
             ("list_channels", json!({ "token": token })),
         ] {
