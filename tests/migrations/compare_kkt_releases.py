@@ -682,27 +682,84 @@ def newer(root, old, candidate):
         return differences
 
 
-def stale_ties(root, old, candidate):
-    def setup(connection):
-        connection.execute(
-            "UPDATE agents SET last_seen = '2026-10-01T09:00:00Z' WHERE hidden = 0"
-        )
+def tied_avatar_payloads(baseline, candidate, registrations):
+    """Return an error if data changes or the order moves an unrelated pair."""
+    if baseline[0] or candidate[0]:
+        return f"the stale-avatar request failed: {baseline}, {candidate}"
+    before, after = baseline[1], candidate[1]
+    original = before["agents"]
+    current = after["agents"]
+    if sorted(original, key=lambda a: a["handle"]) != sorted(
+        current, key=lambda a: a["handle"]
+    ) or {k: v for k, v in before.items() if k != "agents"} != {
+        k: v for k, v in after.items() if k != "agents"
+    }:
+        return "the stale avatars differ beyond their order"
 
-    with server(old, root / "old", setup) as left, server(
-        candidate, root / "new", setup
-    ) as right:
-        arguments = {"idle_hours": 1, "format": "json"}
-        original, upgraded = [
-            request(instance, "list_stale_agents", arguments, admin=True)
-            for instance in (left, right)
-        ]
-    if original != upgraded:
-        print(
-            f"Stale avatars with tied timestamps:\n1.1.0 {original}\nCandidate {upgraded}"
+    positions = {avatar["handle"]: index for index, avatar in enumerate(current)}
+    for first, second in itertools.combinations(original, 2):
+        a, b = first["handle"], second["handle"]
+        if positions[a] < positions[b]:
+            continue
+        first_row, first_time = registrations[a]
+        second_row, second_time = registrations[b]
+        same_registration_second = first_time == second_time
+        registration_clock_went_back = (first_row < second_row) != (
+            first_time < second_time
         )
-        return 1
-    print("Stale avatars with tied timestamps: identical")
-    return 0
+        if first["last_seen"] != second["last_seen"] or not (
+            same_registration_second or registration_clock_went_back
+        ):
+            return f"unexpected ordering change for {a} and {b}"
+    return None
+
+
+def stale_ties(root, old, candidate):
+    failures = 0
+    for case in ("ordinary", "same registration second", "clock setback"):
+        scenario = root / case.replace(" ", "-")
+        scenario.mkdir()
+        registrations = {}
+
+        def setup(connection):
+            connection.execute(
+                "UPDATE agents SET last_seen = '2026-10-01T09:00:00Z' WHERE hidden = 0"
+            )
+            connection.execute(
+                "UPDATE agents SET last_seen = '2026-10-01T09:00:01Z' "
+                "WHERE name = 'brave-otter'"
+            )
+            if case != "clock setback":
+                connection.execute(
+                    "UPDATE agents SET created_at = printf('2026-09-01T00:00:%02dZ', rowid)"
+                )
+            if case == "same registration second":
+                connection.execute(
+                    "UPDATE agents SET created_at = '2026-09-01T00:00:05Z' "
+                    "WHERE name IN ('quiet-lynx', 'soft-anchovy')"
+                )
+            registrations.update(
+                (name, (rowid, created_at))
+                for name, rowid, created_at in connection.execute(
+                    "SELECT name, rowid, created_at FROM agents WHERE hidden = 0"
+                )
+            )
+
+        with server(old, scenario / "old", setup) as left, server(
+            candidate, scenario / "new", setup
+        ) as right:
+            arguments = {"idle_hours": 1, "format": "json"}
+            original, upgraded = [
+                request(instance, "list_stale_agents", arguments, admin=True)
+                for instance in (left, right)
+            ]
+        problem = tied_avatar_payloads(original, upgraded, registrations)
+        if problem:
+            failures += 1
+            print(f"Stale avatar ordering ({case}): {problem}", flush=True)
+        else:
+            print(f"Stale avatar ordering ({case}): matched", flush=True)
+    return failures
 
 
 def main():
