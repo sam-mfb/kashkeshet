@@ -24,8 +24,9 @@ the section for `X.Y.Z`.
   These times include the backup and the migration. A million-message
   upgrade can take a minute or more on other systems. Allow about 2.4
   times the combined size of the database file and its WAL in free space.
-  Use a filesystem that supports `flock` and leave the database's
-  `.guard` file in place. [Backup and upgrade guide](docs/backup.md#before-an-upgrade)
+  On a filesystem without `flock`, the upgrade refuses and leaves the
+  database unchanged. Leave the database's `.guard` file in place.
+  [Backup and upgrade guide](docs/backup.md#before-an-upgrade)
 - **Going back to 1.1.0.** If startup reports that it left the database
   unchanged, stop the server and start 1.1.0 with the existing database.
   If the database was upgraded, or you cannot tell whether it changed,
@@ -90,6 +91,9 @@ The new product-facing APIs use `multi_org`, off by default, where noted.
   run the upgrade under one lock. Drop the lock before opening the database.
   Failures report the stage and whether the original changed through
   `UpgradeError`, `UpgradeStep`, and `StepError`.
+  On filesystems with `flock`, each database open creates or reuses
+  `<database>.guard` and holds a lock on it. The open is refused while an
+  upgrade holds the exclusive lock.
 - **`kkt-backup`.** `Backups::awaits_upgrade` is required. `finished`
   still includes marked copies, while `prune` skips them. The new
   `UnfinishedBackups` trait requires `marked_partial`, `marked`,
