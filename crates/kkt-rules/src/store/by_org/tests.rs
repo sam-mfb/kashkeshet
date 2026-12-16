@@ -959,6 +959,37 @@ async fn a_copy_that_goes_wrong_is_caught_and_changes_nothing() {
     }
 }
 
+/// A change made outside any server run is recorded with no run, and one
+/// that names a run names one there is.
+#[tokio::test]
+async fn a_change_is_logged_with_its_run_or_with_none() {
+    for place in places() {
+        let db = place.open_plans(&[plan()]).expect("version 3");
+        let logged = |run: Option<i64>| {
+            row!(
+                "change_log",
+                at = T,
+                run_id = run,
+                surface = "command-line",
+                kind = "revoke",
+                subject = "someone"
+            )
+        };
+        write(&*db, vec![logged(None)]).await.expect("no run");
+        let refused = write(&*db, vec![logged(Some(7))]).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DbError::Constraint {
+                    kind: ConstraintKind::Reference,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn later_migrations_and_a_products_own_tables_build_on_version_3() {
     for place in places() {
