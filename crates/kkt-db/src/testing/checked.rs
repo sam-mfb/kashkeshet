@@ -504,6 +504,24 @@ async fn checked_constraints(place: Box<dyn CheckedPlace>) {
     .unwrap();
 }
 
+/// What [`matching_changes`] has in its two tables.
+async fn matched_rows(db: &dyn Backend) -> Vec<(i64, Option<i64>, String)> {
+    BackendExt::read(db, |c| {
+        let mut all = Vec::new();
+        for table in ["tree", "leaves"] {
+            let rows = c.select(
+                &Select::columns(table, &["id", "owner", "label"]).order(Sort::asc(col("id"))),
+            )?;
+            for row in rows {
+                all.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            }
+        }
+        Ok::<_, DbError>(all)
+    })
+    .await
+    .unwrap()
+}
+
 /// Every way a change can leave a row at odds with the row it refers to is
 /// refused: the row's own change, alone or among rows that still agree, a
 /// change to the row it refers to, and either in a table that refers to
@@ -550,6 +568,8 @@ async fn matching_changes(place: Box<dyn CheckedPlace>) {
         c.insert(&row("tree", 3, None, "green"))?;
         c.insert(&row("leaves", 1, Some(3), "green"))?;
         c.insert(&row("leaves", 2, None, "red"))?;
+        c.insert(&row("tree", 4, None, "blue"))?;
+        c.insert(&row("leaves", 3, Some(4), "blue"))?;
         Ok::<_, DbError>(())
     })
     .await
@@ -557,12 +577,13 @@ async fn matching_changes(place: Box<dyn CheckedPlace>) {
 
     let id = |id: i64| Condition::Eq(col("id"), id.into());
     let relabel = |table, rows| Update::new(table, rows).set("label", "red");
+    let before = matched_rows(&*db).await;
     for (what, table, change) in [
         ("a row's own label", "leaves", relabel("leaves", id(1))),
         (
-            "one row among others",
+            "a later row, where the first still agrees",
             "leaves",
-            relabel("leaves", Condition::True),
+            Update::new("leaves", Condition::True).set("label", "green"),
         ),
         (
             "the row it refers to",
@@ -595,6 +616,7 @@ async fn matching_changes(place: Box<dyn CheckedPlace>) {
             }),
             "{what}"
         );
+        assert_eq!(matched_rows(&*db).await, before, "{what}");
     }
     // A change that leaves every row in agreement is allowed.
     BackendExt::write(&*db, move |c| {
