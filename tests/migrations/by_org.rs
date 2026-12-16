@@ -1,14 +1,17 @@
-//! The core's version 3 ([`kkt_rules::plan`]) on the 1.1.0 fixture, on
-//! kkt-db's databases in memory: the fixture is read through kkt-db-sqlite
-//! and written again, row by row and key by key, into each.
+//! The core's version 3 ([`kkt_rules::plan`]) on databases older versions
+//! left: the 1.1.0 and 0.10.0 files themselves, and the 1.1.0 one on
+//! kkt-db's databases in memory, where it is written again row by row and
+//! key by key.
 
-use super::{temp_dir, v1_1_0};
+use super::{temp_dir, v0_10_0, v1_1_0};
 use kkt_db::testing::{CheckedPlace, FastPlace, MemoryPlace};
 use kkt_db::{
-    Backend, BackendExt, ColumnType, Condition, Connection, DbError, Delete, Field, Insert,
-    Operand, Schema, Select, Sort, Table, Value, col, through,
+    Backend, BackendExt, CheckedMigration, ColumnType, Condition, Connection, DbError, Delete,
+    Field, Insert, Migration, Operand, Pair, Plan, Related, Schema, Select, Sort, Table, Value,
+    col, through,
 };
 use kkt_db_sqlite::{Options, SqlitePlace};
+use std::path::Path;
 use std::sync::Arc;
 
 /// Every value of every row of `table`, by primary key.
@@ -223,6 +226,79 @@ fn the_same() -> Vec<Same> {
     ]
 }
 
+/// What every old table says, for [`holds`] to find in the new ones.
+async fn said(db: &dyn Backend) -> Vec<Vec<Vec<Value>>> {
+    let mut was = Vec::new();
+    for (old, _, pairs) in the_same() {
+        let fields: Vec<_> = pairs.into_iter().map(|(old, _)| old).collect();
+        let order = fields[..2].to_vec();
+        was.push(read(db, old, fields, order).await);
+    }
+    was
+}
+
+/// The highest message ID and membership key ever given.
+#[derive(Clone, Copy)]
+struct Counters {
+    messages: i64,
+    memberships: i64,
+}
+
+const V1_1_0: Counters = Counters {
+    messages: v1_1_0::MESSAGES_COUNTER,
+    memberships: v1_1_0::MEMBERSHIPS_COUNTER,
+};
+
+/// Requires `db`, at version 3, to say what `was` said, all of it in the
+/// main org and the main user's, and to go on counting from `counters`.
+async fn holds(db: &dyn Backend, was: Vec<Vec<Vec<Value>>>, counters: Counters) {
+    for ((_, new, pairs), was) in the_same().into_iter().zip(was) {
+        let fields: Vec<_> = pairs.into_iter().map(|(_, new)| new).collect();
+        let order = fields[..2].to_vec();
+        assert!(!was.is_empty(), "nothing to find in {new}");
+        assert_eq!(read(db, new, fields, order).await, was, "{new}");
+    }
+    for (table, fields, expected) in [
+        ("agents_v2", ["org", "owner"], ["org_main", "user_main"]),
+        ("channels_v2", ["org", "swarm"], ["org_main", "sw_main"]),
+        ("messages_v2", ["org", "swarm"], ["org_main", "sw_main"]),
+    ] {
+        for row in read(db, table, fields.map(col).to_vec(), vec![]).await {
+            assert_eq!(row, expected.map(Value::from), "{table}");
+        }
+    }
+
+    // The next message and membership go on past the deleted ones. The
+    // member joins a channel it is not in.
+    let next = counters.messages + 1;
+    let fields = vec![col("swarm"), col("next")];
+    let numbers = read(db, "message_numbers", fields, vec![]).await;
+    assert_eq!(numbers, [["sw_main".into(), Value::Int(next)]]);
+    let given = BackendExt::write(db, move |c| {
+        let elsewhere = Condition::not(Condition::exists(
+            Related::new("memberships_v2", "channel_id", "id")
+                .filter(Condition::Eq(col("agent_id"), 1.into())),
+        ));
+        let channel = c.first(&Select::columns("channels_v2", &["id"]).filter(elsewhere))?;
+        let channel: String = channel.expect("a channel").get(0)?;
+        let message = Insert::new("messages_v2")
+            .value("org", "org_main")
+            .value("swarm", "sw_main")
+            .value("number", next)
+            .value("channel_id", &channel)
+            .value("agent_id", 1)
+            .value("body", "next")
+            .value("created_at", "t");
+        let member = Insert::new("memberships_v2")
+            .value("channel_id", &channel)
+            .value("agent_id", 1)
+            .value("joined_at", "t");
+        Ok::<_, DbError>((c.insert(&message)?, c.insert(&member)?))
+    });
+    let expected = (Some(next), Some(counters.memberships + 1));
+    assert_eq!(given.await.expect("the next of each"), expected);
+}
+
 #[tokio::test]
 async fn a_v1_1_0_database_moves_to_the_main_org_with_every_row() {
     let places: [Box<dyn CheckedPlace>; 2] = [
@@ -230,59 +306,112 @@ async fn a_v1_1_0_database_moves_to_the_main_org_with_every_row() {
         Box::new(MemoryPlace::new()),
     ];
     for place in places {
-        let db = fixture_in(&*place).await;
-        let mut was = Vec::new();
-        for (old, _, pairs) in the_same() {
-            let fields: Vec<_> = pairs.into_iter().map(|(old, _)| old).collect();
-            let order = fields[..2].to_vec();
-            was.push(read(&*db, old, fields, order).await);
-        }
-
-        let applied = place
-            .migrate_plans(&[kkt_rules::plan()])
-            .expect("version 3");
+        let was = said(&*fixture_in(&*place).await).await;
+        let applied = place.migrate_plans(&[kkt_rules::plan()]);
+        let applied = applied.expect("version 3");
         assert_eq!((applied[0].from, applied[0].to), (2, 3));
         let db = place.open_plans(&[kkt_rules::plan()]).expect("version 3");
-
-        for ((_, new, pairs), was) in the_same().into_iter().zip(was) {
-            let fields: Vec<_> = pairs.into_iter().map(|(_, new)| new).collect();
-            let order = fields[..2].to_vec();
-            assert_eq!(read(&*db, new, fields, order).await, was, "{new}");
-        }
-        for (table, fields, expected) in [
-            ("agents_v2", ["org", "owner"], ["org_main", "user_main"]),
-            ("channels_v2", ["org", "swarm"], ["org_main", "sw_main"]),
-            ("messages_v2", ["org", "swarm"], ["org_main", "sw_main"]),
-        ] {
-            for row in read(&*db, table, fields.map(col).to_vec(), vec![]).await {
-                assert_eq!(row, expected.map(Value::from), "{table}");
-            }
-        }
-
-        // The next message and membership go on past the deleted ones.
-        let next = v1_1_0::MESSAGES_COUNTER + 1;
-        let numbers = read(
-            &*db,
-            "message_numbers",
-            vec![col("swarm"), col("next")],
-            vec![],
-        );
-        assert_eq!(numbers.await, [["sw_main".into(), Value::Int(next)]]);
-        let given = BackendExt::write(&*db, move |c| {
-            let message = Insert::new("messages_v2")
-                .value("org", "org_main")
-                .value("swarm", "sw_main")
-                .value("number", next)
-                .value("channel_id", v1_1_0::CH_EMPTY)
-                .value("body", "next")
-                .value("created_at", "t");
-            let member = Insert::new("memberships_v2")
-                .value("channel_id", v1_1_0::CH_EMPTY)
-                .value("agent_id", 1)
-                .value("joined_at", "t");
-            Ok::<_, DbError>((c.insert(&message)?, c.insert(&member)?))
-        });
-        let expected = (Some(next), Some(v1_1_0::MEMBERSHIPS_COUNTER + 1));
-        assert_eq!(given.await.expect("the next of each"), expected);
+        holds(&*db, was, V1_1_0).await;
     }
+}
+
+/// The database file at `path`, as kkt opens it.
+fn file(path: &Path) -> SqlitePlace {
+    SqlitePlace::new(path, Options::DEFAULT).adopting(kkt_rules::legacy("too old".into()))
+}
+
+#[tokio::test]
+async fn a_v1_1_0_file_moves_to_the_main_org_with_every_row() {
+    let dir = temp_dir("v1_1_0-file");
+    let before = v1_1_0::copy_fixture(dir.path(), "before.sqlite");
+    let was = said(
+        &*file(&before)
+            .open(&[kkt_rules::schema()])
+            .expect("version 2"),
+    )
+    .await;
+
+    let path = v1_1_0::copy_fixture(dir.path(), "v1_1_0.sqlite");
+    let applied = file(&path).migrate_plans(&[kkt_rules::plan()]);
+    let applied = applied.expect("version 3");
+    assert_eq!((applied[0].from, applied[0].to), (2, 3));
+    let db = file(&path)
+        .open_plans(&[kkt_rules::plan()])
+        .expect("version 3");
+    holds(&*db, was, V1_1_0).await;
+}
+
+/// Adopted and taken to version 3 in one step.
+#[tokio::test]
+async fn a_v0_10_0_file_moves_to_the_main_org_with_every_row() {
+    let dir = temp_dir("v0_10_0-file");
+    let before = dir.join("before.db");
+    v0_10_0::make(&before);
+    let was = said(
+        &*file(&before)
+            .open(&[kkt_rules::schema()])
+            .expect("version 2"),
+    )
+    .await;
+    let counter = |table: &str| {
+        let conn = rusqlite::Connection::open(&before).expect("open");
+        let sql = "SELECT seq FROM sqlite_sequence WHERE name = ?";
+        conn.query_row(sql, [table], |row| row.get(0))
+            .expect("the counter")
+    };
+    let counters = Counters {
+        messages: counter("messages"),
+        memberships: counter("memberships"),
+    };
+
+    let path = dir.join("v0_10_0.db");
+    v0_10_0::make(&path);
+    file(&path)
+        .migrate_plans(&[kkt_rules::plan()])
+        .expect("version 3");
+    let db = file(&path)
+        .open_plans(&[kkt_rules::plan()])
+        .expect("version 3");
+    holds(&*db, was, counters).await;
+}
+
+/// A copy that loses one message is refused by the check, and the file is
+/// byte for byte what it was.
+#[test]
+fn a_file_whose_copy_goes_wrong_is_left_as_it_was() {
+    fn checked(plan: &mut Plan) -> &mut CheckedMigration {
+        match plan.migrations.last_mut() {
+            Some(Migration::Checked(migration)) => migration,
+            _ => panic!("version 3 is a checked migration"),
+        }
+    }
+    fn messages(migration: &mut CheckedMigration) -> &mut Pair {
+        let mut pairs = migration.pairs.iter_mut();
+        pairs
+            .find(|pair| pair.old == "messages")
+            .expect("the messages")
+    }
+    let dir = temp_dir("v1_1_0-broken");
+    let path = v1_1_0::copy_fixture(dir.path(), "v1_1_0.sqlite");
+    let before = std::fs::read(&path).expect("read the file");
+    let mut broken = kkt_rules::plan();
+    messages(checked(&mut broken)).copy = |c| {
+        (messages(checked(&mut kkt_rules::plan())).copy)(c)?;
+        let one = Condition::Eq(col("id"), 1.into());
+        assert_eq!(c.delete(&Delete::new("messages_v2", one))?, 1);
+        Ok(())
+    };
+    let refused = file(&path)
+        .migrate_plans(&[broken])
+        .expect_err("a lost row");
+    assert!(
+        refused
+            .to_string()
+            .contains("messages_v2: rows are missing"),
+        "{refused}"
+    );
+    assert!(
+        std::fs::read(&path).expect("read the file") == before,
+        "the file changed"
+    );
 }
