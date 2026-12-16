@@ -11,6 +11,7 @@
 
 use super::lanes::{LaneWrite, checked_save, write_lane};
 use super::*;
+use crate::audit::{ChangeAt, ChangeAudit, ChangeBy};
 use crate::{LaneRetiredRecord, LaneSourceRecord};
 use std::collections::BTreeSet;
 
@@ -111,8 +112,8 @@ impl DirectAccess {
     pub async fn current_lanes(&self, operator: &Operator) -> Result<Vec<Lane>> {
         self.may(operator, Permission::Read, Scope::Org)?;
         self.db
-            .read(|s, _| {
-                Ok(s.lanes()?
+            .read(|s, swarm| {
+                Ok(s.lanes(&s.org_of(swarm)?)?
                     .into_iter()
                     .filter(|l| l.retired.is_none())
                     .map(Lane::from)
@@ -161,9 +162,12 @@ impl DirectAccess {
         };
         let retire_missing = import.retire_missing;
         let skipped_files: BTreeSet<String> = import.skipped_files.into_iter().collect();
-        let at = clock::to_text(self.clock.now());
+        let audit = ChangeAudit::direct(self.clock.now());
+        let at = audit.at.to_text();
+        let operator = operator.clone();
         self.db
-            .write(move |s, _| {
+            .write(move |s, swarm| {
+                let org = s.org_of(swarm)?;
                 // Found only once something is to change.
                 let mut run_id = None;
                 let mut run = |s: &Writer<'_>| -> Result<i64> {
@@ -182,10 +186,9 @@ impl DirectAccess {
                 let mut done = Vec::new();
                 for save in lanes {
                     let name = save.name.clone();
-                    let found = s.lane(&name)?;
                     let wrote = write_lane(
                         s,
-                        found,
+                        &org,
                         save,
                         &at,
                         &mut run,
@@ -198,10 +201,19 @@ impl DirectAccess {
                         LaneWrite::Saved { created: true, .. } => LaneOutcome::Created,
                         LaneWrite::Saved { version, .. } => LaneOutcome::Updated(version),
                     };
+                    if matches!(outcome, LaneOutcome::Created | LaneOutcome::Updated(_)) {
+                        audit.record(
+                            s,
+                            ChangeBy::Operator(&operator),
+                            ChangeAt::Org(&org),
+                            "import_lane",
+                            &name,
+                        )?;
+                    }
                     done.push(ImportedLane { name, outcome });
                 }
                 if retire_missing {
-                    for lane in s.lanes()? {
+                    for lane in s.lanes(&org)? {
                         if lane.retired.is_some() || names.contains(&lane.name) {
                             continue;
                         }
@@ -214,12 +226,20 @@ impl DirectAccess {
                         }
                         let run_id = run(s)?;
                         s.retire_lane(
+                            &org,
                             &lane.name,
                             &LaneRetiredRecord {
                                 at: at.clone(),
                                 run_id,
                                 by_admin: author.clone(),
                             },
+                        )?;
+                        audit.record(
+                            s,
+                            ChangeBy::Operator(&operator),
+                            ChangeAt::Org(&org),
+                            "retire_lane",
+                            &lane.name,
                         )?;
                         done.push(ImportedLane {
                             name: lane.name,

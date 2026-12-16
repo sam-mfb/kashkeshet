@@ -251,6 +251,9 @@ impl Product {
                 settings: settings.rules,
                 wording: Arc::new(kkt_rules::DefaultWording),
             },
+            kkt_rules::ChangeLogRetention {
+                days: std::num::NonZeroU32::new(90).unwrap(),
+            },
         )
         .await
         .expect("a server run");

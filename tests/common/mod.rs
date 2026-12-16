@@ -206,7 +206,7 @@ pub async fn start_with_clock(config: TestConfig, clock: Arc<dyn Clock>) -> Serv
         let place = kkt_db_sqlite::MemoryPlace::new().expect("an in-memory database");
         Db::new(
             place
-                .open(&[kkt_rules::schema()])
+                .open_plans(&[kkt_rules::plan()])
                 .expect("the core's tables"),
         )
     })
@@ -259,6 +259,9 @@ pub async fn start_on_with_entropy(
             entropy: entropy.clone(),
             settings: rules,
             wording: Arc::new(kkt_rules::DefaultWording),
+        },
+        kkt_rules::ChangeLogRetention {
+            days: std::num::NonZeroU32::new(90).unwrap(),
         },
     )
     .await

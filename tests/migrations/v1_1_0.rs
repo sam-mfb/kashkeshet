@@ -46,12 +46,12 @@ const CH_REVOKED: &str = "ch_2aqdq52d";
 const CH_OWNERLESS: &str = "ch_ofrg9er2";
 const CH_HIDDEN: &str = "ch_t3p69eva";
 const CH_ARCHIVE: &str = "ch_csl6opzt";
-const CH_EMPTY: &str = "ch_mlwctao8";
+pub(super) const CH_EMPTY: &str = "ch_mlwctao8";
 
 const MAX_MESSAGE_ID: i64 = 102;
-const MESSAGES_COUNTER: i64 = 120;
+pub(super) const MESSAGES_COUNTER: i64 = 120;
 const MAX_MEMBERSHIP_SEQ: i64 = 17;
-const MEMBERSHIPS_COUNTER: i64 = 19;
+pub(super) const MEMBERSHIPS_COUNTER: i64 = 19;
 
 /// Test tokens and recovery codes generated offline when building
 /// `v1_1_0.sqlite`, whose SHA-256 hashes the fixture database stores. They
@@ -139,7 +139,7 @@ fn mcp_path() -> PathBuf {
 }
 
 /// Copies the 1.1.0 database fixture to `destination` and returns its path.
-fn copy_fixture(dir: &Path, name: &str) -> PathBuf {
+pub(super) fn copy_fixture(dir: &Path, name: &str) -> PathBuf {
     let destination = dir.join(name);
     std::fs::copy(fixture_path(), &destination).expect("copy the 1.1.0 database fixture");
     destination

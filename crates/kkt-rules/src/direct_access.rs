@@ -8,6 +8,7 @@
 //! keeps no copy, so a revocation takes effect on the agent's next call.
 
 use super::*;
+use crate::audit::{ChangeAt, ChangeAudit, ChangeBy};
 
 /// The operator's direct access to the agents of one swarm. Needs only the
 /// database, the swarm and a clock, not a running server.
@@ -58,12 +59,23 @@ impl DirectAccess {
 
     /// The highest message ID in the whole database, across every swarm,
     /// if it has any messages: for a backup's about file, since a backup
-    /// is of the whole database and message IDs are unique across the
-    /// server. Needs Read.
+    /// is of the whole database. With several swarms, whose messages are each
+    /// numbered from 1, it is the highest of the keys that count them all.
+    /// Needs Read.
     pub async fn highest_message_id(&self, operator: &Operator) -> Result<Option<i64>> {
         self.may(operator, Permission::Read, Scope::Server)?;
         self.db
             .read(|store, _swarm| Ok(store.highest_message_id()?))
+            .await
+    }
+
+    /// As [`DirectAccess::highest_message_id`], in a database from before
+    /// the core's version [`BY_ORG`](crate::BY_ORG), such as the backup made
+    /// before an upgrade.
+    pub async fn highest_message_id_before_orgs(&self, operator: &Operator) -> Result<Option<i64>> {
+        self.may(operator, Permission::Read, Scope::Server)?;
+        self.db
+            .read(|store, _swarm| Ok(store.highest_message_id_before_orgs()?))
             .await
     }
 
@@ -73,7 +85,9 @@ impl DirectAccess {
     /// such agent. Needs Change.
     pub async fn revoke(&self, operator: &Operator, handle: String) -> Result<Revoked> {
         self.may(operator, Permission::Change, Scope::Swarm)?;
-        let now = clock::to_text(self.clock.now());
+        let audit = ChangeAudit::direct(self.clock.now());
+        let now = audit.at.to_text();
+        let operator = operator.clone();
         self.db
             .write(move |store, swarm| {
                 let agent = store
@@ -83,6 +97,13 @@ impl DirectAccess {
                     Some(at) => Ok(Revoked::Already { at }),
                     None => {
                         store.set_revoked(swarm, &handle, &now)?;
+                        audit.record(
+                            store,
+                            ChangeBy::Operator(&operator),
+                            ChangeAt::Swarm(swarm),
+                            "revoke",
+                            &handle,
+                        )?;
                         Ok(Revoked::Now { at: now })
                     }
                 }

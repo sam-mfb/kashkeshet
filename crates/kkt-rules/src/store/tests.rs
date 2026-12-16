@@ -7,7 +7,7 @@ use super::*;
 /// A fresh database in memory, with the core's tables.
 fn memory() -> Db {
     let place = kkt_db::testing::FastPlace::new().expect("an in-memory database");
-    Db::new(place.open(&[schema()]).expect("the core's tables"))
+    Db::new(place.open_plans(&[plan()]).expect("the core's tables"))
 }
 
 const T: &str = "2026-10-23T14:00:00Z";
@@ -35,6 +35,7 @@ async fn world(messages: &[(&'static str, &'static str, &'static str)]) -> Db {
         for name in ["a", "b", "c"] {
             w.insert_agent(
                 &SwarmId::main(),
+                &UserId::main(),
                 &NewAgentRecord {
                     name: name.into(),
                     token_hash: name.as_bytes().to_vec(),
@@ -566,6 +567,7 @@ async fn a_taken_name_is_found_whatever_its_case() {
         let run_id = w.insert_server_run(&run("case"))?;
         w.insert_agent(
             &SwarmId::main(),
+            &UserId::main(),
             &NewAgentRecord {
                 name: "Mixed-Case".into(),
                 token_hash: vec![21],
@@ -580,10 +582,10 @@ async fn a_taken_name_is_found_whatever_its_case() {
     .unwrap();
     db.read(|r| {
         for taken in ["a", "A", "Mixed-Case", "mixed-case", "MIXED-CASE"] {
-            assert!(r.agent_name_taken(taken)?, "{taken}");
+            assert!(r.agent_name_taken(&SwarmId::main(), taken)?, "{taken}");
         }
         for free in ["d", "mixed", "mixed-case-2", "%", "_"] {
-            assert!(!r.agent_name_taken(free)?, "{free}");
+            assert!(!r.agent_name_taken(&SwarmId::main(), free)?, "{free}");
         }
         Ok::<_, StoreError>(())
     })
@@ -598,6 +600,7 @@ async fn recovery_lookup_requires_both_name_and_hash_and_token_replacement_is_lo
         let run_id = w.insert_server_run(&run("recovery"))?;
         w.insert_agent(
             &SwarmId::main(),
+            &UserId::main(),
             &NewAgentRecord {
                 name: "recoverable".into(),
                 token_hash: vec![11],
@@ -850,6 +853,220 @@ async fn a_scope_over_more_channels_than_sqlite_takes_parameters() {
         .await
         .expect("newer messages over every open channel");
     assert_eq!(newer, 1);
+}
+
+/// [`world`], with `org_other`, its user `user_other`, its swarm `sw_other`
+/// and a swarm `sw_second` of the main org. Each has an avatar `away` and an
+/// open channel, `ch_other` and `ch_second`.
+async fn two_orgs() -> Db {
+    let db = world(&[]).await;
+    db.write(|w| {
+        let made = |table, id: &str| {
+            kkt_db::Insert::new(table)
+                .value("id", id)
+                .value("created_at", T)
+                .value("run_id", WORLD_RUN)
+        };
+        w.0.insert(&made("orgs", "org_other"))?;
+        w.0.insert(&made("users", "user_other").value("org", "org_other"))?;
+        for (org, swarm, user, channel) in [
+            ("org_other", "sw_other", "user_other", "ch_other"),
+            ("org_main", "sw_second", "user_main", "ch_second"),
+        ] {
+            let swarm = SwarmId::new(swarm);
+            w.insert_swarm(&OrgId::new(org), &swarm, T, WORLD_RUN)?;
+            w.insert_agent(&swarm, &UserId::new(user), &avatar("away", swarm.as_str()))?;
+            w.insert_channel(&swarm, &open_channel(channel, "away"))?;
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .expect("two orgs");
+    db
+}
+
+/// An avatar named `name`, with a token of its own for each `tag`.
+fn avatar(name: &str, tag: &str) -> NewAgentRecord {
+    NewAgentRecord {
+        name: name.into(),
+        token_hash: format!("{name} of {tag}").into_bytes(),
+        recovery_hash: None,
+        created_at: T.into(),
+        last_seen: None,
+        run_id: WORLD_RUN,
+    }
+}
+
+fn open_channel(id: &str, created_by: &str) -> NewChannelRecord {
+    NewChannelRecord {
+        id: id.into(),
+        name: "general".into(),
+        purpose: None,
+        open: true,
+        created_by: created_by.into(),
+        created_at: T.into(),
+        owner: None,
+        run_id: WORLD_RUN,
+    }
+}
+
+fn message(channel_id: &str, agent: &str) -> NewMessageRecord {
+    NewMessageRecord {
+        channel_id: channel_id.into(),
+        agent: agent.into(),
+        body: "hello".into(),
+        created_at: T.into(),
+        run_id: WORLD_RUN,
+    }
+}
+
+/// Runs `change`, which must be refused as outside the swarm.
+async fn refused_as_outside(
+    db: &Db,
+    what: &str,
+    change: impl FnOnce(&Writer<'_>) -> StoreResult<()> + Send + 'static,
+) {
+    let refused = db.write(change).await;
+    assert!(
+        matches!(refused, Err(StoreError::OutsideSwarm(_))),
+        "{what}: {refused:?}"
+    );
+}
+
+/// Nothing ties a channel or an avatar to another org. A membership holds
+/// no org, so for a member only the store can refuse it.
+#[tokio::test]
+async fn nothing_is_tied_to_another_org() {
+    let db = two_orgs().await;
+    let (home, other) = (SwarmId::main(), SwarmId::new("sw_other"));
+    let s = home.clone();
+    refused_as_outside(&db, "another org's avatar in a channel", move |w| {
+        w.add_member(&s, "ch_open", "away", T)
+    })
+    .await;
+    let s = other.clone();
+    refused_as_outside(&db, "an avatar in another org's channel", move |w| {
+        w.add_member(&s, "ch_open", "away", T)
+    })
+    .await;
+    let s = home.clone();
+    refused_as_outside(&db, "another org's avatar as an author", move |w| {
+        w.insert_message(&s, &message("ch_open", "away")).map(drop)
+    })
+    .await;
+    let s = home.clone();
+    refused_as_outside(&db, "another org's avatar as a channel's maker", move |w| {
+        w.insert_channel(&s, &open_channel("ch_new", "away"))
+    })
+    .await;
+    let s = home.clone();
+    refused_as_outside(&db, "another org's avatar as a channel's owner", move |w| {
+        w.set_owner(&s, "ch_open", Some("away"))
+    })
+    .await;
+    for (swarm, user) in [
+        (&home, "user_other"),
+        (&other, "user_main"),
+        (&home, "nobody"),
+    ] {
+        let swarm = swarm.clone();
+        refused_as_outside(&db, "an avatar of another org's user", move |w| {
+            w.insert_agent(&swarm, &UserId::new(user), &avatar("new", "new"))
+        })
+        .await;
+    }
+    // Of all that, nothing was written.
+    let left = db
+        .read(move |r| {
+            Ok::<_, StoreError>((
+                r.members_by_join(&home, "ch_open", 10)?,
+                r.member_count(&other, "ch_other")?,
+                r.channel_id_taken("ch_new")?,
+                r.agent_name_taken(&home, "new")?,
+                r.count_any_newer_messages(&home, 0, None)?,
+            ))
+        })
+        .await
+        .expect("what is left");
+    assert_eq!(left, (vec!["a".into(), "b".into()], 0, false, false, 0));
+}
+
+/// A handle is one avatar's in an org, whichever of its swarms that is in,
+/// and free in another org.
+#[tokio::test]
+async fn a_handle_is_taken_across_an_org_and_free_in_another() {
+    let db = two_orgs().await;
+    let taken = db
+        .read(|r| {
+            ["sw_main", "sw_second", "sw_other"]
+                .map(|swarm| {
+                    let swarm = SwarmId::new(swarm);
+                    Ok((
+                        r.agent_name_taken(&swarm, "A")?,
+                        r.agent_name_taken(&swarm, "away")?,
+                    ))
+                })
+                .into_iter()
+                .collect::<StoreResult<Vec<_>>>()
+        })
+        .await
+        .expect("handles");
+    assert_eq!(taken, [(true, true), (true, true), (false, true)]);
+}
+
+/// Each swarm numbers its messages from 1, with no gap where another posts
+/// or a write fails, and a number is looked up in its own swarm.
+#[tokio::test]
+async fn each_swarm_numbers_its_own_messages() {
+    let db = two_orgs().await;
+    let (home, second, other) = (
+        SwarmId::main(),
+        SwarmId::new("sw_second"),
+        SwarmId::new("sw_other"),
+    );
+    let mut numbers = Vec::new();
+    for (swarm, channel, agent) in [
+        (&home, "ch_open", "a"),
+        (&second, "ch_second", "away"),
+        (&home, "ch_open", "operator"),
+        (&other, "ch_other", "away"),
+        (&home, "ch_open", "b"),
+        (&second, "ch_second", "operator"),
+    ] {
+        let (s, m) = (swarm.clone(), message(channel, agent));
+        let failed: StoreResult<()> = db
+            .write(move |w| {
+                w.insert_message(&s, &m)?;
+                Err(StoreError::Database("a later change failed".into()))
+            })
+            .await;
+        assert!(failed.is_err());
+        let (s, m) = (swarm.clone(), message(channel, agent));
+        numbers.push(
+            db.write(move |w| w.insert_message(&s, &m))
+                .await
+                .expect("a message"),
+        );
+    }
+    assert_eq!(numbers, [1, 1, 2, 1, 3, 2]);
+    let firsts = db
+        .read(move |r| {
+            [(&home, 1), (&second, 1), (&other, 1), (&second, 3)]
+                .map(|(swarm, number)| Ok(r.message(swarm, number)?.map(|m| m.channel_id)))
+                .into_iter()
+                .collect::<StoreResult<Vec<_>>>()
+        })
+        .await
+        .expect("messages");
+    assert_eq!(
+        firsts,
+        [
+            Some("ch_open".to_string()),
+            Some("ch_second".into()),
+            Some("ch_other".into()),
+            None
+        ]
+    );
 }
 
 #[tokio::test]

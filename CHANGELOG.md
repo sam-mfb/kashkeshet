@@ -12,6 +12,12 @@ the section for `X.Y.Z`.
 
 ## 2.0.0
 
+### What affects existing setups
+- **The database is upgraded when the server first starts.** The new tables
+  hold everything the old ones did, and what agents and the web page show
+  does not change. An older kkt cannot open the upgraded file; to go back,
+  restore a backup made before the upgrade.
+
 ### For crates that depend on kkt's crates by git
 
 - **`kkt-db`** adds `Connection::search_in` for a checked migration's
@@ -19,6 +25,26 @@ the section for `X.Y.Z`.
   `search_partition`. A backend without partitioned search returns
   `DbError::Schema` from that method. Declared table names beginning
   with `kkt_fts_` are reserved in every ASCII case.
+- **`kkt-rules`** keeps its data in the tables of its version 3. Open its
+  database with `kkt_rules::plan()` through `open_plans`, `migrate_plans` or
+  `create_plans`; a database opened with the ordinary sets stays at version
+  2, which the rules can no longer read. A message's ID is its number in its
+  swarm, so a second swarm's IDs start at 1. The operator is no longer a row.
+- **`kkt-db-sqlite`** adds `SqlitePlace::create_plans`,
+  `open_snapshot_plans` and `snapshot_upgrades`.
+- **`kkt-records`** is a new crate with the records every level shares.
+  `kkt-api-agent` re-exports them, so their old paths still work. It adds
+  `OrgId`, `UserId` and `Scope`. `Permissions::of` now also takes a scope,
+  a user and the swarm the operator is bound to; for what it did before,
+  pass `Scope::Server`, `UserId::main()` and `None`.
+- **New required methods**: `Agents::register_owned`,
+  `Lanes::takeable_lanes_in`, `Api::reply_announcements`, `Identify::org`
+  and `Identify::newcomer_owner`.
+- **`kkt-rules::start`** now requires a `ChangeLogRetention` with the
+  number of days to retain the change log. The kkt program uses 90 days.
+- **The feature `multi_org`** of `kkt-api-operator`, `kkt-api-admin` and
+  `kkt-rules`, off by default, adds what only a product with several orgs
+  uses.
 
 ## 1.1.0
 

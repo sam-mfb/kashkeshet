@@ -115,26 +115,29 @@ fn answers(s: &Reader<'_>, probes: &Probes) -> Result<String, StoreError> {
     );
 
     // Lanes.
-    line("lanes()".into(), &s.lanes()?);
+    line("lanes()".into(), &s.lanes(&OrgId::main())?);
     for after in [None, Some("old-lane"), Some("reviewer"), Some("zzz")] {
         for limit in [1, 100] {
             line(
                 format!("lanes_after({after:?}, {limit})"),
-                &s.lanes_after(after, limit)?,
+                &s.lanes_after(&OrgId::main(), after, limit)?,
             );
             line(
                 format!("takeable_lanes_after({after:?}, {limit})"),
-                &s.takeable_lanes_after(after, limit)?,
+                &s.takeable_lanes_after(&OrgId::main(), after, limit)?,
             );
         }
     }
     for lane in ["reviewer", "old-lane", "writer", "no-lane"] {
-        line(format!("lane({lane:?})"), &s.lane(lane)?);
-        line(format!("lane_history({lane:?})"), &s.lane_history(lane)?);
+        line(format!("lane({lane:?})"), &s.lane(&OrgId::main(), lane)?);
+        line(
+            format!("lane_history({lane:?})"),
+            &s.lane_history(&OrgId::main(), lane)?,
+        );
         for version in [0, 1, 2, 3] {
             line(
                 format!("lane_version({lane:?}, {version})"),
-                &s.lane_version(lane, version)?,
+                &s.lane_version(&OrgId::main(), lane, version)?,
             );
         }
     }
@@ -147,12 +150,12 @@ fn answers(s: &Reader<'_>, probes: &Probes) -> Result<String, StoreError> {
         );
         line(
             format!("agent_name_taken({agent:?})"),
-            &s.agent_name_taken(agent)?,
+            &s.agent_name_taken(&kkt_api_agent::SwarmId::main(), agent)?,
         );
         let upper = agent.to_uppercase();
         line(
             format!("agent_name_taken({upper:?})"),
-            &s.agent_name_taken(&upper)?,
+            &s.agent_name_taken(&kkt_api_agent::SwarmId::main(), &upper)?,
         );
         line(
             format!("message_count_from({agent:?})"),
