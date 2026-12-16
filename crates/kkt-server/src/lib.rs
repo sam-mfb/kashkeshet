@@ -22,8 +22,8 @@ pub use crate::web_real::AdmissionGate;
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use kkt_admission::{AdminAdmission, Admission, Credentials, Decision, WebAdmission};
@@ -46,21 +46,23 @@ use std::sync::Arc;
 pub struct AppConfig {
     /// Who may call `/mcp` at all. The web page is not covered.
     pub admission: Admission,
-    /// Who may sign in to the operator web page.
+    /// Who may sign in to the operator web page assembled by [`build`].
     pub web_admission: Admission,
     /// Who may call `/mcp-admin`: kkt's admin key, or another mode that asks
     /// for a credential (there is no open one). `None` turns `/mcp-admin`
     /// off: it is not served at all.
     pub admin_admission: Option<AdminAdmission>,
-    /// The text of the server's instructions file, if it has one, even when
-    /// it is empty. `None`: agents get kkt-mcp's built-in instructions. See
-    /// [`AppConfig::agent_instructions`].
+    /// The text of the server's instructions file, if supplied.
+    /// [`build`] uses it in place of the built-in instructions, even when
+    /// it is empty. `build_product` appends any nonblank text to the shared
+    /// product instructions.
     pub instructions: Option<String>,
 }
 
 impl AppConfig {
-    /// The instructions every agent that connects is sent: those configured,
-    /// or the built-in ones. The record of the server run hashes this text.
+    /// The base agent instructions sent by [`build`], using the configured
+    /// text if present and the built-in instructions otherwise. The kkt and
+    /// kkt-keymode programs hash this text in their server run records.
     pub fn agent_instructions(&self) -> &str {
         mcp::agent_instructions(self.instructions.as_deref())
     }
@@ -163,7 +165,6 @@ fn router(parts: Parts, config: AppConfig, shutdown: Shutdown) -> Router {
     let settings = parts.settings;
     let hosts = parts.hosts;
     let instructions: Arc<str> = config.agent_instructions().into();
-    let admission = Arc::new(config.admission);
     // The web page's sessions are timed and drawn as the rules are.
     let (web_clock, web_entropy) = (parts.clock.clone(), parts.entropy.clone());
     let identify = parts.identify;
@@ -189,6 +190,7 @@ fn router(parts: Parts, config: AppConfig, shutdown: Shutdown) -> Router {
         },
     ));
     let web_gate = Arc::new(AdmissionGate::new(web_admission, identify.clone()));
+    let challenge = HeaderValue::from_static("Bearer");
     let mcp = mcp::endpoint(
         rules.clone(),
         identify.clone(),
@@ -197,11 +199,10 @@ fn router(parts: Parts, config: AppConfig, shutdown: Shutdown) -> Router {
         instructions,
         Build::CURRENT.version,
         &transport,
-    )
-    .route_layer(middleware::from_fn_with_state(admission, admit));
+    );
+    let mcp = admitted_endpoint(mcp, config.admission, challenge.clone());
     let admin = config.admin_admission.map(|admission| {
-        admin_only(
-            admission,
+        admitted_endpoint(
             mcp_admin::endpoint(
                 rules.clone(),
                 identify.clone(),
@@ -210,51 +211,64 @@ fn router(parts: Parts, config: AppConfig, shutdown: Shutdown) -> Router {
                 Build::CURRENT.version,
                 &transport,
             ),
+            admission.into_admission(),
+            challenge,
         )
     });
-    let router = web::router(
+    let page = web::router(
         rules,
         hosts.clone(),
         web_gate,
         web_sessions,
         log,
         settings.web,
-    )
-    .merge(mcp);
+    );
+    mount(page, mcp, admin)
+}
+
+fn mount(page: Router, mcp: Router, admin: Option<Router>) -> Router {
+    let router = page.merge(mcp);
     match admin {
         Some(admin) => router.merge(admin),
         None => router,
     }
 }
 
-/// `admin`, the `/mcp-admin` endpoint, served only to callers `admission`
-/// lets in.
-fn admin_only(admission: AdminAdmission, admin: Router) -> Router {
-    admin.route_layer(middleware::from_fn_with_state(
-        Arc::new(admission.into_admission()),
+/// Admission and the challenge for one MCP endpoint.
+struct EndpointAdmission {
+    admission: Admission,
+    challenge: HeaderValue,
+}
+
+fn admitted_endpoint(endpoint: Router, admission: Admission, challenge: HeaderValue) -> Router {
+    endpoint.route_layer(middleware::from_fn_with_state(
+        Arc::new(EndpointAdmission {
+            admission,
+            challenge,
+        }),
         admit,
     ))
 }
 
-/// Lets a request through to `/mcp` only if admission lets its caller in,
+/// Lets a request through to its endpoint only if admission lets its caller in,
 /// keeping the [`Principal`](kkt_admission::Principal) it was admitted as in
 /// the request's extensions for the endpoint to read. Refusals get `401`
-/// with `WWW-Authenticate: Bearer` and the reason.
+/// with the endpoint's `WWW-Authenticate` challenge and the reason.
 async fn admit(
-    State(admission): State<Arc<Admission>>,
+    State(endpoint): State<Arc<EndpointAdmission>>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let credentials =
         Credentials::from_authorization(request.headers().get(AUTHORIZATION).map(|v| v.as_bytes()));
-    match admission.decide(&credentials) {
+    match endpoint.admission.decide(&credentials) {
         Decision::Admitted(principal) => {
             request.extensions_mut().insert(principal);
             next.run(request).await
         }
         Decision::Refused(refusal) => (
             StatusCode::UNAUTHORIZED,
-            [(WWW_AUTHENTICATE, "Bearer")],
+            [(WWW_AUTHENTICATE, endpoint.challenge.clone())],
             refusal.to_string(),
         )
             .into_response(),
@@ -263,6 +277,11 @@ async fn admit(
 
 #[cfg(test)]
 mod assembly_tests;
+
+#[cfg(feature = "multi_org")]
+mod product;
+#[cfg(feature = "multi_org")]
+pub use product::{Product, ProductRefused, build_product};
 
 #[cfg(test)]
 mod tests {
@@ -276,14 +295,16 @@ mod tests {
 
     /// A route behind `admit` that answers with the principal it finds.
     fn behind(admission: Admission) -> Router {
-        Router::new()
-            .route(
+        admitted_endpoint(
+            Router::new().route(
                 "/",
                 get(|request: Request| async move {
                     format!("{:?}", request.extensions().get::<Principal>())
                 }),
-            )
-            .route_layer(middleware::from_fn_with_state(Arc::new(admission), admit))
+            ),
+            admission,
+            HeaderValue::from_static("Bearer"),
+        )
     }
 
     async fn call(router: Router, bearer: Option<&str>) -> (StatusCode, String) {
