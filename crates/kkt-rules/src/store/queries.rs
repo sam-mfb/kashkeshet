@@ -5,8 +5,16 @@
 //! memory is bound to its swarm: through the row's own `swarm` column, or
 //! through the channel or avatar the row belongs to. A question over many
 //! messages asks for those in the channels its [`ChannelScope`] covers,
-//! which a backend finds once for the whole question.
+//! which a backend finds once for the whole question. A question about
+//! lanes is bound to its org.
+//!
+//! Other tables name an avatar or a lane by an integer ID, which never
+//! leaves this module: a method takes a name, finds its ID in the swarm or
+//! the org, and gives names back. The operator is no avatar, so a message
+//! or a channel of the operator's names none. A message's ID, to every
+//! caller, is its number in its swarm; the table's own key stays here too.
 
+use super::by_org::{AGENT_IDS, LANE_IDS};
 use super::schema::OPERATOR;
 use super::*;
 use kkt_db::search::{Excerpt, Search};
@@ -14,6 +22,7 @@ use kkt_db::{
     Condition, Connection, Count, Delete, Field, Group, Insert, Operand, OrderBy, Related, Row,
     Select, Sort, Update, Value, col, through,
 };
+use std::collections::HashMap;
 
 /// The store's questions, over one connection: what a [`Db::read`]
 /// closure is given, and, through [`Writer`], a write closure too. Inside a
@@ -67,32 +76,43 @@ fn outside(swarm: &SwarmId, what: &str) -> StoreError {
     StoreError::OutsideSwarm(format!("no {what} in swarm {}", swarm.as_str()))
 }
 
+/// A row's avatar is the one with this ID; no row, if there is none.
+fn by_id(column: &'static str, id: Option<i64>) -> Condition {
+    id.map_or_else(never, |id| eq(column, id))
+}
+
+/// The handle of a row's avatar, or the operator's where it names none.
+fn author(r: &Row, at: usize) -> StoreResult<String> {
+    Ok(r.get::<Option<String>>(at)?
+        .unwrap_or_else(|| OPERATOR.to_string()))
+}
+
 // ---- avatars ----
 
 /// An avatar row's fields, as [`agent_from_row`] reads them.
 fn agent_fields() -> Vec<Field> {
     let mut fields: Vec<Field> = [
-        "name",
-        "created_at",
-        "last_seen",
-        "run_id",
-        "revoked_at",
-        "description",
-        "client_name",
-        "client_version",
-        "client_recorded_at",
-        "client_run_id",
-        "lane",
-        "lane_version",
-        "lane_taken_at",
-        "lane_run_id",
+        col("name"),
+        col("created_at"),
+        col("last_seen"),
+        col("run_id"),
+        col("revoked_at"),
+        col("description"),
+        col("client_name"),
+        col("client_version"),
+        col("client_recorded_at"),
+        col("client_run_id"),
+        through("lane_id", "name"),
+        col("lane_version"),
+        col("lane_taken_at"),
+        col("lane_run_id"),
     ]
     .into_iter()
-    .map(|c| Field::Value(col(c)))
+    .map(Field::Value)
     .collect();
     // The current version of the avatar's lane.
     fields.push(Field::Max(
-        Related::new("lane_versions", "lane", "lane"),
+        Related::new("lane_versions_v2", "lane_id", "lane_id"),
         "version",
     ));
     fields
@@ -131,17 +151,17 @@ fn agent_from_row(r: &Row) -> StoreResult<AgentRecord> {
 }
 
 fn agents_select() -> Select {
-    Select::new("agents", agent_fields())
+    Select::new("agents_v2", agent_fields())
 }
 
 // ---- messages ----
 
 fn message_fields() -> Vec<Field> {
     vec![
-        Field::Value(col("id")),
+        Field::Value(col("number")),
         Field::Value(col("channel_id")),
         Field::Value(through("channel_id", "name")),
-        Field::Value(col("agent")),
+        Field::Value(through("agent_id", "name")),
         Field::Value(col("body")),
         Field::Value(col("created_at")),
         Field::Value(col("run_id")),
@@ -153,7 +173,7 @@ fn message_from_row(r: &Row) -> StoreResult<Message> {
         id: r.get(0)?,
         channel_id: r.get(1)?,
         channel_name: r.get(2)?,
-        agent: r.get(3)?,
+        agent: author(r, 3)?,
         body: r.get(4)?,
         created_at: r.get(5)?,
         run_id: r.get(6)?,
@@ -161,29 +181,21 @@ fn message_from_row(r: &Row) -> StoreResult<Message> {
 }
 
 fn messages_select() -> Select {
-    Select::new("messages", message_fields())
+    Select::new("messages_v2", message_fields())
 }
 
-/// A message's channel is in `swarm`.
-fn message_in(swarm: &SwarmId) -> Condition {
-    is(through("channel_id", "swarm"), swarm.as_str())
+/// A row is in `swarm`.
+fn in_swarm(swarm: &SwarmId) -> Condition {
+    eq("swarm", swarm.as_str())
 }
 
 // ---- channels and scopes ----
 
-/// Whether a channel row is of `kind` for `viewer`. With no viewer, no
-/// channel counts as joined or owned.
-fn kind_condition(kind: &ChannelKind, viewer: Option<&str>) -> Condition {
-    let member = match viewer {
-        Some(v) => Condition::exists(
-            Related::new("memberships", "channel_id", "id").filter(eq("agent", v)),
-        ),
-        None => never(),
-    };
-    let owner = match viewer {
-        Some(v) => eq("owner", v),
-        None => never(),
-    };
+/// Whether a channel row is of `kind` for the avatar with the ID `viewer`.
+/// With no viewer, no channel counts as joined or owned.
+fn kind_condition(kind: &ChannelKind, viewer: Option<i64>) -> Condition {
+    let member = viewer.map_or_else(never, has_member);
+    let owner = by_id("owner", viewer);
     let either = |holds: bool, c: Condition| if holds { c } else { Condition::not(c) };
     Condition::All(vec![
         eq("hidden", kind.hidden),
@@ -193,16 +205,19 @@ fn kind_condition(kind: &ChannelKind, viewer: Option<&str>) -> Condition {
     ])
 }
 
-/// The channels a scope covers, as a condition on channel rows: in its
-/// swarm and of a kind it allows.
-fn scope_condition(scope: &ChannelScope) -> Condition {
-    eq("swarm", scope.swarm().as_str()).and(Condition::Any(
-        scope
-            .allowed()
-            .iter()
-            .map(|k| kind_condition(k, scope.viewer()))
-            .collect(),
-    ))
+/// A channel row has the avatar with the ID `agent` as a member.
+fn has_member(agent: i64) -> Condition {
+    Condition::exists(members().filter(eq("agent_id", agent)))
+}
+
+/// A channel row's memberships.
+fn members() -> Related {
+    Related::new("memberships_v2", "channel_id", "id")
+}
+
+/// A channel row's messages.
+fn messages() -> Related {
+    Related::new("messages_v2", "channel_id", "id")
 }
 
 /// A channel's name or purpose contains `text`, ignoring ASCII case.
@@ -213,32 +228,29 @@ fn names_or_purpose(text: &str) -> Condition {
     ])
 }
 
-fn summary_fields(viewer: Option<&str>, after_id: Option<i64>) -> Vec<Field> {
-    let viewer_is_member = Related::new("memberships", "channel_id", "id").filter(match viewer {
-        Some(v) => eq("agent", v),
-        None => never(),
-    });
+fn summary_fields(viewer: Option<i64>, after_id: Option<i64>) -> Vec<Field> {
+    let viewer_is_member = members().filter(by_id("agent_id", viewer));
     // Without `after_id` nothing is counted, and the count reads back as
     // `None`.
     let newer = match after_id {
-        Some(after) => Condition::Gt(col("id"), after.into()),
+        Some(after) => Condition::Gt(col("number"), after.into()),
         None => never(),
     };
-    let new_messages = Field::Count(Related::new("messages", "channel_id", "id").filter(newer));
+    let new_messages = Field::Count(messages().filter(newer));
     vec![
         Field::Value(col("id")),
         Field::Value(col("name")),
         Field::Value(col("purpose")),
         Field::Value(col("is_open")),
-        Field::Value(col("created_by")),
+        Field::Value(through("created_by", "name")),
         Field::Value(col("created_at")),
-        Field::Count(Related::new("memberships", "channel_id", "id")),
+        Field::Count(members()),
         Field::Exists(viewer_is_member),
         new_messages,
         Field::Value(col("note")),
-        Field::Value(col("note_edited_by")),
+        Field::Value(through("note_edited_by", "name")),
         Field::Value(col("note_edited_at")),
-        Field::Value(col("owner")),
+        Field::Value(through("owner", "name")),
     ]
 }
 
@@ -248,7 +260,7 @@ fn summary_from_row(r: &Row, counted: bool) -> StoreResult<ChannelSummary> {
         name: r.get(1)?,
         purpose: r.get(2)?,
         open: r.get(3)?,
-        created_by: r.get(4)?,
+        created_by: author(r, 4)?,
         created_at: r.get(5)?,
         member_count: r.get(6)?,
         viewer_is_member: r.get(7)?,
@@ -281,12 +293,12 @@ const VERSION_COLUMNS: [&str; 8] = [
 ];
 
 fn versions() -> Related {
-    Related::new("lane_versions", "lane", "name")
+    Related::new("lane_versions_v2", "lane_id", "id")
 }
 
-/// Lanes with their newest version. A lane always has one: it is saved
-/// with its first.
-fn lanes_select() -> Select {
+/// The lanes of `org` with their newest version. A lane always has one: it
+/// is saved with its first.
+fn lanes_select(org: &OrgId) -> Select {
     let mut fields: Vec<Field> = [
         "name",
         "created_at",
@@ -303,7 +315,9 @@ fn lanes_select() -> Select {
         by: "version",
         column,
     }));
-    Select::new("lanes", fields).filter(Condition::exists(versions()))
+    Select::new("lanes_v2", fields)
+        .filter(eq("org", org.as_str()))
+        .filter(Condition::exists(versions()))
 }
 
 fn lane_from_row(r: &Row) -> StoreResult<LaneRecord> {
@@ -395,45 +409,128 @@ impl Reader<'_> {
         Ok(self.count(table, filter)? > 0)
     }
 
-    /// The highest message ID in the whole database, across every swarm:
-    /// message IDs are unique across the server, and a backup is of the
-    /// whole file, so this one question is not bound to a swarm.
+    /// The highest message key in the whole database, across every swarm: a
+    /// backup is of the whole file, so this one question is not bound to a
+    /// swarm. With one swarm it is the highest message ID.
     pub fn highest_message_id(&self) -> StoreResult<Option<i64>> {
-        let select = Select::new("messages", vec![Field::Value(col("id"))])
+        self.highest("messages_v2")
+    }
+
+    /// As [`Reader::highest_message_id`], in a database from before the
+    /// core's version 3.
+    pub fn highest_message_id_before_orgs(&self) -> StoreResult<Option<i64>> {
+        self.highest("messages")
+    }
+
+    fn highest(&self, table: &'static str) -> StoreResult<Option<i64>> {
+        let select = Select::columns(table, &["id"])
             .order(Sort::desc(col("id")))
             .limit(1);
         self.first(&select, |r| Ok(r.get(0)?))
     }
 
-    /// Whether the avatar `name`, hidden or not, is in `swarm`.
-    fn agent_in(&self, swarm: &SwarmId, name: &str) -> StoreResult<bool> {
-        self.exists("agents", eq("name", name).and(eq("swarm", swarm.as_str())))
+    /// The org `swarm` is in, or `None` if there is no such swarm.
+    fn org_in(&self, swarm: &SwarmId) -> StoreResult<Option<OrgId>> {
+        let select = Select::columns("swarms", &["org"]).filter(eq("id", swarm.as_str()));
+        self.first(&select, |r| Ok(OrgId::new(r.get::<String>(0)?)))
     }
 
-    /// Fails unless the avatar `name` is in `swarm`. The operator, which is
-    /// no avatar, passes when `operator` allows it.
-    fn require_agent(&self, swarm: &SwarmId, name: &str, operator: bool) -> StoreResult<()> {
-        if (operator && name == OPERATOR) || self.agent_in(swarm, name)? {
-            return Ok(());
+    /// The org `swarm` is in. Fails if there is no such swarm.
+    pub fn org_of(&self, swarm: &SwarmId) -> StoreResult<OrgId> {
+        self.org_in(swarm)?
+            .ok_or_else(|| StoreError::OutsideSwarm(format!("no swarm {}", swarm.as_str())))
+    }
+
+    /// An avatar row is in `swarm`. It names the org as well, which the
+    /// table's key begins with.
+    fn avatars_in(&self, swarm: &SwarmId) -> StoreResult<Condition> {
+        Ok(match self.org_in(swarm)? {
+            Some(org) => eq("org", org.as_str()).and(in_swarm(swarm)),
+            None => never(),
+        })
+    }
+
+    /// The row of the avatar `name` in `swarm`.
+    fn avatar(&self, swarm: &SwarmId, name: &str) -> StoreResult<Condition> {
+        Ok(self.avatars_in(swarm)?.and(eq("name", name)))
+    }
+
+    /// The ID of the avatar `name`, hidden or not, if it is in `swarm`.
+    fn agent_id(&self, swarm: &SwarmId, name: &str) -> StoreResult<Option<i64>> {
+        let select = Select::columns("agents_v2", &["id"]).filter(self.avatar(swarm, name)?);
+        self.first(&select, |r| Ok(r.get(0)?))
+    }
+
+    /// The ID of the avatar `name`. Fails unless it is in `swarm`.
+    fn require_agent(&self, swarm: &SwarmId, name: &str) -> StoreResult<i64> {
+        self.agent_id(swarm, name)?
+            .ok_or_else(|| outside(swarm, &format!("avatar {name}")))
+    }
+
+    /// As [`Reader::require_agent`], with null for the operator, who is no
+    /// avatar.
+    fn require_author(&self, swarm: &SwarmId, name: &str) -> StoreResult<Option<i64>> {
+        if name == OPERATOR {
+            return Ok(None);
         }
-        Err(outside(swarm, &format!("avatar {name}")))
+        self.require_agent(swarm, name).map(Some)
+    }
+
+    /// A message of `swarm` is from `name`, an avatar or the operator.
+    fn sent_by(&self, swarm: &SwarmId, name: &str) -> StoreResult<Condition> {
+        if name == OPERATOR {
+            return Ok(Condition::IsNull(col("agent_id")));
+        }
+        Ok(by_id("agent_id", self.agent_id(swarm, name)?))
+    }
+
+    /// As [`Reader::sent_by`], or any message if no sender is given.
+    fn sent_by_any(&self, swarm: &SwarmId, name: Option<&str>) -> StoreResult<Condition> {
+        name.map_or(Ok(Condition::True), |name| self.sent_by(swarm, name))
+    }
+
+    /// The ID of the lane `name` of `org`, retired or not.
+    fn lane_id(&self, org: &OrgId, name: &str) -> StoreResult<Option<i64>> {
+        let select = Select::columns("lanes_v2", &["id"])
+            .filter(eq("org", org.as_str()))
+            .filter(eq("name", name));
+        self.first(&select, |r| Ok(r.get(0)?))
+    }
+
+    fn require_lane(&self, org: &OrgId, name: &str) -> StoreResult<i64> {
+        self.lane_id(org, name)?
+            .ok_or_else(|| StoreError::Database(format!("no lane {name} in org {}", org.as_str())))
     }
 
     /// Fails unless the channel `id`, hidden or not, is in `swarm`.
     fn require_channel(&self, swarm: &SwarmId, id: &str) -> StoreResult<()> {
-        if self.exists("channels", eq("id", id).and(eq("swarm", swarm.as_str())))? {
+        if self.exists("channels_v2", channel_key(swarm, id))? {
             return Ok(());
         }
         Err(outside(swarm, &format!("channel {id}")))
     }
 
-    /// A message's channel is one `scope` covers: the channels are found
-    /// once for the whole question.
+    /// The ID of a scope's viewer, if it has one and it is in the swarm.
+    fn viewer_id(&self, swarm: &SwarmId, viewer: Option<&str>) -> StoreResult<Option<i64>> {
+        match viewer {
+            Some(name) => self.agent_id(swarm, name),
+            None => Ok(None),
+        }
+    }
+
+    /// The channels a scope covers, as a condition on channel rows: in its
+    /// swarm and of a kind it allows.
+    fn covered_by(&self, scope: &ChannelScope) -> StoreResult<Condition> {
+        let viewer = self.viewer_id(scope.swarm(), scope.viewer())?;
+        let kinds = scope.allowed().iter().map(|k| kind_condition(k, viewer));
+        Ok(in_swarm(scope.swarm()).and(Condition::Any(kinds.collect())))
+    }
+
+    /// A message is in the scope's swarm and in a channel it covers: the
+    /// channels are found once for the whole question.
     fn in_scope(&self, scope: &ChannelScope) -> StoreResult<Condition> {
-        Ok(Condition::In(
-            col("channel_id"),
-            Box::new(Select::columns("channels", &["id"]).filter(scope_condition(scope))),
-        ))
+        let channels = Select::columns("channels_v2", &["id"]).filter(self.covered_by(scope)?);
+        Ok(in_swarm(scope.swarm()).and(Condition::In(col("channel_id"), Box::new(channels))))
     }
 
     fn summary(
@@ -444,19 +541,19 @@ impl Reader<'_> {
         after_id: Option<i64>,
         hidden: bool,
     ) -> StoreResult<Option<ChannelSummary>> {
-        let select = Select::new("channels", summary_fields(viewer, after_id))
-            .filter(eq("id", id))
-            .filter(eq("hidden", hidden))
-            .filter(eq("swarm", swarm.as_str()));
+        let viewer = self.viewer_id(swarm, viewer)?;
+        let select = Select::new("channels_v2", summary_fields(viewer, after_id))
+            .filter(channel_key(swarm, id))
+            .filter(eq("hidden", hidden));
         self.first(&select, |r| summary_from_row(r, after_id.is_some()))
     }
 
     fn activity_rows(&self, filter: Condition) -> StoreResult<Vec<ActivityRow>> {
         let groups = self.0.group(&Group {
-            table: "messages",
+            table: "messages_v2",
             by: col("channel_id"),
             also: vec![through("channel_id", "name")],
-            max: "id",
+            max: "number",
             filter,
         })?;
         rows(groups, |r| {
@@ -480,42 +577,52 @@ impl Reader<'_> {
         rows(self.select(&announcements())?, announcement_from_row)
     }
 
-    /// Every lane, retired ones included, in name order.
-    pub fn lanes(&self) -> StoreResult<Vec<LaneRecord>> {
+    /// Every lane of `org`, retired ones included, in name order.
+    pub fn lanes(&self, org: &OrgId) -> StoreResult<Vec<LaneRecord>> {
         rows(
-            self.select(&lanes_select().order(Sort::asc(col("name"))))?,
+            self.select(&lanes_select(org).order(Sort::asc(col("name"))))?,
             lane_from_row,
         )
     }
 
-    /// At most `limit` lanes, retired ones included, in name order, after
-    /// the lane named `after` if given.
-    pub fn lanes_after(&self, after: Option<&str>, n: usize) -> StoreResult<Vec<LaneRecord>> {
-        let select = lanes_select()
+    /// At most `limit` lanes of `org`, retired ones included, in name order,
+    /// after the lane named `after` if given.
+    pub fn lanes_after(
+        &self,
+        org: &OrgId,
+        after: Option<&str>,
+        n: usize,
+    ) -> StoreResult<Vec<LaneRecord>> {
+        let select = lanes_select(org)
             .filter(opt(after, |a| Condition::Gt(col("name"), a.into())))
             .order(Sort::asc(col("name")))
             .limit(limit(n));
         rows(self.select(&select)?, lane_from_row)
     }
 
-    /// One lane, retired or not, by its exact name.
-    pub fn lane(&self, name: &str) -> StoreResult<Option<LaneRecord>> {
-        self.first(&lanes_select().filter(eq("name", name)), lane_from_row)
+    /// One lane of `org`, retired or not, by its exact name.
+    pub fn lane(&self, org: &OrgId, name: &str) -> StoreResult<Option<LaneRecord>> {
+        self.first(&lanes_select(org).filter(eq("name", name)), lane_from_row)
     }
 
     /// Every version of one lane, newest first. Empty if there is no such
     /// lane.
-    pub fn lane_history(&self, name: &str) -> StoreResult<Vec<LaneVersionRecord>> {
-        let select = Select::columns("lane_versions", &VERSION_COLUMNS)
-            .filter(eq("lane", name))
+    pub fn lane_history(&self, org: &OrgId, name: &str) -> StoreResult<Vec<LaneVersionRecord>> {
+        let select = Select::columns("lane_versions_v2", &VERSION_COLUMNS)
+            .filter(by_id("lane_id", self.lane_id(org, name)?))
             .order(Sort::desc(col("version")));
         rows(self.select(&select)?, |r| version_from_row(r, 0))
     }
 
     /// One version of one lane, retired or not.
-    pub fn lane_version(&self, name: &str, version: i64) -> StoreResult<Option<LaneVersionRecord>> {
-        let select = Select::columns("lane_versions", &VERSION_COLUMNS)
-            .filter(eq("lane", name))
+    pub fn lane_version(
+        &self,
+        org: &OrgId,
+        name: &str,
+        version: i64,
+    ) -> StoreResult<Option<LaneVersionRecord>> {
+        let select = Select::columns("lane_versions_v2", &VERSION_COLUMNS)
+            .filter(by_id("lane_id", self.lane_id(org, name)?))
             .filter(eq("version", version));
         self.first(&select, |r| version_from_row(r, 0))
     }
@@ -523,10 +630,11 @@ impl Reader<'_> {
     /// As [`Reader::lanes_after`], but only lanes that are not retired.
     pub fn takeable_lanes_after(
         &self,
+        org: &OrgId,
         after: Option<&str>,
         n: usize,
     ) -> StoreResult<Vec<LaneRecord>> {
-        let select = lanes_select()
+        let select = lanes_select(org)
             .filter(Condition::IsNull(col("retired_at")))
             .filter(opt(after, |a| Condition::Gt(col("name"), a.into())))
             .order(Sort::asc(col("name")))
@@ -537,18 +645,22 @@ impl Reader<'_> {
     /// A non-hidden avatar, by its handle (the `name` column).
     pub fn agent(&self, swarm: &SwarmId, name: &str) -> StoreResult<Option<AgentRecord>> {
         let select = agents_select()
-            .filter(eq("name", name))
-            .filter(eq("hidden", false))
-            .filter(eq("swarm", swarm.as_str()));
+            .filter(self.avatar(swarm, name)?)
+            .filter(eq("hidden", false));
         self.first(&select, agent_from_row)
     }
 
-    /// Whether a handle is reserved by any avatar, including hidden ones,
-    /// ignoring ASCII case.
-    pub fn agent_name_taken(&self, name: &str) -> StoreResult<bool> {
+    /// Whether a handle is reserved by any avatar of `swarm`'s org,
+    /// including hidden ones and those of its other swarms, ignoring ASCII
+    /// case.
+    pub fn agent_name_taken(&self, swarm: &SwarmId, name: &str) -> StoreResult<bool> {
+        let org = self.org_of(swarm)?;
         self.exists(
-            "agents",
-            Condition::EqIgnoringAsciiCase(col("name"), name.to_string()),
+            "agents_v2",
+            eq("org", org.as_str()).and(Condition::EqIgnoringAsciiCase(
+                col("name"),
+                name.to_string(),
+            )),
         )
     }
 
@@ -560,7 +672,7 @@ impl Reader<'_> {
         let select = agents_select()
             .filter(eq("token_hash", hash))
             .filter(eq("hidden", false))
-            .filter(eq("swarm", swarm.as_str()));
+            .filter(in_swarm(swarm));
         self.first(&select, agent_from_row)
     }
 
@@ -572,10 +684,9 @@ impl Reader<'_> {
         hash: &[u8],
     ) -> StoreResult<Option<AgentRecord>> {
         let select = agents_select()
-            .filter(eq("name", name))
+            .filter(self.avatar(swarm, name)?)
             .filter(eq("recovery_hash", hash))
-            .filter(eq("hidden", false))
-            .filter(eq("swarm", swarm.as_str()));
+            .filter(eq("hidden", false));
         self.first(&select, agent_from_row)
     }
 
@@ -587,10 +698,9 @@ impl Reader<'_> {
         agent: &str,
         name: &str,
     ) -> StoreResult<Option<MemoryEntryRecord>> {
-        let select = Select::columns("memory_entries", &["name", "text", "saved_at", "run_id"])
-            .filter(eq("agent", agent))
-            .filter(eq("name", name))
-            .filter(is(through("agent", "swarm"), swarm.as_str()));
+        let select = Select::columns("memory_entries_v2", &["name", "text", "saved_at", "run_id"])
+            .filter(by_id("agent_id", self.agent_id(swarm, agent)?))
+            .filter(eq("name", name));
         self.first(&select, memory_from_row)
     }
 
@@ -601,9 +711,8 @@ impl Reader<'_> {
         swarm: &SwarmId,
         agent: &str,
     ) -> StoreResult<Vec<MemoryEntryRecord>> {
-        let select = Select::columns("memory_entries", &["name", "text", "saved_at", "run_id"])
-            .filter(eq("agent", agent))
-            .filter(is(through("agent", "swarm"), swarm.as_str()))
+        let select = Select::columns("memory_entries_v2", &["name", "text", "saved_at", "run_id"])
+            .filter(by_id("agent_id", self.agent_id(swarm, agent)?))
             .order(Sort::asc(col("name")));
         rows(self.select(&select)?, memory_from_row)
     }
@@ -619,16 +728,21 @@ impl Reader<'_> {
         after_name: Option<&str>,
         n: usize,
     ) -> StoreResult<Vec<AgentRecord>> {
+        let lane = match (lane, self.org_in(swarm)?) {
+            (None, _) => Condition::True,
+            (Some(lane), Some(org)) => by_id("lane_id", self.lane_id(&org, lane)?),
+            (Some(_), None) => never(),
+        };
         let select = agents_select()
             .filter(eq("hidden", false))
-            .filter(eq("swarm", swarm.as_str()))
+            .filter(self.avatars_in(swarm)?)
             .filter(opt(text, |t| {
                 Condition::Any(vec![
                     Condition::ContainsIgnoringAsciiCase(col("name"), t.to_string()),
                     Condition::ContainsIgnoringAsciiCase(col("description"), t.to_string()),
                 ])
             }))
-            .filter(opt(lane, |l| eq("lane", l)))
+            .filter(lane)
             .filter(opt(after_name, |a| Condition::Gt(col("name"), a.into())))
             .order(Sort::asc(col("name")))
             .limit(limit(n));
@@ -638,11 +752,11 @@ impl Reader<'_> {
     /// How many agents have not been revoked.
     pub fn active_agent_count(&self, swarm: &SwarmId) -> StoreResult<i64> {
         self.count(
-            "agents",
+            "agents_v2",
             Condition::All(vec![
                 Condition::IsNull(col("revoked_at")),
                 eq("hidden", false),
-                eq("swarm", swarm.as_str()),
+                in_swarm(swarm),
             ]),
         )
     }
@@ -651,7 +765,7 @@ impl Reader<'_> {
     pub fn agents_by_last_seen(&self, swarm: &SwarmId) -> StoreResult<Vec<AgentRecord>> {
         let select = agents_select()
             .filter(eq("hidden", false))
-            .filter(eq("swarm", swarm.as_str()))
+            .filter(in_swarm(swarm))
             .order(Sort::Desc(OrderBy::FirstOf(
                 col("last_seen"),
                 col("created_at"),
@@ -660,10 +774,15 @@ impl Reader<'_> {
     }
 
     pub fn channel(&self, swarm: &SwarmId, id: &str) -> StoreResult<Option<ChannelFacts>> {
-        let select = Select::columns("channels", &["id", "name", "is_open", "owner"])
-            .filter(eq("id", id))
-            .filter(eq("hidden", false))
-            .filter(eq("swarm", swarm.as_str()));
+        let fields = [
+            col("id"),
+            col("name"),
+            col("is_open"),
+            through("owner", "name"),
+        ];
+        let select = Select::new("channels_v2", fields.map(Field::Value).into())
+            .filter(channel_key(swarm, id))
+            .filter(eq("hidden", false));
         self.first(&select, |r| {
             Ok(ChannelFacts {
                 id: r.get(0)?,
@@ -676,15 +795,15 @@ impl Reader<'_> {
 
     /// Whether an ID is reserved, including by a hidden channel.
     pub fn channel_id_taken(&self, id: &str) -> StoreResult<bool> {
-        self.exists("channels", eq("id", id))
+        self.exists("channels_v2", eq("id", id))
     }
 
     pub fn is_member(&self, swarm: &SwarmId, channel_id: &str, agent: &str) -> StoreResult<bool> {
         self.exists(
-            "memberships",
+            "memberships_v2",
             Condition::All(vec![
                 eq("channel_id", channel_id),
-                eq("agent", agent),
+                by_id("agent_id", self.agent_id(swarm, agent)?),
                 is(through("channel_id", "swarm"), swarm.as_str()),
             ]),
         )
@@ -692,19 +811,21 @@ impl Reader<'_> {
 
     /// IDs of the channels `filter` selects, in name order.
     pub fn channel_ids(&self, filter: &ChannelFilter) -> StoreResult<Vec<String>> {
-        let members = |agent: &str| {
-            Condition::exists(
-                Related::new("memberships", "channel_id", "id").filter(eq("agent", agent)),
-            )
-        };
-        let shared = opt(filter.shared_with.as_deref(), |with| {
-            match filter.scope.viewer() {
-                Some(viewer) => members(viewer).and(members(with)),
-                None => never(),
+        let shared = match filter.shared_with.as_deref() {
+            Some(with) => {
+                let both = [filter.scope.viewer(), Some(with)]
+                    .map(|name| self.viewer_id(filter.scope.swarm(), name));
+                let both = both.into_iter().collect::<StoreResult<Vec<_>>>()?;
+                Condition::All(
+                    both.into_iter()
+                        .map(|id| id.map_or_else(never, has_member))
+                        .collect(),
+                )
             }
-        });
-        let mut select = Select::columns("channels", &["id"])
-            .filter(scope_condition(&filter.scope))
+            None => Condition::True,
+        };
+        let mut select = Select::columns("channels_v2", &["id"])
+            .filter(self.covered_by(&filter.scope)?)
             .filter(shared)
             .filter(opt(filter.text.as_deref(), names_or_purpose))
             .order(Sort::asc(col("name")))
@@ -722,14 +843,14 @@ impl Reader<'_> {
         swarm: &SwarmId,
         member: Option<&str>,
     ) -> StoreResult<Vec<String>> {
-        let select = Select::columns("channels", &["id"])
+        let member = match member {
+            Some(name) => self.agent_id(swarm, name)?.map_or_else(never, has_member),
+            None => Condition::True,
+        };
+        let select = Select::columns("channels_v2", &["id"])
             .filter(eq("hidden", false))
-            .filter(eq("swarm", swarm.as_str()))
-            .filter(opt(member, |m| {
-                Condition::exists(
-                    Related::new("memberships", "channel_id", "id").filter(eq("agent", m)),
-                )
-            }))
+            .filter(in_swarm(swarm))
+            .filter(member)
             .order(Sort::asc(col("name")))
             .order(Sort::asc(col("id")));
         ids(self.select(&select)?)
@@ -738,10 +859,10 @@ impl Reader<'_> {
     /// IDs of the channels `owner` owns, in name order, whether or not it is
     /// still a member.
     pub fn owned_channel_ids(&self, swarm: &SwarmId, owner: &str) -> StoreResult<Vec<String>> {
-        let select = Select::columns("channels", &["id"])
+        let select = Select::columns("channels_v2", &["id"])
             .filter(eq("hidden", false))
-            .filter(eq("owner", owner))
-            .filter(eq("swarm", swarm.as_str()))
+            .filter(by_id("owner", self.agent_id(swarm, owner)?))
+            .filter(in_swarm(swarm))
             .order(Sort::asc(col("name")))
             .order(Sort::asc(col("id")));
         ids(self.select(&select)?)
@@ -749,9 +870,9 @@ impl Reader<'_> {
 
     /// IDs of every hidden channel, in name order.
     pub fn hidden_channel_ids(&self, swarm: &SwarmId) -> StoreResult<Vec<String>> {
-        let select = Select::columns("channels", &["id"])
+        let select = Select::columns("channels_v2", &["id"])
             .filter(eq("hidden", true))
-            .filter(eq("swarm", swarm.as_str()))
+            .filter(in_swarm(swarm))
             .order(Sort::asc(col("name")))
             .order(Sort::asc(col("id")));
         ids(self.select(&select)?)
@@ -785,18 +906,21 @@ impl Reader<'_> {
         channel_id: &str,
         n: usize,
     ) -> StoreResult<Vec<String>> {
-        let select = Select::columns("memberships", &["agent"])
-            .filter(eq("channel_id", channel_id))
-            .filter(is(through("channel_id", "swarm"), swarm.as_str()))
-            .order(Sort::asc(col("joined_at")))
-            .order(Sort::asc(col("agent")))
-            .limit(limit(n));
+        let select = Select::new(
+            "memberships_v2",
+            vec![Field::Value(through("agent_id", "name"))],
+        )
+        .filter(eq("channel_id", channel_id))
+        .filter(is(through("channel_id", "swarm"), swarm.as_str()))
+        .order(Sort::asc(col("joined_at")))
+        .order(Sort::asc(through("agent_id", "name")))
+        .limit(limit(n));
         ids(self.select(&select)?)
     }
 
     pub fn member_count(&self, swarm: &SwarmId, channel_id: &str) -> StoreResult<i64> {
         self.count(
-            "memberships",
+            "memberships_v2",
             eq("channel_id", channel_id).and(is(through("channel_id", "swarm"), swarm.as_str())),
         )
     }
@@ -809,12 +933,12 @@ impl Reader<'_> {
         after_name: Option<&str>,
         n: usize,
     ) -> StoreResult<Vec<AgentRecord>> {
-        let membership = Related::new("memberships", "agent", "name").filter(
+        let membership = Related::new("memberships_v2", "agent_id", "id").filter(
             eq("channel_id", channel_id).and(is(through("channel_id", "swarm"), swarm.as_str())),
         );
         let select = agents_select()
             .filter(Condition::exists(membership))
-            .filter(eq("swarm", swarm.as_str()))
+            .filter(self.avatars_in(swarm)?)
             .filter(opt(after_name, |a| Condition::Gt(col("name"), a.into())))
             .order(Sort::asc(col("name")))
             .limit(limit(n));
@@ -823,8 +947,8 @@ impl Reader<'_> {
 
     pub fn message(&self, swarm: &SwarmId, id: i64) -> StoreResult<Option<Message>> {
         let select = messages_select()
-            .filter(eq("id", id))
-            .filter(message_in(swarm));
+            .filter(eq("number", id))
+            .filter(in_swarm(swarm));
         self.first(&select, message_from_row)
     }
 
@@ -840,16 +964,16 @@ impl Reader<'_> {
     ) -> StoreResult<Vec<Message>> {
         let select = messages_select()
             .filter(eq("channel_id", channel_id))
-            .filter(message_in(swarm))
-            .filter(opt(from_agent, |a| eq("agent", a)));
+            .filter(in_swarm(swarm))
+            .filter(self.sent_by_any(swarm, from_agent)?);
         let select = match range {
             MessageRange::After(id) => select
-                .filter(Condition::Gt(col("id"), id.into()))
-                .order(Sort::asc(col("id"))),
+                .filter(Condition::Gt(col("number"), id.into()))
+                .order(Sort::asc(col("number"))),
             MessageRange::Before(id) => select
-                .filter(Condition::Lt(col("id"), id.into()))
-                .order(Sort::desc(col("id"))),
-            MessageRange::Latest => select.order(Sort::desc(col("id"))),
+                .filter(Condition::Lt(col("number"), id.into()))
+                .order(Sort::desc(col("number"))),
+            MessageRange::Latest => select.order(Sort::desc(col("number"))),
         };
         rows(self.select(&select.limit(limit(n)))?, message_from_row)
     }
@@ -857,19 +981,19 @@ impl Reader<'_> {
     /// Up to `limit` messages `filter` covers, oldest first.
     pub fn newer_messages(&self, filter: &NewerFilter, n: usize) -> StoreResult<Vec<Message>> {
         let select = messages_select()
-            .filter(Condition::Gt(col("id"), filter.after_id.into()))
+            .filter(Condition::Gt(col("number"), filter.after_id.into()))
             .filter(self.in_scope(&filter.scope)?)
             .filter(listed(filter.channel_ids.as_deref()))
-            .order(Sort::asc(col("id")))
+            .order(Sort::asc(col("number")))
             .limit(limit(n));
         rows(self.select(&select)?, message_from_row)
     }
 
     pub fn count_newer_messages(&self, filter: &NewerFilter) -> StoreResult<i64> {
         self.count(
-            "messages",
+            "messages_v2",
             Condition::All(vec![
-                Condition::Gt(col("id"), filter.after_id.into()),
+                Condition::Gt(col("number"), filter.after_id.into()),
                 self.in_scope(&filter.scope)?,
                 listed(filter.channel_ids.as_deref()),
             ]),
@@ -879,10 +1003,10 @@ impl Reader<'_> {
     /// The newest message `filter` covers, if any.
     pub fn latest_message_from(&self, filter: &SentFilter) -> StoreResult<Option<Message>> {
         let select = messages_select()
-            .filter(eq("agent", filter.agent.as_str()))
+            .filter(self.sent_by(filter.scope.swarm(), &filter.agent)?)
             .filter(opt(filter.channel_id.as_deref(), |c| eq("channel_id", c)))
             .filter(self.in_scope(&filter.scope)?)
-            .order(Sort::desc(col("id")));
+            .order(Sort::desc(col("number")));
         self.first(&select, message_from_row)
     }
 
@@ -892,14 +1016,17 @@ impl Reader<'_> {
     pub fn recent_messages(&self, swarm: &SwarmId, n: usize) -> StoreResult<Vec<Message>> {
         let select = messages_select()
             .filter(is(through("channel_id", "hidden"), false))
-            .filter(message_in(swarm))
-            .order(Sort::desc(col("id")))
+            .filter(in_swarm(swarm))
+            .order(Sort::desc(col("number")))
             .limit(limit(n));
         rows(self.select(&select)?, message_from_row)
     }
 
     pub fn message_count_from(&self, swarm: &SwarmId, agent: &str) -> StoreResult<i64> {
-        self.count("messages", eq("agent", agent).and(message_in(swarm)))
+        self.count(
+            "messages_v2",
+            self.sent_by(swarm, agent)?.and(in_swarm(swarm)),
+        )
     }
 
     /// Messages that contain every word, newest first.
@@ -907,21 +1034,23 @@ impl Reader<'_> {
         let mut terms = filter.words.clone();
         terms.extend(filter.phrase.clone());
         let select = Select::new(
-            "messages",
+            "messages_v2",
             vec![
-                Field::Value(col("id")),
+                Field::Value(col("number")),
                 Field::Value(col("channel_id")),
                 Field::Value(through("channel_id", "name")),
-                Field::Value(col("agent")),
+                Field::Value(through("agent_id", "name")),
                 Field::Value(col("created_at")),
             ],
         )
         .filter(self.in_scope(&filter.scope)?)
         .filter(opt(filter.channel_id.as_deref(), |c| eq("channel_id", c)))
-        .filter(opt(filter.from_agent.as_deref(), |a| eq("agent", a)))
-        .filter(opt(filter.after_id, |a| Condition::Gt(col("id"), a.into())))
+        .filter(self.sent_by_any(filter.scope.swarm(), filter.from_agent.as_deref())?)
+        .filter(opt(filter.after_id, |a| {
+            Condition::Gt(col("number"), a.into())
+        }))
         .filter(opt(filter.before_id, |b| {
-            Condition::Lt(col("id"), b.into())
+            Condition::Lt(col("number"), b.into())
         }))
         .filter(opt(filter.since.as_deref(), |s| {
             Condition::Ge(col("created_at"), s.into())
@@ -929,13 +1058,18 @@ impl Reader<'_> {
         .filter(opt(filter.until.as_deref(), |u| {
             Condition::Lt(col("created_at"), u.into())
         }))
-        .order(Sort::desc(col("id")))
+        .order(Sort::desc(col("number")))
         .limit(limit(filter.limit));
-        let hits = self.0.search(&Search {
-            select,
-            terms,
-            excerpt: EXCERPT,
-        })?;
+        // Only this org's messages are looked through.
+        let org = self.org_of(filter.scope.swarm())?;
+        let hits = self.0.search_in(
+            &Search {
+                select,
+                terms,
+                excerpt: EXCERPT,
+            },
+            &org.as_str().into(),
+        )?;
         hits.into_iter()
             .map(|hit| {
                 let r = &hit.row;
@@ -943,7 +1077,7 @@ impl Reader<'_> {
                     message_id: r.get(0)?,
                     channel_id: r.get(1)?,
                     channel_name: r.get(2)?,
-                    agent: r.get(3)?,
+                    agent: author(r, 3)?,
                     created_at: r.get(4)?,
                     excerpt: hit.excerpt,
                 })
@@ -954,38 +1088,51 @@ impl Reader<'_> {
     /// For each channel in `scope` with messages above `after_id`: how many,
     /// and the newest ID. The channel with the newest message comes first.
     pub fn activity(&self, scope: &ChannelScope, after_id: i64) -> StoreResult<Vec<ActivityRow>> {
-        let filter = Condition::Gt(col("id"), after_id.into()).and(self.in_scope(scope)?);
+        let filter = Condition::Gt(col("number"), after_id.into()).and(self.in_scope(scope)?);
         self.activity_rows(filter)
     }
 
     /// For every channel: how many messages it has, and its newest one's
     /// time and sender. In no particular order.
     pub fn channel_use(&self, swarm: &SwarmId) -> StoreResult<Vec<ChannelUseRecord>> {
-        let messages = || Related::new("messages", "channel_id", "id");
+        let newest = |column| Field::Newest {
+            related: messages(),
+            by: "number",
+            column,
+        };
         let select = Select::new(
-            "channels",
+            "channels_v2",
             vec![
                 Field::Value(col("id")),
                 Field::Count(messages()),
-                Field::Newest {
-                    related: messages(),
-                    by: "id",
-                    column: "created_at",
-                },
-                Field::Newest {
-                    related: messages(),
-                    by: "id",
-                    column: "agent",
-                },
+                newest("created_at"),
+                newest("agent_id"),
             ],
         )
-        .filter(eq("swarm", swarm.as_str()));
+        .filter(in_swarm(swarm));
+        let handles = Select::columns("agents_v2", &["id", "name"]).filter(self.avatars_in(swarm)?);
+        let handles: HashMap<i64, String> = self
+            .select(&handles)?
+            .iter()
+            .map(|r| Ok((r.get(0)?, r.get(1)?)))
+            .collect::<StoreResult<_>>()?;
         rows(self.select(&select)?, |r| {
+            let last_message_at: Option<String> = r.get(2)?;
+            let last_speaker = match (&last_message_at, r.get::<Option<i64>>(3)?) {
+                (None, _) => None,
+                (Some(_), None) => Some(OPERATOR.to_string()),
+                (Some(_), Some(id)) => Some(handles.get(&id).cloned().ok_or_else(|| {
+                    StoreError::Database(format!(
+                        "a message's avatar is not in swarm {}",
+                        swarm.as_str()
+                    ))
+                })?),
+            };
             Ok(ChannelUseRecord {
                 channel_id: r.get(0)?,
                 message_count: r.get(1)?,
-                last_message_at: r.get(2)?,
-                last_speaker: r.get(3)?,
+                last_message_at,
+                last_speaker,
             })
         })
     }
@@ -993,11 +1140,11 @@ impl Reader<'_> {
     /// Every membership, in the order agents joined.
     pub fn memberships(&self, swarm: &SwarmId) -> StoreResult<Vec<MembershipRecord>> {
         let select = Select::new(
-            "memberships",
+            "memberships_v2",
             vec![
                 Field::Value(col("channel_id")),
                 Field::Value(through("channel_id", "name")),
-                Field::Value(col("agent")),
+                Field::Value(through("agent_id", "name")),
             ],
         )
         .filter(is(through("channel_id", "swarm"), swarm.as_str()))
@@ -1020,11 +1167,11 @@ impl Reader<'_> {
         swarm: &SwarmId,
         since: &str,
     ) -> StoreResult<Vec<MessageTimeRecord>> {
-        let select = Select::columns("messages", &["channel_id", "created_at"])
+        let select = Select::columns("messages_v2", &["channel_id", "created_at"])
             .filter(Condition::Ge(col("created_at"), since.into()))
-            .filter(message_in(swarm))
+            .filter(in_swarm(swarm))
             .order(Sort::asc(col("created_at")))
-            .order(Sort::asc(col("id")));
+            .order(Sort::asc(col("number")));
         rows(self.select(&select)?, |r| {
             Ok(MessageTimeRecord {
                 channel_id: r.get(0)?,
@@ -1062,26 +1209,25 @@ impl Reader<'_> {
     /// One channel, hidden or not, with no viewer, and whether it is hidden.
     pub fn any_channel(&self, swarm: &SwarmId, id: &str) -> StoreResult<Option<AnyChannelRecord>> {
         let select = Select::new(
-            "channels",
+            "channels_v2",
             vec![
                 Field::Value(col("id")),
                 Field::Value(col("name")),
                 Field::Value(col("purpose")),
                 Field::Value(col("is_open")),
-                Field::Value(col("created_by")),
+                Field::Value(through("created_by", "name")),
                 Field::Value(col("created_at")),
-                Field::Count(Related::new("memberships", "channel_id", "id")),
+                Field::Count(members()),
                 Field::Value(col("note")),
-                Field::Value(col("note_edited_by")),
+                Field::Value(through("note_edited_by", "name")),
                 Field::Value(col("note_edited_at")),
-                Field::Value(col("owner")),
+                Field::Value(through("owner", "name")),
                 Field::Value(col("hidden")),
                 Field::Value(col("run_id")),
                 Field::Value(col("note_run_id")),
             ],
         )
-        .filter(eq("id", id))
-        .filter(eq("swarm", swarm.as_str()));
+        .filter(channel_key(swarm, id));
         self.first(&select, |r| {
             Ok(AnyChannelRecord {
                 summary: ChannelSummary {
@@ -1089,7 +1235,7 @@ impl Reader<'_> {
                     name: r.get(1)?,
                     purpose: r.get(2)?,
                     open: r.get(3)?,
-                    created_by: r.get(4)?,
+                    created_by: author(r, 4)?,
                     created_at: r.get(5)?,
                     member_count: r.get(6)?,
                     viewer_is_member: false,
@@ -1118,8 +1264,8 @@ impl Reader<'_> {
         after: Option<&(String, String)>,
         n: usize,
     ) -> StoreResult<Vec<String>> {
-        let mut select = Select::columns("channels", &["id"])
-            .filter(eq("swarm", swarm.as_str()))
+        let mut select = Select::columns("channels_v2", &["id"])
+            .filter(in_swarm(swarm))
             .filter(opt(text, names_or_purpose))
             .order(Sort::asc(col("name")))
             .order(Sort::asc(col("id")))
@@ -1132,7 +1278,7 @@ impl Reader<'_> {
 
     /// As [`Reader::activity`], for every channel, hidden ones included.
     pub fn any_activity(&self, swarm: &SwarmId, after_id: i64) -> StoreResult<Vec<ActivityRow>> {
-        self.activity_rows(Condition::Gt(col("id"), after_id.into()).and(message_in(swarm)))
+        self.activity_rows(Condition::Gt(col("number"), after_id.into()).and(in_swarm(swarm)))
     }
 
     /// Up to `limit` messages with IDs above `after_id` in any channel,
@@ -1145,10 +1291,10 @@ impl Reader<'_> {
         n: usize,
     ) -> StoreResult<Vec<Message>> {
         let select = messages_select()
-            .filter(Condition::Gt(col("id"), after_id.into()))
-            .filter(message_in(swarm))
+            .filter(Condition::Gt(col("number"), after_id.into()))
+            .filter(in_swarm(swarm))
             .filter(listed(channel_ids))
-            .order(Sort::asc(col("id")))
+            .order(Sort::asc(col("number")))
             .limit(limit(n));
         rows(self.select(&select)?, message_from_row)
     }
@@ -1161,10 +1307,10 @@ impl Reader<'_> {
         channel_ids: Option<&[String]>,
     ) -> StoreResult<i64> {
         self.count(
-            "messages",
+            "messages_v2",
             Condition::All(vec![
-                Condition::Gt(col("id"), after_id.into()),
-                message_in(swarm),
+                Condition::Gt(col("number"), after_id.into()),
+                in_swarm(swarm),
                 listed(channel_ids),
             ]),
         )
@@ -1179,6 +1325,23 @@ fn listed(channel_ids: Option<&[String]>) -> Condition {
 }
 
 impl Writer<'_> {
+    /// Takes the next of the numbers that the row of `table` whose `key` is
+    /// `of` counts. A write runs as if alone, so none is given twice, and
+    /// one that fails gives none.
+    fn take_next(&self, table: &'static str, key: &'static str, of: &str) -> StoreResult<i64> {
+        let counter = || eq(key, of);
+        let select = Select::columns(table, &["next"]).filter(counter());
+        let next: i64 = self
+            .first(&select, |r| Ok(r.get(0)?))?
+            .ok_or_else(|| StoreError::Database(format!("{table} has no row for {of}")))?;
+        let after = next
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Database(format!("{table} has no number left for {of}")))?;
+        self.0
+            .update(&Update::new(table, counter()).set("next", after))?;
+        Ok(next)
+    }
+
     /// Saves a new version, by the admin agent named `saved_by_admin`, or by
     /// the human operator when it is `None`.
     pub fn append_server_announcement(
@@ -1205,11 +1368,14 @@ impl Writer<'_> {
         })
     }
 
-    /// Adds a lane with no versions yet. Add its first version in the same
+    /// Adds a lane to `org`, with no versions yet. Add its first version in the same
     /// write with [`Writer::append_lane_version`].
-    pub fn insert_lane(&self, name: &str, at: &str, run_id: i64) -> StoreResult<()> {
+    pub fn insert_lane(&self, org: &OrgId, name: &str, at: &str, run_id: i64) -> StoreResult<()> {
+        let id = self.take_next("id_counters", "name", LANE_IDS)?;
         self.0.insert(
-            &Insert::new("lanes")
+            &Insert::new("lanes_v2")
+                .value("id", id)
+                .value("org", org.as_str())
                 .value("name", name)
                 .value("created_at", at)
                 .value("run_id", run_id),
@@ -1218,10 +1384,15 @@ impl Writer<'_> {
     }
 
     /// Saves the lane's next version: one more than its newest, or 1.
-    pub fn append_lane_version(&self, v: &NewLaneVersionRecord) -> StoreResult<LaneVersionRecord> {
+    pub fn append_lane_version(
+        &self,
+        org: &OrgId,
+        v: &NewLaneVersionRecord,
+    ) -> StoreResult<LaneVersionRecord> {
+        let lane = self.require_lane(org, &v.lane)?;
         let newest = self.select(
-            &Select::new("lanes", vec![Field::Max(versions(), "version")])
-                .filter(eq("name", v.lane.as_str())),
+            &Select::new("lanes_v2", vec![Field::Max(versions(), "version")])
+                .filter(eq("id", lane)),
         )?;
         let newest: Option<i64> = match newest.first() {
             Some(r) => r.get(0)?,
@@ -1229,8 +1400,8 @@ impl Writer<'_> {
         };
         let version = newest.unwrap_or(0) + 1;
         self.0.insert(
-            &Insert::new("lane_versions")
-                .value("lane", v.lane.as_str())
+            &Insert::new("lane_versions_v2")
+                .value("lane_id", lane)
                 .value("version", version)
                 .value("description", v.description.as_str())
                 .value("text", v.text.as_str())
@@ -1258,11 +1429,20 @@ impl Writer<'_> {
     }
 
     /// Marks the lane retired.
-    pub fn retire_lane(&self, name: &str, retired: &LaneRetiredRecord) -> StoreResult<()> {
+    pub fn retire_lane(
+        &self,
+        org: &OrgId,
+        name: &str,
+        retired: &LaneRetiredRecord,
+    ) -> StoreResult<()> {
         self.0.update(
             &Update::new(
-                "lanes",
-                eq("name", name).and(Condition::IsNull(col("retired_at"))),
+                "lanes_v2",
+                Condition::All(vec![
+                    eq("org", org.as_str()),
+                    eq("name", name),
+                    Condition::IsNull(col("retired_at")),
+                ]),
             )
             .set("retired_at", retired.at.as_str())
             .set("retired_run_id", retired.run_id)
@@ -1271,21 +1451,53 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Adds a swarm, made at `at` by the server run `run_id`. It starts
-    /// with no avatars or channels. A swarm is never deleted.
-    pub fn insert_swarm(&self, swarm: &SwarmId, at: &str, run_id: i64) -> StoreResult<()> {
+    /// Adds a swarm to `org`, made at `at` by the server run `run_id`. It starts
+    /// with no avatars or channels, and its first message is number 1. A
+    /// swarm is never deleted.
+    pub fn insert_swarm(
+        &self,
+        org: &OrgId,
+        swarm: &SwarmId,
+        at: &str,
+        run_id: i64,
+    ) -> StoreResult<()> {
         self.0.insert(
             &Insert::new("swarms")
                 .value("id", swarm.as_str())
                 .value("created_at", at)
-                .value("run_id", run_id),
+                .value("run_id", run_id)
+                .value("org", org.as_str()),
+        )?;
+        self.0.insert(
+            &Insert::new("message_numbers")
+                .value("swarm", swarm.as_str())
+                .value("next", 1_i64),
         )?;
         Ok(())
     }
 
-    pub fn insert_agent(&self, swarm: &SwarmId, agent: &NewAgentRecord) -> StoreResult<()> {
+    /// Adds an avatar to `swarm`, owned by the user `owner`, whose org must
+    /// be the swarm's.
+    pub fn insert_agent(
+        &self,
+        swarm: &SwarmId,
+        owner: &UserId,
+        agent: &NewAgentRecord,
+    ) -> StoreResult<()> {
+        let org = self.org_of(swarm)?;
+        let user = eq("id", owner.as_str()).and(eq("org", org.as_str()));
+        if !self.exists("users", user)? {
+            return Err(outside(
+                swarm,
+                &format!("user {} with an avatar", owner.as_str()),
+            ));
+        }
+        let id = self.take_next("id_counters", "name", AGENT_IDS)?;
         self.0.insert(
-            &Insert::new("agents")
+            &Insert::new("agents_v2")
+                .value("id", id)
+                .value("org", org.as_str())
+                .value("owner", owner.as_str())
                 .value("name", agent.name.as_str())
                 .value("token_hash", agent.token_hash.as_slice())
                 .value("recovery_hash", agent.recovery_hash.as_deref())
@@ -1300,14 +1512,15 @@ impl Writer<'_> {
     /// Replaces the authentication token, keeping the avatar.
     pub fn set_token_hash(&self, swarm: &SwarmId, name: &str, hash: &[u8]) -> StoreResult<()> {
         self.0
-            .update(&Update::new("agents", agent_key(swarm, name)).set("token_hash", hash))?;
+            .update(&Update::new("agents_v2", self.avatar(swarm, name)?).set("token_hash", hash))?;
         Ok(())
     }
 
     /// Replaces the hashed recovery code; the old code stops working.
     pub fn set_recovery_hash(&self, swarm: &SwarmId, name: &str, hash: &[u8]) -> StoreResult<()> {
-        self.0
-            .update(&Update::new("agents", agent_key(swarm, name)).set("recovery_hash", hash))?;
+        self.0.update(
+            &Update::new("agents_v2", self.avatar(swarm, name)?).set("recovery_hash", hash),
+        )?;
         Ok(())
     }
 
@@ -1319,10 +1532,10 @@ impl Writer<'_> {
         agent: &str,
         entry: &MemoryEntryRecord,
     ) -> StoreResult<()> {
-        self.require_agent(swarm, agent, false)?;
+        let agent = self.require_agent(swarm, agent)?;
         self.0.save(
-            &Insert::new("memory_entries")
-                .value("agent", agent)
+            &Insert::new("memory_entries_v2")
+                .value("agent_id", agent)
                 .value("name", entry.name.as_str())
                 .value("text", entry.text.as_str())
                 .value("saved_at", entry.saved_at.as_str())
@@ -1340,19 +1553,15 @@ impl Writer<'_> {
         name: &str,
     ) -> StoreResult<bool> {
         let deleted = self.0.delete(&Delete::new(
-            "memory_entries",
-            Condition::All(vec![
-                eq("agent", agent),
-                eq("name", name),
-                is(through("agent", "swarm"), swarm.as_str()),
-            ]),
+            "memory_entries_v2",
+            by_id("agent_id", self.agent_id(swarm, agent)?).and(eq("name", name)),
         ))?;
         Ok(deleted > 0)
     }
 
     pub fn set_last_seen(&self, swarm: &SwarmId, name: &str, at: &str) -> StoreResult<()> {
         self.0
-            .update(&Update::new("agents", agent_key(swarm, name)).set("last_seen", at))?;
+            .update(&Update::new("agents_v2", self.avatar(swarm, name)?).set("last_seen", at))?;
         Ok(())
     }
 
@@ -1364,7 +1573,7 @@ impl Writer<'_> {
         description: Option<&str>,
     ) -> StoreResult<()> {
         self.0.update(
-            &Update::new("agents", agent_key(swarm, name)).set("description", description),
+            &Update::new("agents_v2", self.avatar(swarm, name)?).set("description", description),
         )?;
         Ok(())
     }
@@ -1377,7 +1586,7 @@ impl Writer<'_> {
         client: Option<&AgentClient>,
     ) -> StoreResult<()> {
         self.0.update(
-            &Update::new("agents", agent_key(swarm, name))
+            &Update::new("agents_v2", self.avatar(swarm, name)?)
                 .set("client_name", client.map(|c| c.name.as_str()))
                 .set("client_version", client.map(|c| c.version.as_str()))
                 .set("client_recorded_at", client.map(|c| c.recorded_at.as_str()))
@@ -1393,9 +1602,13 @@ impl Writer<'_> {
         name: &str,
         lane: Option<&TakenLaneRecord>,
     ) -> StoreResult<()> {
+        let lane_id = match lane {
+            Some(l) => Some(self.require_lane(&self.org_of(swarm)?, &l.lane)?),
+            None => None,
+        };
         self.0.update(
-            &Update::new("agents", agent_key(swarm, name))
-                .set("lane", lane.map(|l| l.lane.as_str()))
+            &Update::new("agents_v2", self.avatar(swarm, name)?)
+                .set("lane_id", lane_id)
                 .set("lane_version", lane.map(|l| l.version))
                 .set("lane_taken_at", lane.map(|l| l.taken_at.as_str()))
                 .set("lane_run_id", lane.map(|l| l.run_id)),
@@ -1406,24 +1619,27 @@ impl Writer<'_> {
     /// Marks the agent's token as revoked at `at`.
     pub fn set_revoked(&self, swarm: &SwarmId, name: &str, at: &str) -> StoreResult<()> {
         self.0
-            .update(&Update::new("agents", agent_key(swarm, name)).set("revoked_at", at))?;
+            .update(&Update::new("agents_v2", self.avatar(swarm, name)?).set("revoked_at", at))?;
         Ok(())
     }
 
     pub fn insert_channel(&self, swarm: &SwarmId, channel: &NewChannelRecord) -> StoreResult<()> {
-        self.require_agent(swarm, &channel.created_by, true)?;
-        if let Some(owner) = &channel.owner {
-            self.require_agent(swarm, owner, false)?;
-        }
+        let org = self.org_of(swarm)?;
+        let created_by = self.require_author(swarm, &channel.created_by)?;
+        let owner = match &channel.owner {
+            Some(owner) => Some(self.require_agent(swarm, owner)?),
+            None => None,
+        };
         self.0.insert(
-            &Insert::new("channels")
+            &Insert::new("channels_v2")
+                .value("org", org.as_str())
                 .value("id", channel.id.as_str())
                 .value("name", channel.name.as_str())
                 .value("purpose", channel.purpose.as_deref())
                 .value("is_open", channel.open)
-                .value("created_by", channel.created_by.as_str())
+                .value("created_by", created_by)
                 .value("created_at", channel.created_at.as_str())
-                .value("owner", channel.owner.as_deref())
+                .value("owner", owner)
                 .value("run_id", channel.run_id)
                 .value("swarm", swarm.as_str()),
         )?;
@@ -1437,7 +1653,7 @@ impl Writer<'_> {
         purpose: Option<&str>,
     ) -> StoreResult<()> {
         self.0.update(
-            &Update::new("channels", channel_key(swarm, channel_id)).set("purpose", purpose),
+            &Update::new("channels_v2", channel_key(swarm, channel_id)).set("purpose", purpose),
         )?;
         Ok(())
     }
@@ -1449,19 +1665,19 @@ impl Writer<'_> {
         open: bool,
     ) -> StoreResult<()> {
         self.0.update(
-            &Update::new("channels", channel_key(swarm, channel_id)).set("is_open", open),
+            &Update::new("channels_v2", channel_key(swarm, channel_id)).set("is_open", open),
         )?;
         Ok(())
     }
 
     /// Hides a channel and removes its memberships, retaining its messages.
     pub fn hide_channel(&self, swarm: &SwarmId, channel_id: &str) -> StoreResult<()> {
-        let hidden = self
-            .0
-            .update(&Update::new("channels", channel_key(swarm, channel_id)).set("hidden", true))?;
+        let hidden = self.0.update(
+            &Update::new("channels_v2", channel_key(swarm, channel_id)).set("hidden", true),
+        )?;
         if hidden > 0 {
             self.0
-                .delete(&Delete::new("memberships", eq("channel_id", channel_id)))?;
+                .delete(&Delete::new("memberships_v2", eq("channel_id", channel_id)))?;
         }
         Ok(())
     }
@@ -1473,33 +1689,33 @@ impl Writer<'_> {
         channel_id: &str,
         owner: Option<&str>,
     ) -> StoreResult<()> {
-        if let Some(owner) = owner {
-            self.require_agent(swarm, owner, false)?;
-        }
-        self.0
-            .update(&Update::new("channels", channel_key(swarm, channel_id)).set("owner", owner))?;
+        let owner = match owner {
+            Some(owner) => Some(self.require_agent(swarm, owner)?),
+            None => None,
+        };
+        self.0.update(
+            &Update::new("channels_v2", channel_key(swarm, channel_id)).set("owner", owner),
+        )?;
         Ok(())
     }
 
     /// Hides and revokes an avatar, removing its memberships and channel
     /// ownerships but retaining messages.
     pub fn hide_agent(&self, swarm: &SwarmId, name: &str, at: &str) -> StoreResult<()> {
-        let hidden = self.0.update(
-            &Update::new("agents", agent_key(swarm, name))
+        let Some(id) = self.agent_id(swarm, name)? else {
+            return Ok(());
+        };
+        self.0.update(
+            &Update::new("agents_v2", eq("id", id))
                 .set("hidden", true)
                 .set_if_null("revoked_at", at),
         )?;
-        if hidden > 0 {
-            self.0
-                .delete(&Delete::new("memberships", eq("agent", name)))?;
-            self.0.update(
-                &Update::new(
-                    "channels",
-                    eq("owner", name).and(eq("swarm", swarm.as_str())),
-                )
+        self.0
+            .delete(&Delete::new("memberships_v2", eq("agent_id", id)))?;
+        self.0.update(
+            &Update::new("channels_v2", eq("owner", id).and(in_swarm(swarm)))
                 .set("owner", Value::Null),
-            )?;
-        }
+        )?;
         Ok(())
     }
 
@@ -1509,10 +1725,11 @@ impl Writer<'_> {
         channel_id: &str,
         edit: &NoteEditRecord,
     ) -> StoreResult<()> {
+        let editor = self.require_agent(swarm, &edit.editor)?;
         self.0.update(
-            &Update::new("channels", channel_key(swarm, channel_id))
+            &Update::new("channels_v2", channel_key(swarm, channel_id))
                 .set("note", edit.text.as_str())
-                .set("note_edited_by", edit.editor.as_str())
+                .set("note_edited_by", editor)
                 .set("note_edited_at", edit.at.as_str())
                 .set("note_run_id", edit.run_id),
         )?;
@@ -1528,11 +1745,11 @@ impl Writer<'_> {
         joined_at: &str,
     ) -> StoreResult<()> {
         self.require_channel(swarm, channel_id)?;
-        self.require_agent(swarm, agent, false)?;
+        let agent = self.require_agent(swarm, agent)?;
         self.0.insert_unless_present(
-            &Insert::new("memberships")
+            &Insert::new("memberships_v2")
                 .value("channel_id", channel_id)
-                .value("agent", agent)
+                .value("agent_id", agent)
                 .value("joined_at", joined_at),
         )?;
         Ok(())
@@ -1540,29 +1757,34 @@ impl Writer<'_> {
 
     pub fn remove_member(&self, swarm: &SwarmId, channel_id: &str, agent: &str) -> StoreResult<()> {
         self.0.delete(&Delete::new(
-            "memberships",
+            "memberships_v2",
             Condition::All(vec![
                 eq("channel_id", channel_id),
-                eq("agent", agent),
+                by_id("agent_id", self.agent_id(swarm, agent)?),
                 is(through("channel_id", "swarm"), swarm.as_str()),
             ]),
         ))?;
         Ok(())
     }
 
-    /// Stores a message and returns its new ID.
+    /// Stores a message and returns its ID: the next number in its swarm.
     pub fn insert_message(&self, swarm: &SwarmId, message: &NewMessageRecord) -> StoreResult<i64> {
         self.require_channel(swarm, &message.channel_id)?;
-        self.require_agent(swarm, &message.agent, true)?;
-        let id = self.0.insert(
-            &Insert::new("messages")
+        let org = self.org_of(swarm)?;
+        let agent = self.require_author(swarm, &message.agent)?;
+        let number = self.take_next("message_numbers", "swarm", swarm.as_str())?;
+        self.0.insert(
+            &Insert::new("messages_v2")
+                .value("org", org.as_str())
+                .value("swarm", swarm.as_str())
+                .value("number", number)
                 .value("channel_id", message.channel_id.as_str())
-                .value("agent", message.agent.as_str())
+                .value("agent_id", agent)
                 .value("body", message.body.as_str())
                 .value("created_at", message.created_at.as_str())
                 .value("run_id", message.run_id),
         )?;
-        id.ok_or_else(|| StoreError::Database("no message ID was assigned".into()))
+        Ok(number)
     }
 
     /// Records a server start and returns its new ID.
@@ -1579,10 +1801,6 @@ impl Writer<'_> {
     }
 }
 
-fn agent_key(swarm: &SwarmId, name: &str) -> Condition {
-    eq("name", name).and(eq("swarm", swarm.as_str()))
-}
-
 fn channel_key(swarm: &SwarmId, id: &str) -> Condition {
-    eq("id", id).and(eq("swarm", swarm.as_str()))
+    eq("id", id).and(in_swarm(swarm))
 }

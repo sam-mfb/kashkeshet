@@ -13,7 +13,7 @@ async fn the_store_keeps_swarms_apart_on_sqlite() {
     let place = kkt_db_sqlite::MemoryPlace::new().expect("an in-memory SQLite database");
     let db = kkt_rules::Db::new(
         place
-            .open(&[kkt_rules::schema()])
+            .open_plans(&[kkt_rules::plan()])
             .expect("the core's tables"),
     );
     if let Err(leak) = kkt_rules::testing::swarms_stay_apart_in(&db).await {

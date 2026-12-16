@@ -690,9 +690,9 @@ impl SqlitePlace {
     ///
     /// The upgrade is offline. No other program may have the database open
     /// from its start to its end. This crate's own opens keep to that by
-    /// themselves. The upgrade also refuses to start while another process holds SQLite's
-    /// default locks on the database, and keeps such a process out until
-    /// the end. It cannot see a connection that takes no lock: one opened
+    /// themselves. The upgrade also refuses to start while another process
+    /// holds SQLite's default locks on the database, and keeps such a
+    /// process out until the end. It cannot see a connection that takes no lock: one opened
     /// `immutable=1` or with locking off, an idle one to a file in a
     /// rollback journal mode, or one that has not used the database yet.
     /// Nor can it see a connection of this process made outside this
@@ -745,6 +745,15 @@ impl SqlitePlace {
             legacy: self.legacy.clone(),
             locking: self.locking,
         }
+    }
+
+    /// As [`SqlitePlace::create`], with checked migration plans.
+    pub fn create_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, CreateError> {
+        if self.path.exists() {
+            return Err(CreateError::Exists);
+        }
+        self.migrate_plans(plans).map_err(CreateError::Open)?;
+        self.open_plans(plans).map_err(CreateError::Open)
     }
 
     /// Reports plan upgrades without creating a database or applying a
@@ -863,6 +872,16 @@ impl SqlitePlace {
     /// a column absent from the copy fails at read time. It uses the guard as
     /// [`SqlitePlace::open_read_only`] does.
     pub fn open_snapshot(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
+        self.snapshot(Schema::latest(sets)?)
+    }
+
+    /// As [`SqlitePlace::open_snapshot`], with the tables and columns of
+    /// `plans` at their latest versions.
+    pub fn open_snapshot_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        self.snapshot(Schema::latest_plans(plans)?)
+    }
+
+    fn snapshot(&self, schema: Schema) -> Result<Arc<dyn Backend>, DbError> {
         let guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
         let conn = immutable(&self.path)?;
         conn.busy_timeout(Duration::ZERO).map_err(failed)?;
@@ -870,9 +889,21 @@ impl SqlitePlace {
             writer: Arc::new(Mutex::new(conn)),
             readers: Vec::new(),
             next_reader: AtomicUsize::new(0),
-            schema: Schema::latest(sets)?,
+            schema,
             _guard: guard,
         }))))
+    }
+
+    /// The upgrades a finished, immutable copy lacks, as
+    /// [`SqlitePlace::pending_plans`] reports them, so a caller can tell
+    /// which tables it has. SQLite creates no file beside it.
+    pub fn snapshot_upgrades(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        // Declared first, so dropped after the connection.
+        let _guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
+        let conn = immutable(&self.path)?;
+        conn.busy_timeout(Duration::ZERO).map_err(failed)?;
+        let adoption = plan_adoption(&conn, self.legacy.as_ref())?;
+        kkt_db::pending_plans(&recorded_versions(&conn, plans, adoption)?)
     }
 
     /// The upgrades opening the file with `sets` would make. Changes

@@ -425,6 +425,8 @@ fn a_read_makes_no_guard() {
     copy_database(&db.path, &copy, Duration::ZERO).expect("a backup");
     db.place().pending(&sets()).expect("pending");
     db.place().pending_plans(&plans_now()).expect("pending");
+    let pending = db.place().snapshot_upgrades(&plans_now());
+    assert!(pending.expect("upgrades").is_empty());
     db.place().adoption().expect("adoption");
     assert!(!guard_path(&db.path).exists(), "a guard beside the source");
 

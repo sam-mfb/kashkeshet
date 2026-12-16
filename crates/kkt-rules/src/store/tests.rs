@@ -7,7 +7,7 @@ use super::*;
 /// A fresh database in memory, with the core's tables.
 fn memory() -> Db {
     let place = kkt_db::testing::FastPlace::new().expect("an in-memory database");
-    Db::new(place.open(&[schema()]).expect("the core's tables"))
+    Db::new(place.open_plans(&[plan()]).expect("the core's tables"))
 }
 
 const T: &str = "2026-10-23T14:00:00Z";
@@ -35,6 +35,7 @@ async fn world(messages: &[(&'static str, &'static str, &'static str)]) -> Db {
         for name in ["a", "b", "c"] {
             w.insert_agent(
                 &SwarmId::main(),
+                &UserId::main(),
                 &NewAgentRecord {
                     name: name.into(),
                     token_hash: name.as_bytes().to_vec(),
@@ -566,6 +567,7 @@ async fn a_taken_name_is_found_whatever_its_case() {
         let run_id = w.insert_server_run(&run("case"))?;
         w.insert_agent(
             &SwarmId::main(),
+            &UserId::main(),
             &NewAgentRecord {
                 name: "Mixed-Case".into(),
                 token_hash: vec![21],
@@ -580,10 +582,10 @@ async fn a_taken_name_is_found_whatever_its_case() {
     .unwrap();
     db.read(|r| {
         for taken in ["a", "A", "Mixed-Case", "mixed-case", "MIXED-CASE"] {
-            assert!(r.agent_name_taken(taken)?, "{taken}");
+            assert!(r.agent_name_taken(&SwarmId::main(), taken)?, "{taken}");
         }
         for free in ["d", "mixed", "mixed-case-2", "%", "_"] {
-            assert!(!r.agent_name_taken(free)?, "{free}");
+            assert!(!r.agent_name_taken(&SwarmId::main(), free)?, "{free}");
         }
         Ok::<_, StoreError>(())
     })
@@ -598,6 +600,7 @@ async fn recovery_lookup_requires_both_name_and_hash_and_token_replacement_is_lo
         let run_id = w.insert_server_run(&run("recovery"))?;
         w.insert_agent(
             &SwarmId::main(),
+            &UserId::main(),
             &NewAgentRecord {
                 name: "recoverable".into(),
                 token_hash: vec![11],

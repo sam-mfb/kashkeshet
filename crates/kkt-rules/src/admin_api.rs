@@ -15,7 +15,7 @@ impl Rules {
         let run_id = self.inner.deps.run_id;
         self.db()
             .write(move |w, _| {
-                w.insert_swarm(&swarm, &at, run_id)?;
+                w.insert_swarm(&OrgId::main(), &swarm, &at, run_id)?;
                 Ok(())
             })
             .await

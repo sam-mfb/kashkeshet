@@ -12,7 +12,7 @@ async fn the_rules_scenarios_hold_on_sqlite() {
     kkt_rules::testing::scenarios::run_all(|| {
         kkt_db_sqlite::MemoryPlace::new()
             .expect("an in-memory SQLite database")
-            .open(&[kkt_rules::schema()])
+            .open_plans(&[kkt_rules::plan()])
             .expect("the core's tables")
     })
     .await;

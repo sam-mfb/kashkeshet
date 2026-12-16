@@ -111,7 +111,7 @@ mod store;
 use rate::{RegisterLimiter, SendLimiter};
 #[cfg(any(test, feature = "testing"))]
 pub use store::testing;
-pub use store::{CORE, Db, StoreError, StoreResult, legacy, schema};
+pub use store::{BY_ORG, CORE, Db, StoreError, StoreResult, legacy, plan, schema};
 // The store's records, questions and changes are the rules' own: other
 // crates' tests reach them only through `testing`.
 pub(crate) use store::{

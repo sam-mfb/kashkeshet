@@ -1513,7 +1513,7 @@ fn check(conn: &rusqlite::Connection, schema: &Schema, scope: Scope<'_>) -> Resu
             }
         }
         if !whole {
-            check_matching(conn, schema, table, changed)?;
+            check_matching(conn, schema, table, changed, None)?;
             continue;
         }
         let rows = match rows {
@@ -1555,16 +1555,21 @@ fn check(conn: &rusqlite::Connection, schema: &Schema, scope: Scope<'_>) -> Resu
                 }
             }
         }
-        check_matching(conn, schema, table, changed)?;
+        check_matching(conn, schema, table, changed, rows)?;
     }
     Ok(())
 }
 
+/// Checks that rows of `table` agree with the rows they refer to: only
+/// `rows`, the changed ones, if given, or every row. A table that refers to
+/// itself is always checked whole, since a changed row may be one that
+/// others refer to.
 fn check_matching(
     conn: &rusqlite::Connection,
     schema: &Schema,
     table: &Table,
     changed: Option<&str>,
+    rows: Option<&[i64]>,
 ) -> Result<(), DbError> {
     for step in schema.checked_steps(table.name) {
         let CheckedStep::AddMatching {
@@ -1593,19 +1598,25 @@ fn check_matching(
         } else {
             String::new()
         };
+        let mut params: Vec<_> = target.except.iter().map(param).collect();
+        let among = match rows {
+            Some(rows) if target.table != table.name => {
+                let ids: Vec<Value> = rows.iter().map(|r| Value::Int(*r)).collect();
+                format!(" AND {}", one_of("t.rowid", &ids, &mut params))
+            }
+            _ => String::new(),
+        };
         let text = format!(
-            "SELECT EXISTS (SELECT 1 FROM {} t WHERE t.{local} IS NOT NULL{except} AND NOT EXISTS (SELECT 1 FROM {} r WHERE r.{} = t.{local} AND {}))",
+            "SELECT EXISTS (SELECT 1 FROM {} t WHERE t.{local} IS NOT NULL{except}{among} AND NOT EXISTS (SELECT 1 FROM {} r WHERE r.{} = t.{local} AND {}))",
             quote(table.name),
             quote(target.table),
             quote(target.column),
             agree.join(" AND "),
         );
         let broken: bool = conn
-            .query_row(
-                &text,
-                rusqlite::params_from_iter(target.except.iter().map(param)),
-                |r| r.get(0),
-            )
+            .query_row(&text, rusqlite::params_from_iter(params.iter()), |r| {
+                r.get(0)
+            })
             .map_err(failed)?;
         if broken {
             return Err(refused(table, Some(reference), ConstraintKind::Reference));
