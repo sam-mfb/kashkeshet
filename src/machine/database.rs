@@ -180,11 +180,11 @@ pub fn highest_message_id(path: &Path) -> Result<Option<i64>, HighestError> {
         path: path.to_path_buf(),
         source,
     };
-    let before_orgs = place
-        .snapshot_upgrades(&plans)
-        .map_err(unopened)?
-        .iter()
-        .any(|u| u.set == kkt_rules::CORE && u.from < kkt_rules::BY_ORG);
+    // The copy's own tables say which to read: a database too old to be
+    // upgraded still has a highest message.
+    let before_orgs = !place
+        .snapshot_has_table(kkt_rules::MESSAGES_BY_ORG)
+        .map_err(unopened)?;
     let backend = if before_orgs {
         place.open_snapshot(&[kkt_rules::schema()])
     } else {

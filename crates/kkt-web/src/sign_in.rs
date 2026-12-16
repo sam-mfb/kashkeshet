@@ -23,7 +23,7 @@ pub(crate) const LOGIN_PATH: &str = "/login";
 /// The live-update stream, which gets `401` rather than a redirect.
 pub(crate) const EVENTS_PATH: &str = "/events";
 /// The cookie that carries a web session ID.
-const WEB_SESSION_COOKIE: &str = "kkt_session";
+pub(crate) const WEB_SESSION_COOKIE: &str = "kkt_session";
 
 #[derive(Template)]
 #[template(path = "login.html")]
@@ -97,7 +97,7 @@ pub async fn logout(
     if !same_origin(&headers) {
         return cross_site();
     }
-    let session = session_cookie(&headers);
+    let session = session_cookie_named(&headers, gate.session_cookie_name());
     if gate.let_in(session.as_deref()).await {
         if let Err(refusal) = change {
             return refusal;
@@ -126,9 +126,20 @@ fn cross_site() -> Response {
 
 /// The session cookie, lasting `lifetime`, marked `Secure` if `secure`.
 fn cookie(session_id: &str, lifetime: Duration, secure: bool) -> String {
+    cookie_with_name(WEB_SESSION_COOKIE, session_id, lifetime, secure)
+}
+
+/// A session cookie named `name`, lasting `lifetime`, marked `Secure`
+/// if `secure`.
+pub(crate) fn cookie_with_name(
+    name: &str,
+    session_id: &str,
+    lifetime: Duration,
+    secure: bool,
+) -> String {
     let secure = if secure { " Secure;" } else { "" };
     format!(
-        "{WEB_SESSION_COOKIE}={session_id}; Path=/; HttpOnly; SameSite=Strict;{secure} Max-Age={}",
+        "{name}={session_id}; Path=/; HttpOnly; SameSite=Strict;{secure} Max-Age={}",
         lifetime.as_secs()
     )
 }
@@ -138,7 +149,7 @@ fn cookie(session_id: &str, lifetime: Duration, secure: bool) -> String {
 /// cookies on `http://localhost`, and loopback traffic never leaves the
 /// machine. Other names, such as a tailnet name behind `tailscale serve`'s
 /// HTTPS, keep it. A request without a `Host` header keeps it too.
-fn secure(headers: &HeaderMap) -> bool {
+pub(crate) fn secure(headers: &HeaderMap) -> bool {
     !headers
         .get(HOST)
         .and_then(|h| h.to_str().ok())
@@ -147,13 +158,18 @@ fn secure(headers: &HeaderMap) -> bool {
 
 /// The session ID from the request's cookies, if it sent one.
 pub(super) fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    session_cookie_named(headers, WEB_SESSION_COOKIE)
+}
+
+/// The value of the cookie named `name` in the request, if it sent one.
+pub(crate) fn session_cookie_named(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == WEB_SESSION_COOKIE)
+        .find(|(cookie_name, _)| *cookie_name == name)
         .map(|(_, value)| value.to_string())
 }
 

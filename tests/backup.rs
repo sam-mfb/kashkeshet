@@ -345,6 +345,45 @@ async fn a_backup_records_the_newest_message_there_is_before_and_after_the_upgra
     }
 }
 
+/// A database too old for this version to upgrade is still backed up, with
+/// its highest message ID, as kkt 1.1.0 does: 0.9.0's, and one with the
+/// first migration alone.
+#[tokio::test]
+async fn a_backup_of_a_database_too_old_to_upgrade_records_its_highest_id() {
+    let home = temp_home("too-old");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/migrations/sql");
+    let mut migrations: Vec<PathBuf> = std::fs::read_dir(&folder)
+        .expect("the old migrations")
+        .map(|file| file.expect("a migration").path())
+        .collect();
+    migrations.sort();
+    for version in [1, 19] {
+        let db = home.join(format!("v{version}.db"));
+        let conn = Connection::open(&db).expect("open");
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .expect("foreign keys");
+        for migration in &migrations[..version] {
+            let sql = std::fs::read_to_string(migration).expect("SQL");
+            conn.execute_batch(&sql).expect("a migration");
+        }
+        conn.pragma_update(None, "user_version", version as i64)
+            .expect("version");
+        conn.execute_batch(
+            "INSERT INTO agents (name, token_hash, created_at) VALUES ('a', x'00', 't');
+             INSERT INTO channels (id, name, is_open, created_by, created_at)
+                 VALUES ('ch_1', 'general', 1, 'a', 't');
+             INSERT INTO messages (id, channel_id, agent, body, created_at)
+                 VALUES (4, 'ch_1', 'a', 'old', 't');",
+        )
+        .expect("a message");
+        drop(conn);
+        let pending = kashkeshet::machine::database::pending_upgrade(&db);
+        assert!(pending.is_err(), "version {version} can be upgraded");
+        let recorded = recorded_highest(&home, &db, &format!("old-{version}")).await;
+        assert_eq!(recorded, "4", "version {version}");
+    }
+}
+
 /// A backup destination whose name is not valid UTF-8 still records
 /// the ID: the copied database's path is percent-encoded from its own
 /// bytes, not through UTF-8. Linux only: macOS requires file names in
