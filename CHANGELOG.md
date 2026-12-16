@@ -23,6 +23,7 @@ the section for `X.Y.Z`.
 - **The database is upgraded when the server first starts.** The new tables hold everything the old ones did, and what agents and the web page show does not change. An older kkt cannot open the upgraded file; to go back, restore a backup made before the upgrade.
 - **A failed or interrupted upgrade leaves the database as it was.** The server backs the database up, upgrades a copy, checks it and only then puts it in the original's place. If that fails, the server does not start and the log says why; the version you had before still opens the database.
 - **A server that keeps failing to upgrade no longer loses older backups or fills the disk.** Older backups in `upgrade-backups` are pruned only once an upgrade has succeeded, and a start whose upgrade failed and changed nothing removes the backup it had just made. See [backups](docs/backup.md#before-an-upgrade).
+- **`kkt agent` and `kkt lanes import` no longer upgrade a database under a running older server.** They refuse, change nothing and say what to do: restart the server on this version, or stop it, then run the command again. To end an avatar's access at once, hide it on the server's web page.
 - **A small file named like the database with `.guard` added now stays beside it.** It is how one kkt knows another has the database open.
 
 ### For crates that depend on kkt's crates by git

@@ -428,3 +428,67 @@ async fn a_command_that_writes_the_database_upgrades_it_on_a_copy() {
     assert_eq!(install.messages(), 27);
     assert!(!install.folder().exists());
 }
+
+/// A running 1.1.0 server keeps its tables: the commands refuse and say what
+/// to do, and work once it has stopped.
+#[tokio::test]
+async fn commands_refuse_to_upgrade_under_a_running_1_1_0_server() {
+    let Some(old) = std::env::var_os(OLD_KKT).map(PathBuf::from) else {
+        eprintln!("not run: {OLD_KKT} names no kkt 1.1.0");
+        return;
+    };
+    let install = Install::new("running");
+    let lanes = install.home.join("lanes");
+    std::fs::create_dir(&lanes).expect("a lanes folder");
+    std::fs::write(
+        lanes.join("docs.md"),
+        "---\nname: docs\ndescription: The documentation\n---\nKeep it short.\n",
+    )
+    .expect("a lane");
+    let agent: String = Connection::open(&install.db)
+        .and_then(|c| {
+            let sql = "SELECT name FROM agents WHERE revoked_at IS NULL LIMIT 1";
+            c.query_row(sql, [], |r| r.get(0))
+        })
+        .expect("an agent");
+    let run = async |args: &[&str]| {
+        let mut command = Command::new(KKT);
+        command
+            .args(args)
+            .arg("--db")
+            .arg(&install.db)
+            .own_home(&install.home);
+        let out = within(command.output()).await.expect("run kkt");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), said)
+    };
+    let revoke = ["agent", "revoke", agent.as_str()];
+    let import = ["lanes", "import", lanes.to_str().expect("text")];
+
+    let (mut server, _) = common::serving::start_quiet(|_| install.serve(&old, &install.db)).await;
+    let page = format!("to end {agent}'s access now, hide it on the server's web page");
+    for (args, about_the_page) in [(&revoke, true), (&import, false)] {
+        let (ok, said) = run(args).await;
+        assert!(!ok, "{said}");
+        assert!(
+            said.contains("restart the server on this version of kkt, or stop it"),
+            "{said}"
+        );
+        assert_eq!(said.contains(&page), about_the_page, "{said}");
+    }
+    assert!(
+        server.try_wait().expect("ask").is_none(),
+        "the server ended"
+    );
+    server.kill().await.expect("stop kkt");
+
+    for args in [&revoke, &import] {
+        let (ok, said) = run(args).await;
+        assert!(ok, "{said}");
+    }
+    assert_eq!(install.messages(), 27);
+}

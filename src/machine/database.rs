@@ -25,6 +25,18 @@ pub enum OpenError {
     },
 }
 
+impl OpenError {
+    /// Whether the upgrade was refused because another program has the
+    /// database open.
+    pub fn in_use(&self) -> bool {
+        matches!(
+            self,
+            OpenError::Upgrade { source, .. }
+                if matches!(**source, UpgradeError::GuardHeld | UpgradeError::InUse(_))
+        )
+    }
+}
+
 /// Why the upgrade opening the database file would make could not be read.
 #[derive(Debug, thiserror::Error)]
 #[error("could not read {}: {source}", path.display())]

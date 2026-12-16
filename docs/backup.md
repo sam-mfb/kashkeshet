@@ -85,7 +85,10 @@ nothing; move the database to a local disk first. The locks use a small
 file beside the database, named like it with `.guard` added. Leave it there.
 
 `kkt agent revoke` and `kkt lanes import`, run on an older database before
-the server has upgraded it, upgrade it on a copy too, without a backup.
+the server has upgraded it, upgrade it on a copy too, without a backup. They
+refuse while a server has that database open: restart the server on this
+version, or stop it, then run the command again. To end an avatar's access
+at once, hide it on the running server's web page, which revokes it too.
 
 A service upgrade makes a full backup before restarting the service. The
 running server may accept more messages after that copy. The new server
