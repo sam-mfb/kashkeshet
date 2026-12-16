@@ -432,7 +432,7 @@ impl Reader<'_> {
     }
 
     /// The org `swarm` is in, or `None` if there is no such swarm.
-    fn org_in(&self, swarm: &SwarmId) -> StoreResult<Option<OrgId>> {
+    pub(crate) fn org_in(&self, swarm: &SwarmId) -> StoreResult<Option<OrgId>> {
         let select = Select::columns("swarms", &["org"]).filter(eq("id", swarm.as_str()));
         self.first(&select, |r| Ok(OrgId::new(r.get::<String>(0)?)))
     }
@@ -461,6 +461,18 @@ impl Reader<'_> {
     fn agent_id(&self, swarm: &SwarmId, name: &str) -> StoreResult<Option<i64>> {
         let select = Select::columns("agents_v2", &["id"]).filter(self.avatar(swarm, name)?);
         self.first(&select, |r| Ok(r.get(0)?))
+    }
+
+    pub(crate) fn avatar_owner(
+        &self,
+        swarm: &SwarmId,
+        handle: &str,
+    ) -> StoreResult<Option<(i64, UserId)>> {
+        let select =
+            Select::columns("agents_v2", &["id", "owner"]).filter(self.avatar(swarm, handle)?);
+        self.first(&select, |row| {
+            Ok((row.get(0)?, UserId::new(row.get::<String>(1)?)))
+        })
     }
 
     /// The ID of the avatar `name`. Fails unless it is in `swarm`.

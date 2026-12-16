@@ -260,6 +260,9 @@ pub async fn start_on_with_entropy(
             settings: rules,
             wording: Arc::new(kkt_rules::DefaultWording),
         },
+        kkt_rules::ChangeLogRetention {
+            days: std::num::NonZeroU32::new(90).unwrap(),
+        },
     )
     .await
     .expect("record run");

@@ -3,6 +3,7 @@
 //! together.
 
 use super::*;
+use crate::audit::{ChangeAt, ChangeBy};
 
 impl Rules {
     pub async fn change_channel(
@@ -13,7 +14,8 @@ impl Rules {
     ) -> Result<()> {
         self.may_change(&actor, Scope::Swarm)?;
         let rules = self.clone();
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let changed = self
             .db()
             .write(move |store, swarm| {
@@ -22,6 +24,14 @@ impl Rules {
                 let channel = changeable_channel(store, swarm, &actor, &channel_id)?;
                 let who = rules.operator_words(&actor)?;
                 let mut event = None;
+                let kind = match &change {
+                    ChannelChange::SetOpen(_) => "set_open",
+                    ChannelChange::AddMember(_) => "add_to_channel",
+                    ChannelChange::RemoveMember(_) => "remove_from_channel",
+                    ChannelChange::SetOwner(Some(_)) => "set_owner",
+                    ChannelChange::SetOwner(None) => "clear_owner",
+                    ChannelChange::Hide => "hide_channel",
+                };
                 let body = match change {
                     ChannelChange::SetOpen(open) => {
                         if channel.open == open {
@@ -98,6 +108,13 @@ impl Rules {
                     }
                     ChannelChange::Hide => {
                         let notice = rules.hide(store, swarm, &channel, names::OPERATOR, &who)?;
+                        audit.record(
+                            store,
+                            ChangeBy::from(&actor),
+                            ChangeAt::Swarm(swarm),
+                            kind,
+                            &channel_id,
+                        )?;
                         let hidden = Announced::ChannelHidden(ChannelHidden {
                             channel_id: channel.id.clone(),
                             channel_name: channel.name.clone(),
@@ -107,6 +124,13 @@ impl Rules {
                         return Ok(Some((notice, Some(hidden))));
                     }
                 };
+                audit.record(
+                    store,
+                    ChangeBy::from(&actor),
+                    ChangeAt::Swarm(swarm),
+                    kind,
+                    &channel_id,
+                )?;
                 Ok(Some((
                     rules.post_as_operator(store, swarm, &channel, body)?,
                     event,
@@ -152,7 +176,8 @@ impl Rules {
         self.may_change(&actor, Scope::Swarm)?;
         let who = self.operator_words(&actor)?;
         let rules = self.clone();
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let removed = self
             .db()
             .write(move |store, swarm| {
@@ -168,7 +193,7 @@ impl Rules {
                         channels: owned,
                     }));
                 }
-                rules.remove_avatar_in(
+                let removed = rules.remove_avatar_in(
                     store,
                     swarm,
                     Removal {
@@ -178,7 +203,15 @@ impl Rules {
                         what: HIDDEN,
                         now: &now,
                     },
-                )
+                )?;
+                audit.record(
+                    store,
+                    ChangeBy::from(&actor),
+                    ChangeAt::Swarm(swarm),
+                    "hide_agent",
+                    &handle,
+                )?;
+                Ok::<_, RuleError>(removed)
             })
             .await?;
         self.publish_removed(removed);
@@ -220,11 +253,12 @@ impl Rules {
         what: &'static str,
     ) -> Result<()> {
         let rules = self.clone();
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let removed = self
             .db()
             .write(move |store, swarm| {
-                rules.remove_avatar_in(
+                let removed = rules.remove_avatar_in(
                     store,
                     swarm,
                     Removal {
@@ -234,7 +268,15 @@ impl Rules {
                         what,
                         now: &now,
                     },
-                )
+                )?;
+                audit.record(
+                    store,
+                    ChangeBy::Avatar(&author),
+                    ChangeAt::Swarm(swarm),
+                    "unregister",
+                    &handle,
+                )?;
+                Ok::<_, RuleError>(removed)
             })
             .await?;
         self.publish_removed(removed);

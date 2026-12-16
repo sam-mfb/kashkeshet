@@ -41,6 +41,9 @@ impl Rules {
         permission: Permission,
         level: Scope,
     ) -> Result<()> {
+        if self.inner.product && operator.swarm().is_none() {
+            return Err(RuleError::new(Code::NotFound, "no such swarm"));
+        }
         check(&self.swarm, operator, permission, level)
     }
 
