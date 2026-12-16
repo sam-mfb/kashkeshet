@@ -12,11 +12,15 @@ use kkt_db::{
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{ErrorCode, ffi};
+use std::cell::RefCell;
 
 pub(crate) struct SqliteConnection<'a> {
-    pub(crate) conn: &'a rusqlite::Connection,
-    pub(crate) schema: &'a Schema,
-    pub(crate) write: bool,
+    conn: &'a rusqlite::Connection,
+    schema: &'a Schema,
+    write: bool,
+    // A failed savepoint cleanup may mean SQLite has already rolled back
+    // the whole transaction. Keep the first error for the caller.
+    failed_write: RefCell<Option<DbError>>,
 }
 
 /// SQLite's error as kkt-db's, for a change to `table` of `schema`.
@@ -142,7 +146,16 @@ fn decode(value: ValueRef<'_>, ty: ColumnType) -> Result<Value, DbError> {
     })
 }
 
-impl SqliteConnection<'_> {
+impl<'a> SqliteConnection<'a> {
+    pub(crate) fn new(conn: &'a rusqlite::Connection, schema: &'a Schema, write: bool) -> Self {
+        Self {
+            conn,
+            schema,
+            write,
+            failed_write: RefCell::new(None),
+        }
+    }
+
     fn rows(&self, sql: &Sql, table: &str) -> Result<Vec<Row>, DbError> {
         self.read_rows(sql, |error| db_error(error, table))
     }
@@ -180,9 +193,16 @@ impl SqliteConnection<'_> {
 
     fn writable(&self) -> Result<(), DbError> {
         if self.write {
-            Ok(())
+            self.check_write()
         } else {
             Err(DbError::ReadOnly)
+        }
+    }
+
+    pub(crate) fn check_write(&self) -> Result<(), DbError> {
+        match &*self.failed_write.borrow() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
         }
     }
 
@@ -226,20 +246,23 @@ impl SqliteConnection<'_> {
         self.conn
             .execute_batch("SAVEPOINT kkt_partition_write")
             .map_err(failed)?;
-        match run() {
-            Ok(result) => {
-                self.conn
-                    .execute_batch("RELEASE kkt_partition_write")
-                    .map_err(failed)?;
-                Ok(result)
-            }
-            Err(error) => {
-                self.conn
-                    .execute_batch("ROLLBACK TO kkt_partition_write; RELEASE kkt_partition_write")
-                    .map_err(failed)?;
-                Err(error)
-            }
+        let result = run().and_then(|value| {
+            self.conn
+                .execute_batch("RELEASE kkt_partition_write")
+                .map_err(failed)?;
+            Ok(value)
+        });
+        if let Err(error) = &result
+            && self
+                .conn
+                .execute_batch("ROLLBACK TO kkt_partition_write; RELEASE kkt_partition_write")
+                .is_err()
+        {
+            // Even if the work handles this error, refuse later writes and
+            // the commit. Running another statement could use autocommit.
+            *self.failed_write.borrow_mut() = Some(error.clone());
         }
+        result
     }
 
     fn reindex(

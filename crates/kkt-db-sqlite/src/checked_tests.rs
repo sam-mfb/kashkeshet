@@ -423,3 +423,151 @@ async fn a_partition_search_reads_only_its_fts_table() {
     assert_eq!(target, "kkt_fts_notes_p45617374");
     assert_eq!(partition::name("notes", ""), "kkt_fts_notes_p");
 }
+
+#[tokio::test]
+async fn unrelated_parent_update_does_not_read_referring_rows() {
+    let place = MemoryPlace::new().unwrap();
+    let plan = Plan {
+        name: "matching",
+        migrations: vec![Migration::Checked(CheckedMigration {
+            steps: vec![
+                Step::AddTable(Table::new(
+                    "agents",
+                    vec![
+                        Column::key("id"),
+                        Column::text("org"),
+                        Column::text("last_seen"),
+                    ],
+                    vec!["id"],
+                )),
+                Step::AddTable(Table::new(
+                    "messages",
+                    vec![
+                        Column::key("id"),
+                        Column::int("agent_id").references("agents", "id"),
+                        Column::text("org"),
+                    ],
+                    vec!["id"],
+                )),
+            ],
+            checked: vec![CheckedStep::AddMatching {
+                table: "messages",
+                reference: "agent_id",
+                columns: vec![("org", "org")],
+            }],
+            pairs: Vec::new(),
+        })],
+    };
+    let db = place.open_plans(&[plan]).unwrap();
+    BackendExt::write(&*db, |c| {
+        c.insert(
+            &Insert::new("agents")
+                .value("org", "one")
+                .value("last_seen", "old"),
+        )?;
+        c.insert(
+            &Insert::new("messages")
+                .value("agent_id", 1)
+                .value("org", "one"),
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+
+    let read_messages = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = read_messages.clone();
+    place
+        .conn
+        .lock()
+        .unwrap()
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "messages",
+                ..
+            } = ctx.action
+            {
+                observed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+    BackendExt::write(&*db, |c| {
+        c.update(&kkt_db::Update::new("agents", kkt_db::Condition::True).set("last_seen", "new"))
+    })
+    .await
+    .unwrap();
+    assert!(!read_messages.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn a_full_database_preserves_the_error_and_aborts_the_whole_write() {
+    let place = MemoryPlace::new().unwrap();
+    let mut plan = partition_plan();
+    plan.migrations.insert(
+        0,
+        Migration::Ordinary(vec![Step::AddTable(Table::new(
+            "control",
+            vec![Column::key("id"), Column::text("value")],
+            vec!["id"],
+        ))]),
+    );
+    let db = place.open_plans(&[plan]).unwrap();
+    BackendExt::write(&*db, |c| {
+        c.insert(&Insert::new("control").value("value", "before"))?;
+        c.insert(
+            &Insert::new("notes")
+                .value("partition", "existing")
+                .value("body", "old bird"),
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    {
+        let conn = place.conn.lock().unwrap();
+        let pages = conn
+            .pragma_query_value::<i64, _>(None, "page_count", |row| row.get(0))
+            .unwrap();
+        let limited: i64 = conn
+            .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(limited, pages);
+    }
+
+    let full = DbError::Backend("database or disk is full".into());
+    let seen = full.clone();
+    let result = BackendExt::write(&*db, move |c| {
+        c.update(&kkt_db::Update::new("control", kkt_db::Condition::True).set("value", "during"))?;
+        assert_eq!(
+            c.insert(
+                &Insert::new("notes")
+                    .value("partition", "existing")
+                    .value("body", "green bird ".repeat(8_192))
+            ),
+            Err(seen.clone()),
+        );
+        // SQLite may have already ended the transaction. Handling the error
+        // inside the work must not let a later operation run in autocommit.
+        assert_eq!(
+            c.update(
+                &kkt_db::Update::new("control", kkt_db::Condition::True).set("value", "after!")
+            ),
+            Err(seen),
+        );
+        Ok::<_, DbError>(())
+    })
+    .await;
+    assert_eq!(result, Err(full));
+
+    BackendExt::read(&*db, |c| {
+        let row = c.first(&Select::columns("control", &["value"]))?.unwrap();
+        assert_eq!(row.get::<String>(0)?, "before");
+        assert_eq!(c.select(&Select::columns("notes", &["id"]))?.len(), 1);
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+}

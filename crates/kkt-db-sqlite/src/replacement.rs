@@ -37,12 +37,9 @@ pub(crate) fn apply(
             0
         };
         let schema = replacement.copy_schema(pair, counter);
-        let connection = SqliteConnection {
-            conn,
-            schema: &schema,
-            write: true,
-        };
+        let connection = SqliteConnection::new(conn, &schema, true);
         (pair.copy)(&connection.connection(&schema))?;
+        connection.check_write()?;
         counters.push(counter);
     }
     for (pair, &counter) in migration.pairs.iter().zip(&counters) {
@@ -68,11 +65,7 @@ pub(crate) fn apply(
         }
     }
 
-    let connection = SqliteConnection {
-        conn,
-        schema: during,
-        write: false,
-    };
+    let connection = SqliteConnection::new(conn, during, false);
     let read = connection.connection(during);
     for (pair, counter) in migration.pairs.iter().zip(counters) {
         replacement.check(pair, &read, counter)?;
@@ -196,9 +189,16 @@ fn make(conn: &Connection, schema: &Schema, step: &CheckedStep) -> Result<(), Db
             // that names it. Read both sides after the change, including
             // when a row refers to itself.
             let inbound = q(&format!("{base}_owner"));
+            let mut watched = vec![link.column];
+            for &(_, column) in columns {
+                if !watched.contains(&column) {
+                    watched.push(column);
+                }
+            }
+            let watched = watched.into_iter().map(q).collect::<Vec<_>>().join(", ");
             conn.execute(
                 &format!(
-                    "CREATE TRIGGER {inbound} AFTER UPDATE ON {owner}
+                    "CREATE TRIGGER {inbound} AFTER UPDATE OF {watched} ON {owner}
                  WHEN EXISTS (SELECT 1 FROM {source} AS c WHERE {}
                    AND c.{local_reference} = NEW.{key} AND NOT ({})) {refuse}",
                     applies("c"),

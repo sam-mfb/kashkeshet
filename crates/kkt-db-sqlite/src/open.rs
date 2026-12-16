@@ -60,11 +60,7 @@ impl Connections {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(failed)?;
-        let connection = SqliteConnection {
-            conn: &tx,
-            schema: &self.schema,
-            write: false,
-        };
+        let connection = SqliteConnection::new(&tx, &self.schema, false);
         work(&connection.connection(&self.schema))
     }
 
@@ -73,12 +69,9 @@ impl Connections {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
-        let connection = SqliteConnection {
-            conn: &tx,
-            schema: &self.schema,
-            write: true,
-        };
+        let connection = SqliteConnection::new(&tx, &self.schema, true);
         work(&connection.connection(&self.schema))?;
+        connection.check_write()?;
         tx.commit().map_err(failed)
     }
 }
@@ -432,12 +425,9 @@ pub(crate) fn apply_steps(
                 }
             }
             Step::Fill { run, .. } => {
-                let connection = SqliteConnection {
-                    conn,
-                    schema: &schema,
-                    write: true,
-                };
-                run(&connection.connection(&schema))?
+                let connection = SqliteConnection::new(conn, &schema, true);
+                run(&connection.connection(&schema))?;
+                connection.check_write()?;
             }
             Step::AddTable(_) | Step::AddColumn { .. } | Step::AddIndex { .. } => {}
         }
