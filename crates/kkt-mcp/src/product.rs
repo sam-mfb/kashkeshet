@@ -47,10 +47,12 @@ pub struct ProductTool {
     pub description: String,
     /// The JSON Schema properties of the tool's own parameters. The
     /// endpoint adds `format`, and `token` on `/mcp` or, for a tool that
-    /// names a swarm, `swarm` on `/mcp-admin`. All of the tool's own are
-    /// optional in the schema; the handler refuses a call without one it
-    /// needs.
+    /// names a swarm, `swarm` on `/mcp-admin`.
     pub parameters: Map<String, Value>,
+    /// Which of `parameters` a call must give, as the schema says. A call
+    /// without one is refused before the handler runs; the rest are
+    /// optional.
+    pub required: Vec<String>,
     pub handler: Arc<dyn ToolHandler>,
     /// What an operator must hold to call the tool, and must still hold
     /// when the result is checked before it is sent. On `/mcp` it is not
@@ -141,6 +143,9 @@ pub enum ToolRefused {
     /// One declares a parameter the endpoint adds or keeps for itself.
     #[error("tool {tool} declares {parameter}, which kkt-mcp adds")]
     Reserved { tool: String, parameter: String },
+    /// One requires a parameter it does not declare.
+    #[error("tool {tool} requires {parameter}, which it does not declare")]
+    Undeclared { tool: String, parameter: String },
 }
 
 /// The value of the `WWW-Authenticate` header that asks a caller to sign
@@ -167,7 +172,8 @@ struct ProductTools {
 
 impl ProductTools {
     /// `tools`, unless one has a name in `taken` or another's name, or
-    /// declares a parameter in `reserved`. `schema` is the input schema a
+    /// declares a parameter in `reserved`, or requires one it does not
+    /// declare. `schema` is the input schema a
     /// tool starts from, with the endpoint's own parameters in it.
     fn new(
         tools: Vec<ProductTool>,
@@ -187,9 +193,19 @@ impl ProductTools {
                     parameter: (*parameter).to_string(),
                 });
             }
+            let undeclared = |p: &&String| !tool.parameters.contains_key(*p);
+            if let Some(parameter) = tool.required.iter().find(undeclared) {
+                return Err(ToolRefused::Undeclared {
+                    parameter: parameter.clone(),
+                    tool: tool.name,
+                });
+            }
             let mut schema = schema(&tool);
             for (name, property) in &tool.parameters {
                 set_property(&mut schema, name, property.clone());
+            }
+            for name in &tool.required {
+                set_required(&mut schema, name);
             }
             listed.push(Tool::new(
                 tool.name.clone(),
@@ -212,7 +228,20 @@ fn set_property(schema: &mut JsonObject, name: &str, property: Value) {
     }
 }
 
-/// Runs `tool` for `caller`, refusing a result too large to send.
+/// Lists the property `name` as one a call must give, once.
+fn set_required(schema: &mut JsonObject, name: &str) {
+    let required = schema
+        .entry("required")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(required) = required
+        && !required.iter().any(|listed| listed == name)
+    {
+        required.push(name.into());
+    }
+}
+
+/// Runs `tool` for `caller`, refusing a call without a parameter it
+/// requires, and a result too large to send.
 async fn run(
     tool: &ProductTool,
     arguments: Map<String, Value>,
@@ -221,6 +250,9 @@ async fn run(
     fmt: &Formatter,
     format: Format,
 ) -> kkt_api_agent::Result<ToolOutput> {
+    if let Some(missing) = tool.required.iter().find(|p| !arguments.contains_key(*p)) {
+        return Err(RuleError::invalid(format!("`{missing}` is required")));
+    }
     let limit = ResultLimit {
         max_bytes: fmt.max_bytes(),
         format,
