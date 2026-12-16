@@ -32,6 +32,9 @@ from pathlib import Path
 RELEASE_VERSION = "v1.1.0"
 RELEASE_REPO = "sam-mfb/kashkeshet"
 EXPECTED_VERSION_LINE = "kashkeshet 1.1.0"
+EXPECTED_RELEASE_NUMBER = "1.1.0"
+EXPECTED_RELEASE_COMMIT = "5f25c5b24bb53a95f72d93599efbcb18eaf55cdb"
+SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
 # Offline-only test token for authenticating as `amber-falcon` in local timing runs.
 BENCH_AGENT = "amber-falcon"
@@ -360,22 +363,100 @@ def download_kkt_1_1_0(dest_dir: Path, home_dir: Path) -> Path:
     raise SystemExit(f"kkt executable not found in {archive}")
 
 
+def sqlite_sidecars(db_path: Path) -> tuple[Path, ...]:
+    return tuple(db_path.parent / f"{db_path.name}{suffix}" for suffix in SQLITE_SIDECAR_SUFFIXES)
+
+
+def normalized_entry(path: Path) -> Path:
+    expanded = Path(os.path.abspath(os.fspath(path)))
+    return expanded.parent.resolve(strict=False) / expanded.name
+
+
+def paths_alias(first: Path, second: Path) -> bool:
+    if normalized_entry(first) == normalized_entry(second):
+        return True
+    if first.resolve(strict=False) == second.resolve(strict=False):
+        return True
+    if os.path.exists(first) and os.path.exists(second) and os.path.samefile(first, second):
+        return True
+    return False
+
+
 def ensure_output_not_tracked(repo_root: Path, output: Path) -> None:
     resolved_repo = repo_root.resolve()
-    resolved_out = output.resolve()
-    try:
-        resolved_out.relative_to(resolved_repo)
-    except ValueError:
-        return
-    proc = subprocess.run(
-        ["git", "check-ignore", "-q", str(resolved_out)],
-        cwd=str(resolved_repo),
-    )
-    if proc.returncode != 0:
-        raise SystemExit(
-            f"refusing to write large database inside repository at non-ignored path {output}; "
-            "use target/tmp/... or a path outside the repository (or ending in .db)"
+    for candidate in (normalized_entry(output), output.resolve(strict=False)):
+        try:
+            candidate.relative_to(resolved_repo)
+        except ValueError:
+            continue
+        proc = subprocess.run(
+            ["git", "check-ignore", "-q", str(candidate)],
+            cwd=str(resolved_repo),
         )
+        if proc.returncode != 0:
+            raise SystemExit(
+                f"refusing to write large database or summary inside repository at non-ignored path {output}; "
+                "use target/tmp/... or a path outside the repository (or ending in .db)"
+            )
+
+
+def check_destinations(output: Path, summary_json: Path | None, force: bool) -> None:
+    db_targets = (output, *sqlite_sidecars(output))
+    all_targets = (*db_targets, summary_json) if summary_json is not None else db_targets
+
+    for target in all_targets:
+        if os.path.lexists(target) and target.is_dir() and not target.is_symlink():
+            raise SystemExit(f"refusing to overwrite directory {target}")
+
+    if summary_json is not None:
+        for db_target in db_targets:
+            if paths_alias(summary_json, db_target):
+                raise SystemExit(
+                    f"--summary-json ({summary_json}) must not alias output or its SQLite sidecars ({db_target})"
+                )
+
+    if not force:
+        for target in all_targets:
+            if os.path.lexists(target):
+                raise SystemExit(f"{target} already exists; pass --force to replace it")
+
+
+def publish_file_no_clobber(staged: Path, destination: Path) -> None:
+    try:
+        os.link(staged, destination)
+    except FileExistsError as exc:
+        raise SystemExit(f"{destination} already exists; pass --force to replace it") from exc
+    staged.unlink()
+
+
+def write_text_destination(destination: Path, text: str, force: bool) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    data = text.encode("utf-8")
+    if not force:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(destination, flags, 0o666)
+        except FileExistsError as exc:
+            raise SystemExit(f"{destination} already exists; pass --force to replace it") from exc
+        except OSError as exc:
+            raise SystemExit(f"refusing to write {destination}: {exc}") from exc
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        return
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.tmp-", dir=str(destination.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, destination)
+    finally:
+        if os.path.lexists(tmp_path):
+            tmp_path.unlink()
 
 
 class RunningKkt:
@@ -473,8 +554,16 @@ def probe_1_1_0_server_run(kkt_bin: Path, work_dir: Path) -> tuple[str, str, str
     ).fetchone()
     conn.close()
     assert row is not None
-    (work_dir / "probe.sqlite").unlink()
-    return row[0], row[1], row[2], row[3]
+    for probe_file in (work_dir / "probe.sqlite", *sqlite_sidecars(work_dir / "probe.sqlite")):
+        if os.path.lexists(probe_file):
+            probe_file.unlink()
+    version, git_commit, settings, instructions_sha256 = row
+    if version != EXPECTED_RELEASE_NUMBER or git_commit != EXPECTED_RELEASE_COMMIT:
+        raise SystemExit(
+            f"expected released kkt {EXPECTED_RELEASE_NUMBER} at commit {EXPECTED_RELEASE_COMMIT}, "
+            f"got version={version!r} git_commit={git_commit!r} from {kkt_bin}"
+        )
+    return version, git_commit, settings, instructions_sha256
 
 
 def format_utc(epoch_seconds: int) -> str:
@@ -898,7 +987,7 @@ def main() -> None:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite output if it already exists.",
+        help="Overwrite existing output, SQLite sidecars and summary file if present.",
     )
     args = parser.parse_args()
 
@@ -914,8 +1003,7 @@ def main() -> None:
     if args.summary_json is not None:
         ensure_output_not_tracked(repo_root, args.summary_json)
 
-    if output.exists() and not args.force:
-        raise SystemExit(f"{output} already exists; pass --force to replace it")
+    check_destinations(output, args.summary_json, args.force)
     output.parent.mkdir(parents=True, exist_ok=True)
 
     t0 = time.monotonic()
@@ -933,10 +1021,10 @@ def main() -> None:
             print(f"Downloading and verifying {RELEASE_VERSION} release binary...", file=sys.stderr)
             kkt_bin = download_kkt_1_1_0(work_dir, home_dir)
 
+        run_meta = probe_1_1_0_server_run(kkt_bin, work_dir)
+
         live_tail = 20
         bulk_messages = args.messages - live_tail
-
-        run_meta = probe_1_1_0_server_run(kkt_bin, work_dir)
         staged_db = work_dir / "staged.sqlite"
 
         t_seed = time.monotonic()
@@ -1058,51 +1146,70 @@ def main() -> None:
         conn.close()
 
         # Reopen and close once so SQLite removes any empty WAL/SHM sidecars.
-        if Path(f"{staged_db}-wal").exists():
-            clean_conn = sqlite3.connect(staged_db)
-            clean_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            clean_conn.close()
+        for sidecar in sqlite_sidecars(staged_db):
+            if os.path.lexists(sidecar):
+                clean_conn = sqlite3.connect(staged_db)
+                clean_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                clean_conn.close()
+                break
 
         assert seqs["messages"] > max_id
         assert seqs["memberships"] > max_mem_seq
         assert versions == [("core", 2)]
 
-        for sidecar in (Path(f"{output}-wal"), Path(f"{output}-shm")):
-            if sidecar.exists():
-                sidecar.unlink()
-        os.replace(staged_db, output)
+        size_bytes = staged_db.stat().st_size
+        elapsed = time.monotonic() - t0
+        summary = {
+            "database": str(output),
+            "created_by": EXPECTED_VERSION_LINE,
+            "release_commit": EXPECTED_RELEASE_COMMIT,
+            "kkt_db_versions": {"core": 2},
+            "size_bytes": size_bytes,
+            "messages": args.messages,
+            "highest_message_id": max_id,
+            "messages_counter": seqs["messages"],
+            "max_membership_seq": max_mem_seq,
+            "memberships_counter": seqs["memberships"],
+            "elapsed_seconds": round(elapsed, 2),
+            "bench_agent": {
+                "handle": BENCH_AGENT,
+                "token": BENCH_TOKEN,
+                "general_channel": corpus["general_channel"],
+            },
+            "sample_queries": {
+                "needle_rare": {"query": "velvet-compass", "expected_hits": 5},
+                "needle_scoped": {"query": "quartz-beacon", "expected_hits": 24},
+                "phrase": {"phrase": "monotonic cursor handoff", "expected_hits": 12},
+                "medium": {"query": "long-poll"},
+                "common": {"query": "parser builds green"},
+            },
+        }
+        summary_text = json.dumps(summary, indent=2) + "\n"
 
-    size_bytes = output.stat().st_size
-    elapsed = time.monotonic() - t0
-    summary = {
-        "database": str(output),
-        "created_by": EXPECTED_VERSION_LINE,
-        "kkt_db_versions": {"core": 2},
-        "size_bytes": size_bytes,
-        "messages": args.messages,
-        "highest_message_id": max_id,
-        "messages_counter": seqs["messages"],
-        "max_membership_seq": max_mem_seq,
-        "memberships_counter": seqs["memberships"],
-        "elapsed_seconds": round(elapsed, 2),
-        "bench_agent": {
-            "handle": BENCH_AGENT,
-            "token": BENCH_TOKEN,
-            "general_channel": corpus["general_channel"],
-        },
-        "sample_queries": {
-            "needle_rare": {"query": "velvet-compass", "expected_hits": 5},
-            "needle_scoped": {"query": "quartz-beacon", "expected_hits": 24},
-            "phrase": {"phrase": "monotonic cursor handoff", "expected_hits": 12},
-            "medium": {"query": "long-poll"},
-            "common": {"query": "parser builds green"},
-        },
-    }
-    if args.summary_json is not None:
-        args.summary_json.parent.mkdir(parents=True, exist_ok=True)
-        args.summary_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        # Re-check destinations immediately before publication and publish without clobbering
+        # unless `--force` was explicitly requested.
+        check_destinations(output, args.summary_json, args.force)
+        if args.force:
+            for sidecar in sqlite_sidecars(output):
+                if os.path.lexists(sidecar):
+                    sidecar.unlink()
+            os.replace(staged_db, output)
+            if args.summary_json is not None:
+                write_text_destination(args.summary_json, summary_text, force=True)
+        else:
+            for sidecar in sqlite_sidecars(output):
+                if os.path.lexists(sidecar):
+                    raise SystemExit(f"{sidecar} already exists; pass --force to replace it")
+            if args.summary_json is not None:
+                write_text_destination(args.summary_json, summary_text, force=False)
+            try:
+                publish_file_no_clobber(staged_db, output)
+            except BaseException:
+                if args.summary_json is not None and os.path.lexists(args.summary_json):
+                    args.summary_json.unlink()
+                raise
 
-    print(json.dumps(summary, indent=2))
+    print(summary_text, end="")
 
 
 if __name__ == "__main__":
