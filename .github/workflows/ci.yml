@@ -159,6 +159,27 @@ jobs:
       - name: Doc tests
         run: cargo test --workspace --locked --doc
 
+  release-builds:
+    name: Check native and Docker release builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustc --version
+      - name: Install dist
+        shell: bash
+        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.33.1/cargo-dist-installer.sh | sh
+      - name: Build and check the Linux archive
+        shell: bash
+        run: |
+          bash .github/scripts/build-release-artifacts.sh --artifacts=local --target=x86_64-unknown-linux-gnu --print=linkage --output-format=json > "$RUNNER_TEMP/dist-manifest.json"
+          python3 .github/scripts/check-release.py x86_64-unknown-linux-gnu
+      - name: Build and check the Docker image
+        run: docker build --tag kkt-release-check .
+
   # kkt-pro will depend on the shared crates by git. A crate outside the
   # workspace, depending that way on kkt-api-agent, kkt-rules, kkt-server and
   # kkt-listen at this commit, must build. Cargo fetches the commit from this repository, so a
