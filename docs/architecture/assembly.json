@@ -1682,19 +1682,21 @@
      "text": "A database with the core's tables: in memory in its tests, a SqlitePlace file for its program.",
      "items": [
       "kkt-db-sqlite::SqlitePlace",
-      "kkt-rules::schema",
+      "kkt-rules::plan",
       "kkt-rules::Db"
      ],
      "fills": "kkt-rules::Db::new (database)"
     },
     {
      "title": "Parts",
-     "text": "kkt-rules' start records the product's run and builds the Rules, which make the second swarm (Swarms::create_swarm); the Rules, the clock and entropy the caller gives (the system's in its program; a fixed clock and seeded entropy in its differential test), and FakeIdentify, which maps made-up bearers to (swarm, role), go into the server's parts. Parts takes the API as Arc<dyn AdminApi>, the checked settings snapshot.",
+     "text": "kkt-rules' start_for_product records the product's run and builds the Rules, which make the second org, the other swarms and the users (Orgs, Users); the Rules, the clock and entropy the caller gives (the system's in its program; a fixed clock and seeded entropy in its differential test), and FakeIdentify, which maps made-up bearers to (swarm, role), go into the server's parts. Parts takes the API as Arc<dyn AdminApi>, the checked settings snapshot.",
      "items": [
-      "kkt-rules::start",
+      "kkt-rules::start_for_product",
+      "kkt-rules::ProductRules",
       "kkt-rules::Startup",
       "kkt-rules::NewServerRun",
-      "kkt-api-admin::Swarms",
+      "kkt-api-admin::Orgs",
+      "kkt-api-admin::Users",
       "kkt-server::Parts",
       "kkt-fake-product::FakeIdentify",
       "kkt-server::ServerSettings",
@@ -1745,7 +1747,7 @@
        "param": "rules"
       }
      ],
-     "note": "start built them, after recording the run"
+     "note": "start_for_product built them, after recording the run"
     },
     {
      "impl": "kkt-fake-product::FakeIdentify",
@@ -3103,6 +3105,20 @@
   }
  ],
  "not_filled": [
+  {
+   "crate": "kkt-fake-product",
+   "to": "kkt-rules",
+   "at": "ProductRules",
+   "param": "atomic",
+   "why": "start_for_product makes it; the product only keeps what it is given"
+  },
+  {
+   "crate": "kkt-fake-product",
+   "to": "kkt-rules",
+   "at": "ProductRules",
+   "param": "endings",
+   "why": "start_for_product makes it; the product only keeps what it is given"
+  },
   {
    "crate": "kashkeshet",
    "to": "kkt-db-sqlite",

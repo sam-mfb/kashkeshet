@@ -80,6 +80,9 @@ flows. Every route has a relationship judgment or a recorded reason for
 setting it aside. Declaration locations for generated files outside the
 checkout are omitted.
 
+The `2.0.0-rc.1` map's `kkt-fake-product` entries predate its two-org,
+three-swarm assembly.
+
 ## Layers and kinds
 
 `concerns.json`, written by hand, stays the source of each crate's layer and
