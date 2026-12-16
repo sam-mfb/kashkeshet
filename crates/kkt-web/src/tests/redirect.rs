@@ -763,6 +763,58 @@ fn chromium() -> Option<std::path::PathBuf> {
     candidates.into_iter().next()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "real time bounds the external Chromium process so a broken navigation cannot hang CI"
+)]
+async fn run_chromium(
+    browser: &std::path::Path,
+    tmp_dir: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    use tokio::io::AsyncReadExt as _;
+    let mut child = tokio::process::Command::new(browser)
+        .args(args)
+        .env("TMPDIR", tmp_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("Chromium starts");
+    let mut stdout = child.stdout.take().expect("Chromium stdout");
+    let mut stderr = child.stderr.take().expect("Chromium stderr");
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let (status, r1, r2) = tokio::join!(
+            child.wait(),
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err),
+        );
+        r1.expect("read Chromium stdout");
+        r2.expect("read Chromium stderr");
+        std::process::Output {
+            status: status.expect("wait for Chromium"),
+            stdout: out,
+            stderr: err,
+        }
+    })
+    .await;
+    if let Ok(output) = result {
+        assert!(
+            output.status.success(),
+            "Chromium exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    } else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        panic!("Chromium timed out after 30s");
+    }
+}
+
 /// The whole round trip in a real browser, across two sites: the page
 /// on one host, the provider on another. Only the browser can say
 /// whether the session cookie set at the callback is carried into the
@@ -772,6 +824,7 @@ fn chromium() -> Option<std::path::PathBuf> {
 #[tokio::test]
 async fn the_browser_round_trip_across_two_sites() {
     use axum::routing::get as route_get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let Some(browser) = chromium() else {
         // The required CI step sets KKT_TEST_BROWSER_REQUIRED: there,
         // and only there, a missing browser is a failure, not a skip.
@@ -789,15 +842,29 @@ async fn the_browser_round_trip_across_two_sites() {
     // The provider is a site of its own: it loads a document, and
     // the document navigates to the callback, as a real provider's
     // page sends the browser back. A bare redirect from the provider
-    // would not test the cookie in the same way.
+    // would not test the cookie in the same way. A second call stops on
+    // a terminal page with no script, so a withheld session cookie
+    // fails at once instead of looping.
+    let authorize_calls = Arc::new(AtomicUsize::new(0));
+    let authorize_seen = authorize_calls.clone();
     let provider = axum::Router::new()
         .route(
             "/authorize",
-            route_get(move || async move {
-                axum::response::Html(format!(
-                    "<!doctype html><title>Provider</title>                 <p>signing you in</p>                 <script>location.replace('http://page.test:{}/auth/callback?code=ok')</script>",
-                    page_addr.port()
-                ))
+            route_get(move || {
+                let calls = authorize_seen.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        axum::response::Html(format!(
+                            "<!doctype html><title>Provider</title>                 <p>signing you in</p>                 <script>location.replace('http://page.test:{}/auth/callback?code=ok')</script>",
+                            page_addr.port()
+                        ))
+                    } else {
+                        axum::response::Html(
+                            "<!doctype html><title>Provider</title><p>Unexpected second sign-in</p>"
+                                .to_string(),
+                        )
+                    }
+                }
             }),
         )
         .route(
@@ -815,7 +882,7 @@ async fn the_browser_round_trip_across_two_sites() {
     let provider_addr = provider_listener.local_addr().expect("provider address");
     let gate = Arc::new(BrowserGate {
         location: format!("http://provider.test:{}/authorize", provider_addr.port()),
-        finished: std::sync::atomic::AtomicUsize::new(0),
+        finished: AtomicUsize::new(0),
     });
     let site = router_with_redirect(
         preview() as Arc<dyn OperatorApi>,
@@ -837,29 +904,37 @@ async fn the_browser_round_trip_across_two_sites() {
     });
 
     // Scratch lives under target/, as the repo's tests keep it: the
-    // system temp dir may be read-only where tests run.
+    // system temp dir may be read-only where tests run. Keep folder
+    // names short so Chromium's Unix domain sockets stay below 108 bytes.
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("../../target"));
-    let profile = target.join(format!("tmp/kkt-web-browser-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&profile);
+    let scratch = target.join(format!("tmp/b-{}", std::process::id()));
+    let profile = scratch.join("p");
+    let browser_tmp = scratch.join("t");
+    let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&profile).expect("a browser profile");
-    let output = tokio::process::Command::new(&browser)
-        .args([
+    std::fs::create_dir_all(&browser_tmp).expect("a browser temp folder");
+    let host_rules = "--host-resolver-rules=MAP page.test 127.0.0.1, MAP provider.test 127.0.0.2";
+    let profile_arg = format!("--user-data-dir={}", profile.display());
+    let history_url = format!("http://page.test:{}/history", page_addr.port());
+    let output = run_chromium(
+        &browser,
+        &browser_tmp,
+        &[
             "--headless",
             "--disable-gpu",
             "--no-sandbox",
             "--dump-dom",
-            "--host-resolver-rules=MAP page.test 127.0.0.1, MAP provider.test 127.0.0.2",
-            &format!("--user-data-dir={}", profile.display()),
-            &format!("http://page.test:{}/history", page_addr.port()),
-        ])
-        .output()
-        .await
-        .expect("Chromium runs");
+            host_rules,
+            &profile_arg,
+            &history_url,
+        ],
+    )
+    .await;
     let dom = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
-        gate.finished.load(std::sync::atomic::Ordering::SeqCst),
+        gate.finished.load(Ordering::SeqCst),
         1,
         "the callback completed once"
     );
@@ -871,32 +946,44 @@ async fn the_browser_round_trip_across_two_sites() {
         !dom.contains("Provider"),
         "the browser ends on the authenticated history, not in a sign-in loop: {dom}"
     );
+    assert_eq!(
+        authorize_calls.load(Ordering::SeqCst),
+        1,
+        "authorize was visited once"
+    );
     // A second visit, initiated from the provider's site: the session
     // cookie must be carried on that cross-site top-level request
     // too. A `Strict` cookie is withheld there, and the visit falls
     // back into sign-in; `Lax` is sent, as it must be.
-    let output = tokio::process::Command::new(&browser)
-        .args([
+    let go_url = format!("http://provider.test:{}/go", provider_addr.port());
+    let output = run_chromium(
+        &browser,
+        &browser_tmp,
+        &[
             "--headless",
             "--disable-gpu",
             "--no-sandbox",
             "--dump-dom",
-            "--host-resolver-rules=MAP page.test 127.0.0.1, MAP provider.test 127.0.0.2",
-            &format!("--user-data-dir={}", profile.display()),
-            &format!("http://provider.test:{}/go", provider_addr.port()),
-        ])
-        .output()
-        .await
-        .expect("Chromium runs again");
+            host_rules,
+            &profile_arg,
+            &go_url,
+        ],
+    )
+    .await;
     let dom = String::from_utf8_lossy(&output.stdout);
     assert!(
         dom.contains("Upgrade history"),
         "the session cookie is carried on a cross-site visit: {dom}"
     );
     assert_eq!(
-        gate.finished.load(std::sync::atomic::Ordering::SeqCst),
+        gate.finished.load(Ordering::SeqCst),
         1,
         "no second sign-in was needed"
+    );
+    assert_eq!(
+        authorize_calls.load(Ordering::SeqCst),
+        1,
+        "no second authorize request was made"
     );
     assert!(
         !dom.contains("ERR_TOO_MANY_REDIRECTS"),
@@ -904,7 +991,7 @@ async fn the_browser_round_trip_across_two_sites() {
     );
     page_server.abort();
     provider_server.abort();
-    let _ = std::fs::remove_dir_all(&profile);
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// With `secure` configured, the pending cookie is cleared with the
