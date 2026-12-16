@@ -27,11 +27,15 @@
 //!
 //! In between, a person may have restored a backup, or a program that does
 //! not know the guard may have changed the database. A log applied to a
-//! main file it was not made for breaks it. So the marker holds the
-//! original's SHA-256, and a log goes back only beside a main file that
-//! still has it, and only where there is no newer log. Otherwise the
-//! database is left as it is, and the staging folder is moved out of the
-//! way, whole, for a person to look at.
+//! main file it was not made for breaks it, or brings back what the person
+//! replaced. So before it copies anything, an upgrade records which files
+//! the original is made of: not their contents, which a restored file can
+//! share, but the files themselves and when they last changed
+//! ([`Identity`]). A log goes back only beside a main file nothing has
+//! touched since, and only where there is no newer log. One still beside a
+//! main file that was replaced is taken away before SQLite sees it. What
+//! does not go back is kept, with the whole staging folder, under another
+//! name for a person to look at.
 //!
 //! The main file and the `-shm` are each opened once and stay open while
 //! their locks are held, because closing any descriptor for a file ends the
@@ -44,14 +48,15 @@ use crate::guard::{Guard, Locking, real_path, unsupported};
 use crate::locks;
 use kkt_db::DbError;
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// The copy's name in the staging folder.
 const COPY: &str = "main.db";
-/// Says that the copy is whole, and holds the original main file's SHA-256
-/// in hex. It is written before anything is set aside.
+/// Says, to a person who finds the folder, that the copy is whole.
 const READY: &str = "ready";
+/// Says which files the original is made of. It is written before the copy.
+const ORIGINAL: &str = "original";
 /// What a staging folder is renamed to when its files do not belong to the
 /// database in place, with a number after it.
 const LEFT: &str = ".interrupted-upgrade-";
@@ -268,41 +273,151 @@ pub(crate) fn recover(db: &Path) -> Result<(), StepError> {
 fn recover_at(db: &Path, at: At) -> Result<(), StepError> {
     let staging = staging_path(db);
     if !exists(&staging)? {
-        Ok(())
-    } else if !exists(&staging.join(COPY))? {
-        finish(db, at)
-    } else if set_aside_belongs(db)? {
+        return Ok(());
+    }
+    let was = Recorded::read(&staging)?;
+    let main = Identity::of(db)?;
+    if was.main_replaced_by(main.as_ref()) && take_old_logs(db, &was)? {
+        return leave(db);
+    }
+    if !exists(&staging.join(COPY))? {
+        return finish(db, at);
+    }
+    let mut aside = false;
+    let mut newer_log = false;
+    for (suffix, name) in SIDECARS {
+        if exists(&staging.join(name))? {
+            aside = true;
+            // SQLite makes a `-shm` again from the log; a newer log holds
+            // commits of its own.
+            newer_log |= LOGS.contains(&suffix) && exists(&beside(db, suffix))?;
+        }
+    }
+    if !aside || (was.main_untouched(main.as_ref()) && !newer_log) {
         put_back(db, at)
     } else {
         leave(db)
     }
 }
 
-/// Whether putting back what was set aside gives the database that was
-/// there when the upgrade was interrupted.
-fn set_aside_belongs(db: &Path) -> Result<bool, StepError> {
+/// Moves the original's logs that are still beside `db` into the staging
+/// folder; whether there were any.
+fn take_old_logs(db: &Path, was: &Recorded) -> Result<bool, StepError> {
     let staging = staging_path(db);
-    let mut any = false;
+    let mut taken = false;
     for (suffix, name) in SIDECARS {
-        if !exists(&staging.join(name))? {
-            continue;
-        }
-        any = true;
-        // SQLite makes a `-shm` again from the log; a newer log holds
-        // commits of its own.
-        if LOGS.contains(&suffix) && exists(&beside(db, suffix))? {
-            return Ok(false);
+        let log = beside(db, suffix);
+        if LOGS.contains(&suffix)
+            && let Some(is) = Identity::of(&log)?
+            && was.has(suffix, &is.file)
+        {
+            std::fs::rename(&log, staging.join(name))
+                .map_err(|e| StepError::file("set aside", &log, e))?;
+            taken = true;
         }
     }
-    if !any {
-        return Ok(true);
+    Ok(taken)
+}
+
+/// Which file is at a path, and when it last changed. A file copied over
+/// it, or moved onto it, is told from it even with the same bytes.
+struct Identity {
+    /// The file, its size and when its contents last changed. A rename
+    /// keeps these.
+    file: String,
+    /// When anything of it last changed. Writing sets this and no program
+    /// can set it back, but so do a rename and a change of owner or
+    /// permissions.
+    changed: String,
+}
+
+impl Identity {
+    /// `None` if there is no file at `path`.
+    fn of(path: &Path) -> Result<Option<Identity>, StepError> {
+        let metadata =
+            if_present(std::fs::metadata(path)).map_err(|e| StepError::file("look at", path, e))?;
+        Ok(metadata.map(|m| Identity::from(&m)))
     }
-    let ready = staging.join(READY);
-    let was = if_present(std::fs::read(&ready)).map_err(|e| StepError::file("read", &ready, e))?;
-    let is = File::open(db)
-        .and_then(|mut main| copy_hashed(&mut main, &mut io::sink()))
-        .map_err(|e| StepError::file("read", db, e))?;
-    Ok(was.is_some_and(|was| was == is.as_bytes()))
+
+    #[cfg(unix)]
+    fn from(m: &std::fs::Metadata) -> Identity {
+        use std::os::unix::fs::MetadataExt;
+        Identity {
+            file: format!(
+                "device {} inode {} bytes {} written {}.{:09}",
+                m.dev(),
+                m.ino(),
+                m.size(),
+                m.mtime(),
+                m.mtime_nsec()
+            ),
+            changed: format!("changed {}.{:09}", m.ctime(), m.ctime_nsec()),
+        }
+    }
+
+    /// No staged upgrade runs on such a system, so none is recovered.
+    #[cfg(not(unix))]
+    fn from(_: &std::fs::Metadata) -> Identity {
+        Identity {
+            file: String::new(),
+            changed: String::new(),
+        }
+    }
+}
+
+/// The main file's name in the record; its sidecars go by their suffixes.
+const MAIN: &str = "main";
+
+/// What an upgrade recorded of the original's files: a line for each.
+struct Recorded(String);
+
+impl Recorded {
+    fn write(db: &Path, staging: &Path) -> Result<(), StepError> {
+        let mut text = String::new();
+        if let Some(main) = Identity::of(db)? {
+            text += &format!("{MAIN} {} {}\n", main.file, main.changed);
+        }
+        for suffix in LOGS {
+            if let Some(log) = Identity::of(&beside(db, suffix))? {
+                text += &format!("{suffix} {}\n", log.file);
+            }
+        }
+        let path = staging.join(ORIGINAL);
+        File::create_new(&path)
+            .and_then(|mut f| {
+                f.write_all(text.as_bytes())?;
+                f.sync_all()
+            })
+            .map_err(|e| StepError::file("make", &path, e))
+    }
+
+    /// Nothing recorded, if the upgrade stopped before it wrote this.
+    fn read(staging: &Path) -> Result<Recorded, StepError> {
+        let path = staging.join(ORIGINAL);
+        if_present(std::fs::read_to_string(&path))
+            .map(|text| Recorded(text.unwrap_or_default()))
+            .map_err(|e| StepError::file("read", &path, e))
+    }
+
+    fn has(&self, name: &str, identity: &str) -> bool {
+        let line = format!("{name} {identity}");
+        self.0.lines().any(|l| l == line)
+    }
+
+    /// Whether nothing at all was done to the original main file.
+    fn main_untouched(&self, is: Option<&Identity>) -> bool {
+        is.is_some_and(|is| self.has(MAIN, &format!("{} {}", is.file, is.changed)))
+    }
+
+    /// Whether another file, or other contents, took the original main
+    /// file's place. A change of only its owner or permissions is not that.
+    fn main_replaced_by(&self, is: Option<&Identity>) -> bool {
+        let same = |is: &Identity| {
+            let line = format!("{MAIN} {} changed ", is.file);
+            self.0.lines().any(|l| l.starts_with(&line))
+        };
+        !is.is_some_and(same)
+    }
 }
 
 /// Moves a staging folder whose files do not belong to the database in
@@ -321,27 +436,8 @@ fn leave(db: &Path) -> Result<(), StepError> {
     sync_folder(folder(db))
 }
 
-/// Copies every byte left in `from` to `to`, and returns their SHA-256 in
-/// hex.
-fn copy_hashed(from: &mut impl Read, to: &mut impl Write) -> io::Result<String> {
-    let mut hash = kkt_hash::Sha256::start();
-    let mut buffer = vec![0; 1 << 20];
-    loop {
-        let n = match from.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        hash.add(&buffer[..n]);
-        to.write_all(&buffer[..n])?;
-    }
-    Ok(hash.finish().iter().map(|b| format!("{b:02x}")).collect())
-}
-
 /// Undoes an upgrade whose copy never took the original's place. The caller
-/// knows that what was set aside belongs to the main file in place: it has
-/// held the locks throughout, or has asked [`set_aside_belongs`].
+/// knows that what was set aside belongs to the main file in place.
 fn put_back(db: &Path, at: At) -> Result<(), StepError> {
     let staging = staging_path(db);
     for (suffix, name) in SIDECARS {
@@ -460,8 +556,8 @@ fn stage(
     let copy = staging_path(db).join(COPY);
     let during = |step| move |e| (step, e);
 
-    let original_hash = copy_original(db, original, &copy)
-        .and_then(|hash| at(Point::Copied).map(|()| hash))
+    copy_original(db, original, &copy)
+        .and_then(|()| at(Point::Copied))
         .map_err(during(UpgradeStep::Copy))?;
 
     // DELETE mode moves what the copied `-wal` holds into the copy. `work`
@@ -473,7 +569,7 @@ fn stage(
         .and_then(|()| at(Point::Upgraded))
         .map_err(during(UpgradeStep::Upgrade))?;
 
-    let locked = sync_and_lock(db, &copy, &original_hash)
+    let locked = sync_and_lock(db, &copy)
         .and_then(|file| at(Point::Synced).map(|()| file))
         .map_err(during(UpgradeStep::Sync))?;
 
@@ -482,9 +578,9 @@ fn stage(
 }
 
 /// Copies the original into a new staging folder only its owner can enter,
-/// with the original's owner and permissions. Returns the original main
-/// file's SHA-256 in hex.
-fn copy_original(db: &Path, original: &Original, copy: &Path) -> Result<String, StepError> {
+/// with the original's owner and permissions. First it
+/// records what the original is.
+fn copy_original(db: &Path, original: &Original, copy: &Path) -> Result<(), StepError> {
     let staging = staging_path(db);
     let mut folder = std::fs::DirBuilder::new();
     let mut file = OpenOptions::new();
@@ -498,13 +594,13 @@ fn copy_original(db: &Path, original: &Original, copy: &Path) -> Result<String, 
     folder
         .create(&staging)
         .map_err(|e| StepError::file("make", &staging, e))?;
+    Recorded::write(db, &staging)?;
     let mut to = file
         .open(copy)
         .map_err(|e| StepError::file("make", copy, e))?;
     let mut from = &original.main;
-    let hash = from
-        .seek(SeekFrom::Start(0))
-        .and_then(|_| copy_hashed(&mut from, &mut to))
+    from.seek(SeekFrom::Start(0))
+        .and_then(|_| io::copy(&mut from, &mut to))
         .map_err(|e| StepError::file("copy", db, e))?;
     from.metadata()
         .and_then(|as_was| keep_access(&to, &as_was))
@@ -514,7 +610,7 @@ fn copy_original(db: &Path, original: &Original, copy: &Path) -> Result<String, 
         if_present(std::fs::copy(&log, beside(copy, suffix)))
             .map_err(|e| StepError::file("copy", &log, e))?;
     }
-    Ok(hash)
+    Ok(())
 }
 
 /// Gives `file` the owner and permissions in `as_was`, so that whoever
@@ -545,7 +641,7 @@ fn use_rollback_journal(copy: &Path) -> Result<(), StepError> {
 
 /// Step 4. Nothing in this process opens the copy again until the file
 /// returned is closed.
-fn sync_and_lock(db: &Path, copy: &Path, original_hash: &str) -> Result<File, StepError> {
+fn sync_and_lock(db: &Path, copy: &Path) -> Result<File, StepError> {
     let failed = |e| StepError::file("sync", copy, e);
     let file = OpenOptions::new()
         .read(true)
@@ -565,10 +661,7 @@ fn sync_and_lock(db: &Path, copy: &Path, original_hash: &str) -> Result<File, St
     let staging = staging_path(db);
     let ready = staging.join(READY);
     File::create_new(&ready)
-        .and_then(|mut f| {
-            f.write_all(original_hash.as_bytes())?;
-            f.sync_all()
-        })
+        .and_then(|f| f.sync_all())
         .map_err(|e| StepError::file("make", &ready, e))?;
     sync_folder(&staging)?;
     Ok(file)

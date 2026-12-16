@@ -6,6 +6,7 @@ use crate::guard::{Guard, IfMissing, Locking};
 use crate::{Options, SqlitePlace};
 use kkt_db::{Column, DbError, Set, Step, Table};
 use rusqlite::Connection;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -84,6 +85,32 @@ pub fn notes(db: &Path, table: &str) -> Vec<(i64, String)> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .and_then(|rows| rows.collect())
         .expect("notes")
+}
+
+/// The notes in a backup, read from a copy of it so that the backup keeps
+/// its bytes.
+pub fn notes_of_copy(backup: &Path) -> Vec<(i64, String)> {
+    let look = backup.with_file_name("look.db");
+    std::fs::copy(backup, &look).expect("copy");
+    notes(&look, "notes")
+}
+
+/// What a person restores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backup {
+    /// A backup made by kkt, with other notes.
+    Other,
+    /// The main file as it was when the upgrade began, without its log:
+    /// the same bytes and the same time.
+    SameMain,
+}
+
+/// How a backup is put in the database's place: as `cp`, `cp -p` or `mv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restore {
+    Copied,
+    CopiedWithTime,
+    Moved,
 }
 
 /// The stand-in upgrade: `notes` to `notes_v2` in one transaction, with a
@@ -234,16 +261,65 @@ impl Database {
         assert!(!staging_path(&self.path).exists());
     }
 
-    /// Restores a backup as the documentation says: the files beside the
-    /// database go, and the backup is copied over it.
-    pub fn restore(&self, backup: &Path) {
+    /// A backup of the database from before its latest changes.
+    pub fn backup(&self, kind: Backup) -> PathBuf {
+        let backup = self.dir.join("backup.db");
+        match kind {
+            Backup::SameMain => {
+                std::fs::copy(&self.path, &backup).expect("copy the main file");
+                let time = std::fs::metadata(&self.path)
+                    .and_then(|m| m.modified())
+                    .expect("its time");
+                File::options()
+                    .write(true)
+                    .open(&backup)
+                    .and_then(|f| f.set_modified(time))
+                    .expect("keep its time");
+            }
+            Backup::Other => {
+                let older = self.dir.join("older.db");
+                let place = SqlitePlace::new(&older, options());
+                drop(place.open(&sets()).expect("an older database"));
+                let conn = Connection::open(&older).expect("open");
+                for n in 0..IN_MAIN {
+                    conn.execute(
+                        "INSERT INTO notes (text) VALUES (?1)",
+                        [format!("older {n}")],
+                    )
+                    .expect("an older note");
+                }
+                drop(conn);
+                crate::copy_database(&older, &backup, Duration::ZERO).expect("a backup");
+            }
+        }
+        backup
+    }
+
+    /// Restores a backup as the documentation says: the `-wal` and `-shm`
+    /// go, and the backup takes the database's place.
+    pub fn restore(&self, backup: &Path, how: Restore) {
         for suffix in ["-wal", "-shm"] {
             let file = self.file(suffix);
             if file.exists() {
                 std::fs::remove_file(file).expect("remove a file beside it");
             }
         }
-        std::fs::copy(backup, &self.path).expect("copy the backup over it");
+        match how {
+            Restore::Moved => std::fs::rename(backup, &self.path).expect("move the backup"),
+            Restore::Copied | Restore::CopiedWithTime => {
+                std::fs::copy(backup, &self.path).expect("copy the backup");
+            }
+        }
+        if how == Restore::CopiedWithTime {
+            let time = std::fs::metadata(backup)
+                .and_then(|m| m.modified())
+                .expect("its time");
+            File::options()
+                .write(true)
+                .open(&self.path)
+                .and_then(|f| f.set_modified(time))
+                .expect("keep its time");
+        }
     }
 
     /// The names beside the database, the guard left out.

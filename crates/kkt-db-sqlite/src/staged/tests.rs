@@ -9,7 +9,7 @@ mod fixtures;
 use super::{Point, StepError, UpgradeError, UpgradeStep, recover, staging_path, upgrade_at};
 use crate::guard::{Guard, Locking, guard_path};
 use crate::{SqlitePlace, copy_database};
-use fixtures::{Database, IN_LOG, IN_MAIN, injected, move_notes, sets};
+use fixtures::{Backup, Database, IN_LOG, IN_MAIN, Restore, injected, move_notes, sets};
 use kkt_db::DbError;
 use rusqlite::Connection;
 use std::fs::TryLockError;
@@ -539,50 +539,116 @@ fn a_log_made_since_the_interruption_is_not_replaced() {
 
 /// A person who restores a backup after an interrupted upgrade, as they
 /// would with no upgrade, gets the backup: nothing of the old database is
-/// put beside it, at whatever point the upgrade or its recovery stopped.
+/// applied to it, at whatever point the upgrade or its recovery stopped,
+/// and however the backup was put there.
 #[test]
 fn a_backup_restored_over_an_interrupted_upgrade_is_what_opens() {
-    let points = UPGRADE.map(|p| (p, None)).into_iter().chain([
-        (Point::SetAside, Some(Point::PutBack)),
-        (Point::Renamed, Some(Point::OldSidecarsRemoved)),
-        (Point::Published, Some(Point::MarkerRemoved)),
-    ]);
-    for (upgrade_stops, recovery_stops) in points {
-        let at = format!("{upgrade_stops:?}-{recovery_stops:?}");
-        let db = Database::new(&format!("restore-{at}"));
-        // The main file alone, so that the old log would fit it but for the
-        // changed notes.
-        let backup = db.path.with_file_name("backup.db");
-        std::fs::copy(&db.path, &backup).expect("a backup");
-        Connection::open(&backup)
-            .and_then(|c| c.execute("UPDATE notes SET text = 'from the backup'", []))
-            .expect("what only the backup says");
-        db.upgrade_killed_at(&format!("{upgrade_stops:?}"));
-        if let Some(point) = recovery_stops {
-            db.recovery_killed_at(point);
+    let stops: Vec<(Point, Option<Point>)> = UPGRADE
+        .map(|p| (p, None))
+        .into_iter()
+        .chain([
+            (Point::SetAside, Some(Point::PutBack)),
+            (Point::Renamed, Some(Point::OldSidecarsRemoved)),
+            (Point::Published, Some(Point::MarkerRemoved)),
+        ])
+        .collect();
+    // A main file copied with a rollback journal beside it is half a
+    // transaction and no backup, so that pair is left out.
+    for (kind, journal) in [
+        (Backup::Other, false),
+        (Backup::Other, true),
+        (Backup::SameMain, false),
+    ] {
+        for (n, (upgrade_stops, recovery_stops)) in stops.iter().enumerate() {
+            // Each way of putting it there, in turn.
+            let how = [Restore::Copied, Restore::CopiedWithTime, Restore::Moved][n % 3];
+            let case =
+                format!("{kind:?}-{how:?}-journal-{journal}-{upgrade_stops:?}-{recovery_stops:?}");
+            a_restore_is_what_opens(&case, kind, how, journal, *upgrade_stops, *recovery_stops);
         }
-
-        db.restore(&backup);
-        let opened = db.place().open(&sets()).expect("open the backup");
-        drop(opened);
-
-        assert!(!staging_path(&db.path).exists(), "{at}");
-        assert_eq!(
-            fixtures::notes(&db.path, "notes"),
-            fixtures::notes(&backup, "notes"),
-            "{at}"
-        );
-        // The old log is kept when it had been set aside and not used.
-        let kept = matches!(upgrade_stops, Point::FirstSetAside | Point::SetAside)
-            && recovery_stops.is_none();
-        assert_eq!(
-            db.file(".interrupted-upgrade-1/original-wal").exists(),
-            kept,
-            "{at}: {:?}",
-            db.names()
-        );
-        upgrade(&db.path).expect("the restored database upgrades");
     }
+    // The old main file's own bytes, every way, where its log is aside.
+    for how in [Restore::Copied, Restore::CopiedWithTime, Restore::Moved] {
+        for stop in [Point::FirstSetAside, Point::SetAside] {
+            let case = format!("same-{how:?}-{stop:?}");
+            a_restore_is_what_opens(&case, Backup::SameMain, how, false, stop, None);
+        }
+    }
+}
+
+fn a_restore_is_what_opens(
+    case: &str,
+    kind: Backup,
+    how: Restore,
+    journal: bool,
+    upgrade_stops: Point,
+    recovery_stops: Option<Point>,
+) {
+    let name = format!("restore-{case}");
+    let db = if journal {
+        Database::with_hot_journal(&name)
+    } else {
+        Database::new(&name)
+    };
+    let backup = db.backup(kind);
+    let expected = fixtures::notes_of_copy(&backup);
+    db.upgrade_killed_at(&format!("{upgrade_stops:?}"));
+    if let Some(point) = recovery_stops {
+        db.recovery_killed_at(point);
+    }
+
+    db.restore(&backup, how);
+    drop(db.place().open(&sets()).expect("open the backup"));
+
+    assert!(!staging_path(&db.path).exists(), "{case}");
+    assert!(
+        fixtures::notes(&db.path, "notes") == expected,
+        "{case}: not what the backup holds; beside it: {:?}",
+        db.names()
+    );
+    upgrade(&db.path).expect("the restored database upgrades");
+}
+
+/// What a restore takes out of the way is kept, not deleted.
+#[test]
+fn the_old_log_is_kept_when_a_backup_was_restored() {
+    for (journal, stop, log) in [
+        (false, Point::SetAside, "original-wal"),
+        (true, Point::SetAside, "original-journal"),
+        (true, Point::Copied, "original-journal"),
+    ] {
+        let name = format!("kept-{journal}-{stop:?}");
+        let db = if journal {
+            Database::with_hot_journal(&name)
+        } else {
+            Database::new(&name)
+        };
+        let suffix = if journal { "-journal" } else { "-wal" };
+        let old = std::fs::read(db.file(suffix)).expect("the old log");
+        let backup = db.backup(Backup::Other);
+        db.upgrade_killed_at(&format!("{stop:?}"));
+
+        db.restore(&backup, Restore::Copied);
+        db.recover_by_opening();
+
+        let kept = db.file(&format!(".interrupted-upgrade-1/{log}"));
+        assert!(std::fs::read(kept).expect("kept") == old, "{name}");
+    }
+}
+
+/// A change of permissions is no restore: a log still beside the database
+/// stays there.
+#[test]
+fn a_log_in_place_stays_when_only_permissions_changed() {
+    let db = Database::new("chmod");
+    let before = db.bytes();
+    db.upgrade_killed_at(&format!("{:?}", Point::Synced));
+    std::fs::set_permissions(&db.path, std::fs::Permissions::from_mode(0o600)).expect("set mode");
+
+    db.recover_by_opening();
+
+    assert!(db.bytes() == before, "the log was taken");
+    db.assert_old();
 }
 
 /// Each folder that is kept has its own name.
