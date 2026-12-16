@@ -1,6 +1,6 @@
 # Based on dist 0.33.1: https://axodotdev.github.io/cargo-dist
 # Maintained changes: stable/RC version tags, exact Cargo version and release notes check, locked
-# Cargo invocation, post-build archive/provenance validation, and the release page built from
+# Cargo invocation, build feature and archive/provenance validation, and the release page built from
 # CHANGELOG.md. See docs/releases.md before regenerating.
 #
 # Copyright 2022-2024, axodotdev
@@ -134,14 +134,8 @@ jobs:
       - name: Build artifacts
         shell: bash
         run: |
-          # dist 0.33.1 needs a Cargo wrapper to enforce --locked.
-          export KKT_RELEASE_CARGO="$(command -v cargo)"
-          mkdir -p "$RUNNER_TEMP/kkt-cargo"
-          cp .github/scripts/cargo-locked.sh "$RUNNER_TEMP/kkt-cargo/cargo"
-          chmod +x "$RUNNER_TEMP/kkt-cargo/cargo"
-          export PATH="$RUNNER_TEMP/kkt-cargo:$PATH"
           test -z "$(git status --porcelain)"
-          dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
+          bash .github/scripts/build-release-artifacts.sh ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
       - name: Check packaged commands and clean commit
         env:
