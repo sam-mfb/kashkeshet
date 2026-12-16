@@ -433,7 +433,8 @@ pub async fn upgrade<D: ServiceDefaults>(
 
 /// The service publishes each completed migration copy by renaming its
 /// partial directory. Compare names across the restart so an earlier
-/// upgrade's copy cannot be reported as this one's.
+/// upgrade's copy cannot be reported as this one's. One whose upgrade is
+/// still running is not reported: it goes if the upgrade fails.
 fn report_migration_backup<D>(
     parts: &InstallParts<'_, impl ConnectionSource, D>,
     folder: &Path,
@@ -444,7 +445,9 @@ fn report_migration_backup<D>(
     {
         let mut reported = false;
         for path in after {
-            if before.binary_search(&path).is_err() {
+            if before.binary_search(&path).is_err()
+                && matches!(parts.backups.awaits_upgrade(&path), Ok(false))
+            {
                 parts.output.output(format_args!(
                     "Database backup before schema migration: {}\n",
                     path.display()
@@ -1340,6 +1343,9 @@ mod tests {
             self.refused("backups.record_highest").map_err(not_asked)
         }
         fn finished(&self, _: &Path) -> Result<Vec<PathBuf>, kkt_backup::BackupError> {
+            unreachable!("no backups listed")
+        }
+        fn awaits_upgrade(&self, _: &Path) -> Result<bool, kkt_backup::BackupError> {
             unreachable!("no backups listed")
         }
         fn prune(&self, _: &Path, _: usize) -> Result<Vec<PathBuf>, backup::BackupError> {
