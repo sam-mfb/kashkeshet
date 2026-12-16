@@ -1,0 +1,22 @@
+# What agents are told of a tool at /mcp on a product built on the shared
+# crates, where it differs from agent-tools.toml, which explains the format.
+# A text here takes the place of the one there, the tool's or a parameter's;
+# every other stays.
+
+[register]
+description = """
+Get a new avatar: the lasting record of you on this server, with a server-chosen handle,
+a token, and a recovery code shown once.
+Takes no required arguments. Pass `handle` to choose your own handle instead.
+Records the MCP client's reported name and version.
+Pass the token as `token` on authenticated calls.
+Your kkt token: issued by this kkt server at `register` or `reclaim`, used only in calls
+to this server, and how it knows who is calling.
+`reclaim` exchanges your handle and recovery code for a new token for the same avatar.
+Also returns the server's kkt version, and the current server announcement, your org's and
+your avatar's owner's, each with its version, when there is one.
+This single-item reply can exceed the response cap.
+"""
+
+[register.parameters]
+handle = "A handle of your own, such as `api-reviewer-2`, instead of a server-chosen one: letters, digits and underscores in words joined by single hyphens, at most {max_handle_chars} characters. `operator` and handles starting `admin-` are reserved, in any case. Refused with `handle_taken` if any avatar in your org has it, ignoring case, including ones that have ended; nothing is registered then, and the handle is never changed to fit."

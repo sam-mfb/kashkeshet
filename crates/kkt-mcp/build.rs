@@ -1,5 +1,5 @@
-//! Turns the tool text files (`agent-tools.toml`, `admin-tools.toml`)
-//! into Rust constants that `src/tool_text.rs` includes, so a mistake in
+//! Turns the tool text files (`agent-tools.toml`, `admin-tools.toml`, and
+//! `-product` beside each) into Rust constants that `src/tool_text.rs` includes, so a mistake in
 //! either file stops the build with a message naming it.
 //!
 //! The git commit is recorded by `crates/kkt-provenance/build.rs`.
@@ -7,12 +7,18 @@
 use std::path::Path;
 
 /// Each tool text file and the constant it becomes in `src/tool_text.rs`.
-const TOOL_TEXT: [(&str, &str); 2] = [("agent-tools.toml", "AGENT"), ("admin-tools.toml", "ADMIN")];
+const TOOL_TEXT: [(&str, &str); 4] = [
+    ("agent-tools.toml", "AGENT"),
+    ("admin-tools.toml", "ADMIN"),
+    ("agent-tools-product.toml", "AGENT_PRODUCT"),
+    ("admin-tools-product.toml", "ADMIN_PRODUCT"),
+];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     write_tool_text()?;
-    for path in ["build.rs", "agent-tools.toml", "admin-tools.toml"] {
-        println!("cargo:rerun-if-changed={path}");
+    println!("cargo:rerun-if-changed=build.rs");
+    for (file, _) in TOOL_TEXT {
+        println!("cargo:rerun-if-changed={file}");
     }
     Ok(())
 }
@@ -31,6 +37,9 @@ fn write_tool_text() -> Result<(), String> {
     for (file, constant) in TOOL_TEXT {
         let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
         let tools = tool_texts(&text).map_err(|e| format!("{file}: {e}"))?;
+        if constant.ends_with("_PRODUCT") {
+            out.push_str("#[cfg(feature = \"multi_org\")]\n");
+        }
         out.push_str(&format!("pub(crate) const {constant}: &[Tool] = &[\n"));
         for tool in tools {
             let parameters: String = tool

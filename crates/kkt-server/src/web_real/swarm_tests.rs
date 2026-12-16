@@ -12,7 +12,7 @@ use kkt_clock::Span;
 use kkt_clock::testing::FixedClock;
 use kkt_entropy::testing::SeqEntropy;
 use kkt_hosts::AllowedHosts;
-use kkt_identity::{Identified, Identify, Identifying};
+use kkt_identity::{CredentialId, Identified, Identify, Identifying};
 use kkt_identity_keymode::KeyMode;
 use kkt_rules::Rules;
 use kkt_web::Viewer;
@@ -68,6 +68,29 @@ impl Identify for InOther {
                 actor: who.actor,
             })
         })
+    }
+
+    fn operator_in<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>> {
+        unreachable!("the web page names no swarm")
+    }
+
+    fn operators_in<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>> {
+        unreachable!("the web page names no swarms")
+    }
+
+    fn credential<'a>(
+        &'a self,
+        _principal: &'a Principal,
+    ) -> Identifying<'a, Option<CredentialId>> {
+        unreachable!("the web page asks for no credential")
     }
 }
 

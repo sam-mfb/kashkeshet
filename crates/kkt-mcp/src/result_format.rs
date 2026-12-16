@@ -103,6 +103,12 @@ impl Formatter {
         }
     }
 
+    /// The largest response, in bytes.
+    #[cfg(feature = "multi_org")]
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
     pub fn error(&self, f: Format, e: &RuleError) -> String {
         match f {
             Format::Text => format!("error: {}: {}", e.code.as_str(), e.message),

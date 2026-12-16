@@ -14,7 +14,7 @@ use kkt_clock::Time;
 use kkt_clock::testing::FixedClock;
 use kkt_entropy::testing::SeqEntropy;
 use kkt_hosts::AllowedHosts;
-use kkt_identity::{Identified, Identify, Identifying};
+use kkt_identity::{CredentialId, Identified, Identify, Identifying};
 use kkt_identity_keymode::KeyMode;
 use kkt_log::{Level, Log, testing::CapturedLog};
 use kkt_rules::OperatorWording;
@@ -90,6 +90,40 @@ impl Identify for Elsewhere {
                 actor: KeyMode::admin_operator(None),
             })
         })
+    }
+
+    fn operator_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>> {
+        Box::pin(async move {
+            if swarm != self.swarm {
+                return Err(RuleError::new(Code::NotFound, "no such swarm"));
+            }
+            self.operator(principal).await
+        })
+    }
+
+    fn operators_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>> {
+        Box::pin(async move {
+            let mut all = Vec::new();
+            for swarm in swarms {
+                all.push(self.operator_in(principal, swarm.clone()).await?);
+            }
+            Ok(all)
+        })
+    }
+
+    fn credential<'a>(
+        &'a self,
+        _principal: &'a Principal,
+    ) -> Identifying<'a, Option<CredentialId>> {
+        Box::pin(async { Ok(None) })
     }
 }
 

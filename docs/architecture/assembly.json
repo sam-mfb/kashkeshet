@@ -1957,6 +1957,10 @@
       {
        "at": "router",
        "param": "api"
+      },
+      {
+       "at": "router_with_redirect",
+       "param": "api"
       }
      ],
      "passes_on": "the AdminApi the program gave Parts",
@@ -1999,6 +2003,14 @@
       {
        "at": "mcp_admin::endpoint",
        "param": "rules"
+      },
+      {
+       "at": "endpoint_for_product",
+       "param": "api"
+      },
+      {
+       "at": "admin_endpoint_for_product",
+       "param": "rules"
       }
      ],
      "passes_on": "the AdminApi the program gave Parts",
@@ -2035,6 +2047,14 @@
       },
       {
        "at": "mcp_admin::endpoint",
+       "param": "identify"
+      },
+      {
+       "at": "endpoint_for_product",
+       "param": "identify"
+      },
+      {
+       "at": "admin_endpoint_for_product",
        "param": "identify"
       }
      ],
@@ -2080,6 +2100,14 @@
       {
        "at": "mcp_admin::endpoint",
        "param": "log"
+      },
+      {
+       "at": "endpoint_for_product",
+       "param": "log"
+      },
+      {
+       "at": "admin_endpoint_for_product",
+       "param": "log"
       }
      ],
      "passes_on": "the log the program gave Parts",
@@ -2095,6 +2123,10 @@
      "to": [
       {
        "at": "router",
+       "param": "log"
+      },
+      {
+       "at": "router_with_redirect",
        "param": "log"
       }
      ],
@@ -3049,18 +3081,25 @@
    "why": "agent commands configure clients but do not read their configured addresses"
   },
   {
-   "crate": "kkt-web",
-   "to": "kkt-web",
-   "at": "router_with_redirect",
-   "param": "api",
-   "why": "router_with_redirect is an entry point of its own behind multi_org, for a product built on the shared crates; router does not call it, and no program in this workspace mounts it"
+   "crate": "kkt-server",
+   "to": "kkt-mcp",
+   "at": "ProductTool",
+   "param": "handler",
+   "why": "build_product forwards prebuilt tools and their handlers from Product, supplied by this workspace's integration tests"
   },
   {
-   "crate": "kkt-web",
+   "crate": "kkt-server",
    "to": "kkt-web",
    "at": "router_with_redirect",
-   "param": "log",
-   "why": "router_with_redirect is an entry point of its own behind multi_org, for a product built on the shared crates; router does not call it, and no program in this workspace mounts it"
+   "param": "gate",
+   "why": "build_product forwards the product's redirect gate, supplied by this workspace's integration tests"
+  },
+  {
+   "crate": "kkt-server",
+   "to": "kkt-web",
+   "at": "router_with_redirect",
+   "param": "sessions",
+   "why": "build_product forwards Sessions that the product built over its clock and entropy"
   }
  ],
  "not_filled": [

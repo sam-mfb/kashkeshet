@@ -91,7 +91,7 @@
   },
   "kkt-mcp": {
    "layer": "surfaces",
-   "concern": "The agent and admin MCP tools, their HTTP endpoints, and the text agents are given about each tool. Its replies are worded as plain text or JSON, within a response size limit.",
+   "concern": "The agent and admin MCP tools, their HTTP endpoints, and the text agents are given about each tool. Its replies are worded as plain text or JSON, within a response size limit. A product can serve both endpoints with tools of its own.",
    "kind": "logic"
   },
   "kkt-web": {

@@ -34,6 +34,16 @@ async fn a_fixed_identity_gives_the_swarm_and_operator_it_was_given() {
         .expect("the operator given");
     assert_eq!(who.swarm, SwarmId::new("sw_test"));
     assert_eq!(who.actor, reader());
+
+    let own = [SwarmId::new("sw_test")];
+    let named = fixed.operator_in(&Principal::Anyone, own[0].clone()).await;
+    assert_eq!(named.expect("its own swarm"), who);
+    let listed = fixed.operators_in(&Principal::Anyone, &own).await;
+    assert_eq!(listed.expect("its own swarm"), [who]);
+    let refused = fixed.operator_in(&Principal::Anyone, SwarmId::main()).await;
+    assert_eq!(refused.expect_err("another swarm").code, Code::NotFound);
+    let credential = fixed.credential(&Principal::Anyone).await;
+    assert_eq!(credential.expect("none"), None);
 }
 
 #[tokio::test]
