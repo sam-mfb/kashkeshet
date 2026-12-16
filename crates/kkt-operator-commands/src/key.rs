@@ -405,7 +405,7 @@ mod tests {
         fn exists(&self, _: &Path) -> bool {
             false
         }
-        fn open(&self, _: &Path) -> Result<kkt_rules::Db, crate::PartError> {
+        fn open(&self, _: &Path) -> Result<kkt_rules::Db, crate::OpenFailure> {
             unreachable!("there is no database")
         }
     }

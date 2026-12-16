@@ -2814,6 +2814,8 @@ async fn setup_adopts_an_installed_service_with_no_record() {
         "kkt-20261120T010203.004Z-v{}",
         env!("CARGO_PKG_VERSION")
     ));
+    // And one whose upgrade still runs, which goes if that fails.
+    let running = migration_backups.join("kkt-20261120T010203.005Z-v2.0.0");
     std::fs::create_dir_all(&old).unwrap();
     let manager = if cfg!(target_os = "macos") {
         "launchctl"
@@ -2824,9 +2826,10 @@ async fn setup_adopts_an_installed_service_with_no_record() {
         &bin,
         manager,
         &format!(
-            r#"case "$*" in *bootstrap*|*restart*) /bin/mkdir -p {} ;; print*) echo 'state = running' ;; esac
+            r#"case "$*" in *bootstrap*|*restart*) /bin/mkdir -p {} {running} && : > {running}/upgrade-unfinished ;; print*) echo 'state = running' ;; esac
 exit 0"#,
-            kkt_diagnostics::shell_word(new.to_str().unwrap())
+            kkt_diagnostics::shell_word(new.to_str().unwrap()),
+            running = kkt_diagnostics::shell_word(running.to_str().unwrap()),
         ),
     );
     // Its version is not known, so upgrade backs up and installs it again.
@@ -2840,6 +2843,7 @@ exit 0"#,
         "{said}"
     );
     assert!(!said.contains(&old.display().to_string()), "{said}");
+    assert!(!said.contains(&running.display().to_string()), "{said}");
     assert!(said.contains("Upgraded the server to kkt"), "{said}");
     assert!(!said.contains(key.trim()), "{said}");
     assert!(home.join(".config/kkt/backups").is_dir());

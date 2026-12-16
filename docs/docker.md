@@ -129,7 +129,7 @@ WAL and shared-memory file; never reuse them with the restored database:
 docker compose stop kkt
 docker compose run --rm --no-deps --entrypoint sh kkt -c '
   cd /data/.local/share/kashkeshet &&
-  rm -f kashkeshet.db-wal kashkeshet.db-shm &&
+  rm -f kashkeshet.db-wal kashkeshet.db-shm kashkeshet.db-journal &&
   cp /backups/before-upgrade/.local/share/kashkeshet/kashkeshet.db . &&
   if [ -f /backups/before-upgrade/.local/share/kashkeshet/kashkeshet.db-wal ]; then
     cp /backups/before-upgrade/.local/share/kashkeshet/kashkeshet.db-wal .
@@ -153,7 +153,7 @@ named `kkt-20261028T131500.123Z-v0.8.0`:
 docker compose stop kkt
 docker compose run --rm --no-deps --entrypoint sh kkt -c '
   cd /data/.local/share/kashkeshet &&
-  rm -f kashkeshet.db-wal kashkeshet.db-shm &&
+  rm -f kashkeshet.db-wal kashkeshet.db-shm kashkeshet.db-journal &&
   cp /backups/kkt-20261028T131500.123Z-v0.8.0/kashkeshet.db kashkeshet.db'
 docker compose up -d
 ```

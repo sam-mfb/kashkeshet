@@ -6,11 +6,12 @@
 
 mod fixtures;
 
-use super::{Point, SETTLE_TRIES, StepError, UpgradeError, UpgradeStep, staging_path, upgrade_at};
+use super::{Point, SETTLE_TRIES, StepError, UpgradeError, UpgradeStep, staging_path};
 use crate::guard::{Guard, Locking, guard_path};
 use crate::{SqlitePlace, copy_database};
 use fixtures::{
-    Backup, Database, IN_LOG, IN_MAIN, WRITERS, injected, move_notes, plans_moving, plans_now, sets,
+    Backup, Database, IN_LOG, IN_MAIN, WRITERS, injected, move_notes, plans_moving, plans_now,
+    sets, upgrade_at,
 };
 use kkt_db::DbError;
 use rusqlite::Connection;
@@ -996,6 +997,127 @@ fn plans_are_kept_out_during_an_upgrade() {
 
     assert_eq!(upgrading.resume(), "upgraded");
     db.assert_upgraded();
+}
+
+/// Under one lock a program asks what is pending, backs the database up and
+/// upgrades it, and no other open comes between, or until it lets go.
+#[test]
+fn a_backup_and_an_upgrade_are_made_under_one_lock() {
+    let db = Database::new("one-lock");
+    let plans = plans_moving(|_| Ok(()));
+    let backup = db.path.with_file_name("backup.db");
+
+    let lock = db.place().lock_for_upgrade().expect("lock");
+    assert_eq!(lock.pending_plans(&plans).expect("pending").len(), 1);
+    assert!(db.place().open(&sets()).is_err(), "opened under the lock");
+    let second = db.place().lock_for_upgrade().map(drop);
+    assert!(matches!(second, Err(UpgradeError::GuardHeld)), "{second:?}");
+    lock.copy_to(&backup).expect("a backup");
+    lock.upgrade(|copy| copy.migrate_plans(&plans).map(drop))
+        .expect("upgrade");
+    assert!(
+        db.place().open_plans(&plans).is_err(),
+        "opened before it went"
+    );
+    drop(lock);
+
+    assert_eq!(fixtures::notes(&backup, "notes").len(), IN_MAIN + IN_LOG);
+    drop(db.place().open_plans(&plans).expect("open once it ends"));
+    db.assert_upgraded();
+}
+
+/// Each upgrade under one lock starts from what the last one left.
+#[test]
+fn a_second_upgrade_under_one_lock_starts_from_what_the_first_left() {
+    let db = Database::new("twice");
+    let before = db.bytes();
+    let lock = db.place().lock_for_upgrade().expect("lock");
+    let failing = plans_moving(|_| Err(DbError::Backend("refused".into())));
+    let failed = lock.upgrade(|copy| copy.migrate_plans(&failing).map(drop));
+    assert!(
+        matches!(failed, Err(UpgradeError::NotChanged { .. })),
+        "{failed:?}"
+    );
+    assert!(!staging_path(&db.path).exists());
+
+    let plans = plans_moving(|_| Ok(()));
+    let upgrade = || lock.upgrade(|copy| copy.migrate_plans(&plans).map(drop));
+    upgrade().expect("after a failure");
+    assert!(db.bytes() != before);
+    assert!(lock.pending_plans(&plans).expect("pending").is_empty());
+    upgrade().expect("after a success");
+    assert!(db.place().open_plans(&plans).is_err(), "still locked");
+    drop(lock);
+
+    drop(db.place().open_plans(&plans).expect("open"));
+    db.assert_upgraded();
+}
+
+/// A lock given up leaves the database as it was, and free.
+#[test]
+fn a_lock_given_up_changes_nothing() {
+    let db = Database::new("lock-dropped");
+    let before = db.bytes();
+
+    drop(db.place().lock_for_upgrade().expect("lock"));
+
+    assert!(db.bytes() == before, "the database changed");
+    drop(db.place().open(&sets()).expect("open"));
+}
+
+/// Taking the lock clears away an interrupted upgrade, before anything is
+/// read or copied.
+#[test]
+fn the_lock_clears_away_an_interrupted_upgrade() {
+    let db = Database::new("lock-recovers");
+    db.upgrade_killed_at(&format!("{:?}", Point::Synced));
+
+    let lock = db.place().lock_for_upgrade().expect("lock");
+
+    assert!(!staging_path(&db.path).exists());
+    drop(lock);
+    db.assert_whole_and_old();
+}
+
+#[test]
+fn the_lock_is_refused_where_there_are_no_file_locks() {
+    let db = Database::new("lock-no-locks");
+    let refused = db.place_locking(NO_LOCKS).lock_for_upgrade().map(drop);
+    assert!(
+        matches!(refused, Err(UpgradeError::NoFileLocks(_))),
+        "{refused:?}"
+    );
+    assert!(!guard_path(&db.path).exists(), "a file was written");
+}
+
+/// Copies of a database that holds the same are the same, byte for byte,
+/// whether the latest commits were in its log or had been written into its
+/// main file; one more note makes them differ.
+#[test]
+fn copies_of_an_unchanged_database_are_identical() {
+    let mut db = Database::new("identical-copies");
+    let path = db.path.clone();
+    let copy = |name: &str| {
+        let to = path.with_file_name(name);
+        let place = SqlitePlace::new(&path, fixtures::options());
+        place
+            .lock_for_upgrade()
+            .expect("lock")
+            .copy_to(&to)
+            .expect("copy");
+        std::fs::read(to).expect("read")
+    };
+    let with_log = copy("1.db");
+    assert!(with_log == copy("2.db"), "copied twice");
+
+    db.place()
+        .upgrade_staged(|_| Err(DbError::Backend("given up".into())))
+        .expect_err("given up");
+    assert!(!db.file("-wal").exists(), "the log is in the main file");
+    assert!(with_log == copy("3.db"), "copied without its log");
+
+    db.written_by("commit-and-die");
+    assert!(with_log != copy("4.db"), "copied with a new note");
 }
 
 /// Not a test: what a child process of these tests does.

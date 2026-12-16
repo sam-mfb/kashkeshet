@@ -51,19 +51,57 @@ others.
 ## Before an upgrade
 
 When a new version of kkt starts and finds a database made by an older one,
-it upgrades the database's tables. First it backs up the database (only the
-database, since nothing else changes) into `upgrade-backups` beside the
-database file. It
-keeps the newest 5 of these and removes older ones; set
-`upgrade_backups_kept` (or `--upgrade-backups-kept`) to keep a different
-number. Backups you make with `kkt backup` are never removed.
+it upgrades the database's tables. Before you start it, stop every other
+program that uses the database, and keep them stopped until the upgrade
+ends. The server refuses to upgrade a database it can see is in use.
+
+First it backs up the database (only the database, since nothing else
+changes) into `upgrade-backups` beside the database file. Then it upgrades a
+copy of the database, checks it, and puts it in the original's place. The
+server does not answer until this is done. It can take a minute or more for
+a million messages, and the log has a line when it starts and one when it
+ends. Together, the backup and the copy need free space of about 2.4 times
+the database's size; the log has a warning if the disk looks too small.
+
+Once the upgrade has succeeded, the server keeps 5 of these backups, the one
+it has just made and the newest others, and removes the rest; set `upgrade_backups_kept` (or
+`--upgrade-backups-kept`) to keep a different number. Backups you make with
+`kkt backup` are never removed.
+
+If the upgrade fails, the server does not start. The log says what failed
+and whether the database was changed. If it was not, the version of kkt you
+had before still opens it, and the server removes the backup it had just
+made, so a server that is restarted again and again does not fill the disk.
+If an earlier start was stopped part way and left a backup, one such backup
+stays.
+
+Stopping the server during an upgrade is safe: the next start finds the old
+database or the upgraded one, never a mixture. The backup of an upgrade that
+did not finish has a file named `upgrade-unfinished` in it, and is not
+counted or removed as an older backup while the file is there. The next start
+removes that backup only if its own new one holds exactly the same. Otherwise
+it keeps it, and removes the file once its own upgrade has succeeded. From
+the next upgrade on, it counts as any other. A start with nothing to upgrade
+also removes the file, unless another server has the database open; then a
+later start does.
+
+The upgrade needs a disk that supports file locks (`flock`). On one that
+does not, as some network disks do not, the server says so and changes
+nothing; move the database to a local disk first. The locks use a small
+file beside the database, named like it with `.guard` added. Leave it there.
+
+`kkt agent revoke` and `kkt lanes import`, run on an older database before
+the server has upgraded it, upgrade it on a copy too, without a backup. They
+refuse while a server has that database open: restart the server on this
+version, or stop it, then run the command again. To end an avatar's access
+at once, hide it on the running server's web page, which revokes it too.
 
 A service upgrade makes a full backup before restarting the service. The
 running server may accept more messages after that copy. The new server
 therefore also takes the database-only copy immediately before migrating.
-The upgrade prints each newly completed migration backup path. If startup
-is still copying, the upgrade names the directory and `kkt service logs`
-shows the exact path when it finishes. Recording the optional highest ID
+`kkt upgrade` prints that copy's path if the database upgrade has succeeded by
+then. If it is still running, or failed, `kkt upgrade` names the folder, and
+`kkt service logs` shows the path and how the upgrade ended. Recording the optional highest ID
 on the migration copy runs independently of the migration.
 
 A managed Docker upgrade runs the backup command inside the old image.
@@ -83,10 +121,11 @@ first, which upgrades it, then with this version.
 ## Restoring
 
 1. Stop the server.
-2. Delete the database file's own `-wal` and `-shm` files beside it, if
-   they exist: for `kashkeshet.db` those are `kashkeshet.db-wal` and
-   `kashkeshet.db-shm`, and for any other database name they follow that
-   name (for `my.db`, `my.db-wal` and `my.db-shm`). They belong to the
+2. Delete the database file's own `-wal`, `-shm` and `-journal` files
+   beside it, if they exist: for `kashkeshet.db` those are
+   `kashkeshet.db-wal`, `kashkeshet.db-shm` and `kashkeshet.db-journal`, and
+   for any other database name they follow that name (for `my.db`,
+   `my.db-wal`, `my.db-shm` and `my.db-journal`). They belong to the
    database being replaced.
 3. Copy the backup's `kashkeshet.db` over the database file.
 4. If the config or keys were lost too, restore the backup's `config.toml`,

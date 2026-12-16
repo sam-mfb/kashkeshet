@@ -27,7 +27,7 @@
     },
     {
      "title": "Database",
-     "text": "A SqlitePlace for the database file, adopting a database from before kkt-db as kkt-rules' history describes it in kkt-db's Legacy shape, with the program's too-old message, opens it with the core's tables; the kkt-db Backend its open gives is the store's database.",
+     "text": "A SqlitePlace for the database file, adopting a database from before kkt-db as kkt-rules' history describes it in kkt-db's Legacy shape, with the program's too-old message, opens it with the core's tables; the kkt-db Backend its open gives is the store's database. An older version's file is first locked, backed up beside it by kkt-backup-os' OsBackups and upgraded on a copy that takes its place.",
      "items": [
       "kkt-db-sqlite::SqlitePlace",
       "kkt-db-sqlite::Options",
@@ -151,6 +151,22 @@
     }
    ],
    "wiring": [
+    {
+     "own": "the core's migrations, as kkt-rules' plan lists them, applied to the copy",
+     "suppliers": [
+      {
+       "crate": "kkt-rules",
+       "item": "plan"
+      }
+     ],
+     "crate": "kkt-db-sqlite",
+     "to": [
+      {
+       "at": "UpgradeLock::upgrade",
+       "param": "upgrade"
+      }
+     ]
+    },
     {
      "own": "ServerKeyFiles, adapting kkt-keys-os::OsKeyFiles",
      "suppliers": [
@@ -1454,7 +1470,7 @@
     },
     {
      "title": "Database",
-     "text": "A SqlitePlace opens the database file with the core's tables.",
+     "text": "A SqlitePlace opens the database file with the core's tables, upgrading an older version's on a copy first.",
      "items": [
       "kkt-db-sqlite::SqlitePlace",
       "kkt-db-sqlite::Options",
@@ -1504,6 +1520,22 @@
     }
    ],
    "wiring": [
+    {
+     "own": "the core's migrations, as kkt-rules' plan lists them, applied to the copy",
+     "suppliers": [
+      {
+       "crate": "kkt-rules",
+       "item": "plan"
+      }
+     ],
+     "crate": "kkt-db-sqlite",
+     "to": [
+      {
+       "at": "SqlitePlace::upgrade_staged",
+       "param": "upgrade"
+      }
+     ]
+    },
     {
      "own": "KeyFiles, adapting kkt-keys-os::OsKeyFiles",
      "suppliers": [
@@ -3095,7 +3127,7 @@
    "to": "kkt-db-sqlite",
    "at": "SqlitePlace::upgrade_staged",
    "param": "upgrade",
-   "why": "no migration needs a copy yet: kkt serve opens the database in place"
+   "why": "it locks the database before the backup, so it calls UpgradeLock::upgrade itself"
   },
   {
    "crate": "kkt-fake-product",
@@ -3103,13 +3135,6 @@
    "at": "SqlitePlace::upgrade_staged",
    "param": "upgrade",
    "why": "it opens only a new database file, which has nothing to upgrade"
-  },
-  {
-   "crate": "kkt-keymode",
-   "to": "kkt-db-sqlite",
-   "at": "SqlitePlace::upgrade_staged",
-   "param": "upgrade",
-   "why": "no migration needs a copy yet: it opens the database in place"
   },
   {
    "crate": "kashkeshet",
