@@ -74,14 +74,18 @@ Change `KKT_VERSION` in `.env`, then:
 docker compose up -d
 ```
 
-Compose pulls the new image and restarts kkt. If the new version upgrades
-the database, it first backs it up inside the volume, in an
-`upgrade-backups` folder beside the database, and refuses to start if it
-can't. For the default database that folder is
-`/data/.local/share/kashkeshet/upgrade-backups`. The server's log gives the
-backup's completed path: `docker compose logs kkt`, or the `log_file` its
-config file names. A managed `kkt upgrade` says so too. Making your own
-backup first, as above, also puts one on the host.
+Compose pulls the new image and restarts kkt. When the database needs an
+upgrade, the server backs it up inside the volume and migrates a separate
+copy before answering requests. If the backup fails, the server stops
+startup. For the default database, the backup goes under
+`/data/.local/share/kashkeshet/upgrade-backups`. Follow progress with
+`docker compose logs kkt`, or read the `log_file` named in the kkt config.
+For a managed upgrade, `kkt upgrade` names the backup directory for the
+default database and points to the container log for the completed path.
+Making your own backup first, as above, also puts one on the host.
+
+The filesystem backing the volume must support `flock` and have room for
+both the backup and the staged copy. See [upgrade timing and disk space](backup.md#before-an-upgrade).
 
 For a managed upgrade, the old image writes the host backup. An image
 older than rc.3 omits the highest message ID in `about.txt`. A backup
@@ -122,18 +126,19 @@ alone may not contain the data. Do not use the single-file restore below
 for this snapshot.
 
 Set `KKT_VERSION` back to the old version, then restore the database and
-its WAL together, if the snapshot has one. Discard the current database's
-WAL and shared-memory file; never reuse them with the restored database:
+its WAL together, if the snapshot has one. Stop any other container or
+command using the volume before restoring.
 
 ```sh
-docker compose stop kkt
+docker compose stop kkt &&
 docker compose run --rm --no-deps --entrypoint sh kkt -c '
   cd /data/.local/share/kashkeshet &&
   rm -f kashkeshet.db-wal kashkeshet.db-shm kashkeshet.db-journal &&
+  rm -rf kashkeshet.db.staging &&
   cp /backups/before-upgrade/.local/share/kashkeshet/kashkeshet.db . &&
   if [ -f /backups/before-upgrade/.local/share/kashkeshet/kashkeshet.db-wal ]; then
     cp /backups/before-upgrade/.local/share/kashkeshet/kashkeshet.db-wal .
-  fi'
+  fi' &&
 docker compose up -d
 ```
 
@@ -143,25 +148,31 @@ you also need to restore them.
 
 ## Rolling back a `kkt backup` copy
 
-Set `KKT_VERSION` back to the old version, then put back a database made by
-that version or before: a backup made before the upgrade has the database
-as the old version left it. Remove the database's `-wal` and `-shm` files
-too; they belong to the database being replaced. For a backup in `backups`
-named `kkt-20261028T131500.123Z-v0.8.0`:
+To return to 1.1.0, set `KKT_VERSION=1.1.0` in `.env` or select the
+1.1.0 image in your Compose file. If the upgrade log says the database
+was unchanged, run `docker compose up -d` with the existing database.
+If it says the database was upgraded, or you cannot tell whether it
+changed, restore a backup before starting the old image. Use the
+database-only backup made just before the upgrade or a full backup
+taken on 1.1.0. Keep any other containers or commands using the volume
+stopped during the restore. Replace the example backup folder below with
+yours.
 
 ```
-docker compose stop kkt
+docker compose stop kkt &&
 docker compose run --rm --no-deps --entrypoint sh kkt -c '
   cd /data/.local/share/kashkeshet &&
   rm -f kashkeshet.db-wal kashkeshet.db-shm kashkeshet.db-journal &&
-  cp /backups/kkt-20261028T131500.123Z-v0.8.0/kashkeshet.db kashkeshet.db'
+  rm -rf kashkeshet.db.staging &&
+  cp /backups/kkt-20261028T131500.123Z-v1.1.0/kashkeshet.db kashkeshet.db' &&
 docker compose up -d
 ```
 
 For a backup made before an upgrade, copy from
 `upgrade-backups/<name>/kashkeshet.db` instead; that folder is in the same
-directory. With Tailscale, set `COMPOSE_FILE=compose.tailscale.yaml` in
-`.env` (or add `-f compose.tailscale.yaml` after `docker compose` in each
+directory. If copying fails, fix the error and repeat the restore before
+starting the server. With Tailscale, set `COMPOSE_FILE=compose.tailscale.yaml`
+in `.env` (or add `-f compose.tailscale.yaml` after `docker compose` in each
 command), as for every other command here.
 
 ## Other host names
