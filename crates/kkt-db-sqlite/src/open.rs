@@ -554,6 +554,37 @@ fn open_with(
     }))))
 }
 
+/// A database locked for an upgrade ([`SqlitePlace::lock_for_upgrade`]),
+/// until the upgrade ends or this is dropped. A program that does not know
+/// the guard is not kept out before the upgrade itself: what it commits
+/// until then is in the upgraded database.
+pub struct UpgradeLock {
+    place: SqlitePlace,
+    locked: staged::Locked,
+}
+
+impl UpgradeLock {
+    /// As [`SqlitePlace::pending_plans`].
+    pub fn pending_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        self.place.pending_plans_guarded(plans)
+    }
+
+    /// As [`copy_database`], to the new file `to`.
+    pub fn copy_to(&self, to: &std::path::Path) -> Result<(), DbError> {
+        copy_guarded(&self.place.path, to, self.place.options.busy_timeout)
+    }
+
+    /// Upgrades the database on a copy, as [`SqlitePlace::upgrade_staged`]
+    /// describes, and lets it go.
+    pub fn upgrade(
+        self,
+        upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,
+    ) -> Result<(), UpgradeError> {
+        let UpgradeLock { place, locked } = self;
+        staged::upgrade(locked, |copy| upgrade(&place.at(copy)))
+    }
+}
+
 /// Why creating a new database file did not succeed.
 #[derive(Debug, thiserror::Error)]
 pub enum CreateError {
@@ -688,7 +719,22 @@ impl SqlitePlace {
         &self,
         upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,
     ) -> Result<(), UpgradeError> {
-        staged::upgrade(&self.path, self.locking, |copy| upgrade(&self.at(copy)))
+        self.lock_for_upgrade()?.upgrade(upgrade)
+    }
+
+    /// Keeps every other open through this crate out of the database until
+    /// the upgrade is made or given up, and clears away one that was
+    /// interrupted: for a program that has more to do under the same lock,
+    /// such as a backup, before [`UpgradeLock::upgrade`].
+    ///
+    /// It is refused while another open holds the database, and where the
+    /// file system has no file locks. While this is held, this process's
+    /// own opens of the database are refused too: use the lock's methods.
+    pub fn lock_for_upgrade(&self) -> Result<UpgradeLock, UpgradeError> {
+        Ok(UpgradeLock {
+            place: self.at(&self.path),
+            locked: staged::lock(&self.path, self.locking)?,
+        })
     }
 
     /// The same place, for another file.
@@ -710,6 +756,11 @@ impl SqlitePlace {
         }
         // Declared first, so dropped after the connection.
         let _guard = Guard::for_open(&self.path, IfMissing::GoOn, self.locking)?;
+        self.pending_plans_guarded(plans)
+    }
+
+    /// The caller holds the guard.
+    fn pending_plans_guarded(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
         let conn = read_only(&self.path)?;
         let adoption = plan_adoption(&conn, self.legacy.as_ref())?;
         kkt_db::pending_plans(&recorded_versions(&conn, plans, adoption)?)
@@ -987,8 +1038,17 @@ pub fn copy_database(
     to: &std::path::Path,
     busy_timeout: Duration,
 ) -> Result<(), DbError> {
-    use rusqlite::backup::{Backup, StepResult};
     let _guard = Guard::for_open(from, IfMissing::GoOn, Locking::SYSTEM)?;
+    copy_guarded(from, to, busy_timeout)
+}
+
+/// The caller holds the guard of `from`.
+fn copy_guarded(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    busy_timeout: Duration,
+) -> Result<(), DbError> {
+    use rusqlite::backup::{Backup, StepResult};
     let source = read_only(from)?;
     configure(&source, busy_timeout)?;
     // Reserve a private destination before SQLite opens it. create_new also

@@ -1,7 +1,7 @@
 //! Databases to upgrade, the stand-in upgrade, and the child processes that
 //! hold, write or upgrade a database.
 
-use super::super::{Point, StepError, beside, staging_path, upgrade_at};
+use super::super::{Point, StepError, UpgradeError, beside, lock, staging_path};
 use crate::guard::{Guard, IfMissing, Locking};
 use crate::{Options, SqlitePlace};
 use kkt_db::{
@@ -554,6 +554,16 @@ fn open_like_1_1_0(db: &Path) -> Vec<Connection> {
         .expect("WAL mode");
     let readers = (0..4).map(|_| crate::open::read_only(db).expect("open a reader"));
     std::iter::once(writer).chain(readers).collect()
+}
+
+/// The whole staged upgrade of `db`, calling `at` at each point.
+pub fn upgrade_at(
+    db: &Path,
+    locking: Locking,
+    work: impl FnOnce(&Path) -> Result<(), DbError>,
+    at: &mut dyn FnMut(Point) -> Result<(), StepError>,
+) -> Result<(), UpgradeError> {
+    super::super::upgrade_at(lock(db, locking)?, work, at)
 }
 
 /// What a child does, as its environment says; nothing in a test run that
