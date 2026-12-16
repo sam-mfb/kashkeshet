@@ -12,10 +12,12 @@
 //!    ([`crate::locks`]), refusing if another program has it open, and look
 //!    again for a log, since a program may have come and gone before the
 //!    locks were taken.
-//! 3. Copy the main file, byte for byte, into `<db>.staging/`, and give the
-//!    copy the same access ([`access`]).
+//! 3. Copy the main file, byte for byte, into `<db>.staging/`. Only its
+//!    owner can use the copy until step 5.
 //! 4. Upgrade the copy, in rollback journal (DELETE) mode.
-//! 5. Sync the copy and take SQLite's locks on it. They follow the file
+//! 5. Give the copy the original's access ([`access`]), now that nothing
+//!    writes to it again: a write can take some of it away. Then sync the
+//!    copy and take SQLite's locks on it. They follow the file
 //!    when it is renamed, so they keep other programs out of the new
 //!    database until the end.
 //! 6. Rename the copy over the original and sync the folder. The rename is
@@ -472,8 +474,8 @@ fn stage(
     let copy = staging_path(db).join(COPY);
     let during = |step| move |e| (step, e);
 
-    let not_kept = copy_original(db, original, &copy)
-        .and_then(|not_kept| at(Point::Copied).map(|()| not_kept))
+    copy_original(db, original, &copy)
+        .and_then(|()| at(Point::Copied))
         .map_err(during(UpgradeStep::Copy))?;
 
     // `work` may have opened the copy as any database is opened, in WAL
@@ -484,19 +486,14 @@ fn stage(
         .and_then(|()| at(Point::Upgraded))
         .map_err(during(UpgradeStep::Upgrade))?;
 
-    sync_and_lock(&copy)
-        .and_then(|file| at(Point::Synced).map(|()| (file, not_kept)))
+    finish(db, original, &copy)
+        .and_then(|finished| at(Point::Synced).map(|()| finished))
         .map_err(during(UpgradeStep::Sync))
 }
 
-/// Copies the original into a new staging folder only its owner can enter,
-/// with the same access as the original. Returns the attributes it could
-/// not give it.
-fn copy_original(
-    db: &Path,
-    original: &File,
-    copy: &Path,
-) -> Result<Vec<AttributeNotKept>, StepError> {
+/// Copies the original into a new staging folder. Only its owner can enter
+/// the folder or use the copy.
+fn copy_original(db: &Path, original: &File, copy: &Path) -> Result<(), StepError> {
     let staging = staging_path(db);
     let mut folder = std::fs::DirBuilder::new();
     let mut file = OpenOptions::new();
@@ -522,10 +519,7 @@ fn copy_original(
     from.seek(SeekFrom::Start(0))
         .and_then(|_| io::copy(&mut from, &mut to))
         .map_err(|e| StepError::file("copy", db, e))?;
-    access::keep(original, &to).map_err(|source| StepError::Access {
-        path: db.to_path_buf(),
-        source,
-    })
+    Ok(())
 }
 
 fn only_the_owner(file: &File, path: &Path) -> Result<(), StepError> {
@@ -547,14 +541,22 @@ fn use_rollback_journal(copy: &Path) -> Result<(), StepError> {
 }
 
 /// Step 5. Nothing in this process opens the copy again until the file
-/// returned is closed.
-fn sync_and_lock(copy: &Path) -> Result<File, StepError> {
+/// returned is closed. Also returns the attributes it could not give it.
+fn finish(
+    db: &Path,
+    original: &File,
+    copy: &Path,
+) -> Result<(File, Vec<AttributeNotKept>), StepError> {
     let failed = |e| StepError::file("sync", copy, e);
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(copy)
         .map_err(failed)?;
+    let not_kept = access::keep(original, &file).map_err(|source| StepError::Access {
+        path: db.to_path_buf(),
+        source,
+    })?;
     file.sync_all().map_err(failed)?;
     if !locks::lock_main(&file).map_err(|e| StepError::file("lock", copy, e))? {
         return Err(StepError::CopyInUse(copy.to_path_buf()));
@@ -565,5 +567,5 @@ fn sync_and_lock(copy: &Path) -> Result<File, StepError> {
             return Err(StepError::CopyInUse(left));
         }
     }
-    Ok(file)
+    Ok((file, not_kept))
 }

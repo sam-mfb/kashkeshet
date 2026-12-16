@@ -329,10 +329,15 @@ fn an_upgrade_that_leaves_the_copy_open_is_refused() {
 
 #[test]
 fn the_new_file_keeps_the_old_ones_permissions() {
-    for mode in [0o600, 0o640] {
+    // On Linux, writing to a file takes its set-group-ID bit away. macOS may
+    // not let this user set it.
+    let modes: &[u32] = if cfg!(target_os = "linux") {
+        &[0o600, 0o640, 0o2750]
+    } else {
+        &[0o600, 0o640]
+    };
+    for &mode in modes {
         let db = Database::new(&format!("mode-{mode:o}"));
-        std::fs::set_permissions(&db.path, std::fs::Permissions::from_mode(mode))
-            .expect("set mode");
         let mut staged = None;
 
         upgrade_at(
@@ -340,18 +345,25 @@ fn the_new_file_keeps_the_old_ones_permissions() {
             Locking::SYSTEM,
             |copy| move_notes(copy, false, || {}),
             &mut |p| {
-                if p == Point::Copied {
-                    let folder = std::fs::metadata(staging_path(&db.path)).expect("staging");
-                    staged = Some(folder.mode() & 0o777);
+                // Its log was written into the original by now, a write too.
+                if p == Point::Settled {
+                    std::fs::set_permissions(&db.path, std::fs::Permissions::from_mode(mode))
+                        .expect("set mode");
+                }
+                if p == Point::Upgraded {
+                    let mode =
+                        |path: &Path| std::fs::metadata(path).expect("staged").mode() & 0o777;
+                    let folder = staging_path(&db.path);
+                    staged = Some((mode(&folder), mode(&folder.join("main.db"))));
                 }
                 Ok(())
             },
         )
         .expect("upgrade");
 
-        assert_eq!(staged, Some(0o700), "only the owner enters the folder");
+        assert_eq!(staged, Some((0o700, 0o600)), "open to others");
         let now = std::fs::metadata(&db.path).expect("the new file").mode();
-        assert_eq!(now & 0o777, mode);
+        assert_eq!(now & 0o7777, mode);
     }
 }
 
