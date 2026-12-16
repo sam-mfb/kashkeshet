@@ -50,6 +50,7 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
         .authenticate(Some(&token))
         .await
         .expect("authenticate");
+    let silent = rules.register().await.expect("register").handle;
     let mut channels = Vec::new();
     for name in ["quiet", "busy"] {
         let new = NewChannel {
@@ -123,6 +124,11 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
         "newest, busy",
         rules.read(&me, read(crowded, Position::Latest))
     );
+    let from_silent = ReadQuery {
+        from_agent: Some(silent.clone()),
+        ..read(crowded, Position::Latest)
+    };
+    count!("from a silent avatar, busy", rules.read(&me, from_silent));
     count!("one message", rules.get_message(&me, newest));
     count!("recent activity", rules.activity(&me, newest - 5));
     count!("a wait", rules.wait_for_messages(&me, wait()));
