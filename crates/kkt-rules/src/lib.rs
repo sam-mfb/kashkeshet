@@ -67,6 +67,8 @@ mod agent_api;
 mod agents;
 mod announcement;
 mod auth;
+#[cfg(feature = "multi_org")]
+mod change_log;
 mod channels;
 mod error;
 mod events;
@@ -83,9 +85,17 @@ mod direct_access;
 mod messages;
 mod operator;
 mod operator_api;
+#[cfg(feature = "multi_org")]
+mod org_announcements;
+#[cfg(feature = "multi_org")]
+mod orgs;
+#[cfg(feature = "multi_org")]
+mod users;
 
 pub use operator::OperatorWording;
 mod rate;
+mod retention;
+pub use retention::ChangeLogRetention;
 mod settings;
 pub use settings::{FLOOR, Problem, Settings};
 mod stale;
@@ -174,6 +184,8 @@ pub struct Rules {
 /// sends are counted per agent, a handle in a swarm.
 struct Inner {
     deps: Deps,
+    #[cfg(feature = "multi_org")]
+    retention: Option<ChangeLogRetention>,
     /// The server's one bus, which every swarm's notices go through, built
     /// from `deps.settings` and `deps.shutdown`.
     events: Events,
@@ -190,6 +202,12 @@ impl Rules {
     /// Rules over `deps`, acting in `deps.swarm`, with their own record of
     /// waiting agents and their own rate limiters, made from `deps.settings`.
     pub fn new(deps: Deps) -> Rules {
+        Self::build(deps, None)
+    }
+
+    fn build(deps: Deps, retention: Option<ChangeLogRetention>) -> Rules {
+        #[cfg(not(feature = "multi_org"))]
+        let _ = retention;
         let sends = SendLimiter::new(deps.settings.sends_per_minute);
         let registrations = RegisterLimiter::new(deps.settings.registrations_per_minute);
         let swarm = deps.swarm.clone();
@@ -199,6 +217,8 @@ impl Rules {
         .until_stopped(deps.shutdown.clone());
         let inner = Arc::new(Inner {
             deps,
+            #[cfg(feature = "multi_org")]
+            retention,
             events,
             waiting: Waiting::default(),
             sends,

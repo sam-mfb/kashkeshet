@@ -24,6 +24,12 @@
 //! together, or not at all. [`schema`] gives the core's tables as kkt-db
 //! migrations, to open a database with.
 
+#[cfg(feature = "multi_org")]
+mod change_log;
+#[cfg(feature = "multi_org")]
+mod organizations;
+#[cfg(feature = "multi_org")]
+pub(crate) use change_log::{ChangeCursor, ChangeScope, NewChange};
 mod queries;
 mod schema;
 

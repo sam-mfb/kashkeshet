@@ -1,5 +1,6 @@
 //! The caller's retention period for the change log.
 
+#[cfg(any(test, feature = "multi_org"))]
 use kkt_clock::{Span, Time};
 use std::num::NonZeroU32;
 
@@ -12,6 +13,7 @@ pub struct ChangeLogRetention {
 impl ChangeLogRetention {
     /// The stored times are UTC seconds. An unrepresentably early cutoff
     /// leaves every row eligible to be read.
+    #[cfg(any(test, feature = "multi_org"))]
     pub(crate) fn cutoff(self, now: Time) -> Option<String> {
         now.whole_seconds()
             .checked_sub(Span::days(i64::from(self.days.get())))
