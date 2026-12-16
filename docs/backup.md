@@ -50,13 +50,43 @@ others.
 
 ## Before an upgrade
 
-When a new version of kkt starts and finds a database made by an older one,
-it upgrades the database's tables. First it backs up the database (only the
-database, since nothing else changes) into `upgrade-backups` beside the
-database file. It
-keeps the newest 5 of these and removes older ones; set
-`upgrade_backups_kept` (or `--upgrade-backups-kept`) to keep a different
-number. Backups you make with `kkt backup` are never removed.
+Stop any other server or command using the database before starting an
+upgrade. Keep them stopped until the new server is ready. The server refuses
+to upgrade a database it finds in use. An upgrade needs a filesystem that
+supports `flock`. If the server reports that locks are unsupported, move
+the database to a local disk. Leave the database's `.guard` file in place.
+
+On startup, the server backs up the old database to `upgrade-backups`
+beside the database file. It then migrates a separate copy in
+`<database>.staging`, checks it and puts it at the original database path.
+The server begins answering requests after the upgrade finishes. The server
+log shows the backup path and when the migration starts and finishes.
+
+Allow free space for both the backup and the staged upgrade. The server
+warns if available space on the database disk is below about 2.4 times the
+combined size of the database file and its WAL. If `upgrade-backups` is on a
+separate disk, check the available space there as well. A backup or upgrade
+failure stops startup. If the backup fails, the old schema stays in place.
+If the migration fails, the log says whether the database was replaced.
+
+These measurements are for the migration on a copy of a generated 1.1.0
+database, using a release build with SQLite in rollback journal mode. Total
+startup also includes making the backup, copying the database and replacing
+the original. For a million messages, the server can take a minute or more
+to start. See [the migration benchmark](https://github.com/sam-mfb/kashkeshet/pull/734).
+
+| Messages | Time to migrate the copy |
+|---:|---:|
+| 100,000 | 3.70 seconds |
+| 300,000 | 11.51 seconds |
+| 1,000,000 | 39.33 seconds |
+
+After a successful upgrade, the server normally keeps the newest five
+migration backups. To set a different number, use `upgrade_backups_kept` or
+`--upgrade-backups-kept`. After an interrupted upgrade, the next start
+cleans up the staging area and retries if the database still needs an
+upgrade. Backups from interrupted upgrades can stay longer so a retry keeps
+a copy of the original. Backups you make with `kkt backup` are kept separately.
 
 A service upgrade makes a full backup before restarting the service. The
 running server may accept more messages after that copy. The new server
@@ -73,22 +103,32 @@ belongs to the container user, and the host leaves the copy as written.
 Such a backup is named for the new version, which made it, but holds the
 database as the older version left it.
 
-If that backup fails, for example because the disk is full, the server does
-not start, says why, and leaves the database unchanged.
-
 kkt upgrades databases from 0.10.0 and later. A database from an earlier
 version is refused, unchanged, with directions: open it with kkt 0.10
 first, which upgrades it, then with this version.
 
+### Local commands on a 1.1.0 database
+
+`kkt agent revoke` and `kkt lanes import` refuse to upgrade a database
+while the 1.1.0 server has it open. Restart the server on the new version
+or stop it, then run the command again. To end an avatar's access
+immediately, hide it on the running server's web page. Hiding also revokes
+the avatar's access.
+
+With the server stopped, either command can upgrade the database on a copy
+before carrying out the requested change. Take a backup first if you want
+to return to 1.1.0. These commands leave backup creation to you.
+
 ## Restoring
 
-1. Stop the server.
-2. Delete the database file's own `-wal` and `-shm` files beside it, if
-   they exist: for `kashkeshet.db` those are `kashkeshet.db-wal` and
-   `kashkeshet.db-shm`, and for any other database name they follow that
-   name (for `my.db`, `my.db-wal` and `my.db-shm`). They belong to the
-   database being replaced.
-3. Copy the backup's `kashkeshet.db` over the database file.
+1. Stop the server and any other command using the database.
+2. Remove the database's `-wal`, `-shm` and `-journal` files and its
+   `.staging` directory, if present. For `kashkeshet.db`, remove
+   `kashkeshet.db-wal`, `kashkeshet.db-shm`, `kashkeshet.db-journal`
+   and `kashkeshet.db.staging` beside it. For a custom database name, add
+   the same suffixes to that name.
+3. Copy the backup's `kashkeshet.db` over the database file. If the copy
+   fails, keep the server stopped and retry the restore.
 4. If the config or keys were lost too, restore the backup's `config.toml`,
    `access-key` and `web-key` to their respective source paths listed in
    `about.txt` before starting the server. The web key lives beside the access
@@ -110,9 +150,15 @@ zero messages, an interrupted metadata write, or an unreadable ID), use
 Previously seen messages can repeat. Omit `--after-id` to start after the
 latest message instead (see [Waiting](waiting.md)).
 
-To go back to an older version of kkt, restore a backup made by that version
-or before, then start that version. A backup made before an upgrade has the
-database as the older version left it. Do not run an older version on a
-database a newer one has upgraded: it does not know the newer tables.
+## Returning to 1.1.0
 
-For Docker, see [Docker](docker.md#backups).
+Use the database-only backup in `upgrade-backups` made just before the
+upgrade, or a full backup taken on 1.1.0. The database-only backup is named
+for the version that made the copy and still holds the 1.1.0 schema. Keep
+the server stopped while [restoring the database](#restoring) and
+reinstalling the [1.1.0 binary](releases.md#installing). Then start the server
+using that binary. The restored database contains the messages and other
+changes recorded up to the backup.
+
+For containers, follow [the Docker restore steps](docker.md#rolling-back-a-kkt-backup-copy)
+with `KKT_VERSION=1.1.0`.
