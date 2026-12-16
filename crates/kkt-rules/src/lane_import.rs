@@ -11,6 +11,7 @@
 
 use super::lanes::{LaneWrite, checked_save, write_lane};
 use super::*;
+use crate::audit::{ChangeAt, ChangeAudit, ChangeBy};
 use crate::{LaneRetiredRecord, LaneSourceRecord};
 use std::collections::BTreeSet;
 
@@ -161,7 +162,9 @@ impl DirectAccess {
         };
         let retire_missing = import.retire_missing;
         let skipped_files: BTreeSet<String> = import.skipped_files.into_iter().collect();
-        let at = clock::to_text(self.clock.now());
+        let audit = ChangeAudit::direct(self.clock.now());
+        let at = audit.at.to_text();
+        let operator = operator.clone();
         self.db
             .write(move |s, swarm| {
                 let org = s.org_of(swarm)?;
@@ -198,6 +201,15 @@ impl DirectAccess {
                         LaneWrite::Saved { created: true, .. } => LaneOutcome::Created,
                         LaneWrite::Saved { version, .. } => LaneOutcome::Updated(version),
                     };
+                    if matches!(outcome, LaneOutcome::Created | LaneOutcome::Updated(_)) {
+                        audit.record(
+                            s,
+                            ChangeBy::Operator(&operator),
+                            ChangeAt::Org(&org),
+                            "import_lane",
+                            &name,
+                        )?;
+                    }
                     done.push(ImportedLane { name, outcome });
                 }
                 if retire_missing {
@@ -221,6 +233,13 @@ impl DirectAccess {
                                 run_id,
                                 by_admin: author.clone(),
                             },
+                        )?;
+                        audit.record(
+                            s,
+                            ChangeBy::Operator(&operator),
+                            ChangeAt::Org(&org),
+                            "retire_lane",
+                            &lane.name,
                         )?;
                         done.push(ImportedLane {
                             name: lane.name,

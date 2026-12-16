@@ -16,6 +16,8 @@
 
 #[cfg(test)]
 use futures::Stream;
+#[cfg(feature = "multi_org")]
+use kkt_api_agent::UserId;
 use kkt_shutdown::Shutdown;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -148,6 +150,8 @@ struct Bus {
 struct Swarm {
     sender: broadcast::Sender<Published>,
     subscriptions: usize,
+    #[cfg(feature = "multi_org")]
+    feeds: HashMap<UserId, Vec<Weak<watch::Sender<bool>>>>,
 }
 
 impl Bus {
@@ -271,31 +275,78 @@ impl SwarmEvents {
     /// Hears about everything published in this swarm from now on, until
     /// the subscription is closed ([`Subscription::closer`]).
     pub(crate) fn subscribe(&self) -> Subscription {
+        self.subscribe_inner(
+            #[cfg(feature = "multi_org")]
+            None,
+        )
+    }
+
+    /// Opens a product feed, grouped by its operator's user in this swarm.
+    #[cfg(feature = "multi_org")]
+    pub(crate) fn subscribe_for(&self, user: &UserId) -> Subscription {
+        self.subscribe_inner(Some(user))
+    }
+
+    #[cfg(feature = "multi_org")]
+    pub(crate) fn end_feeds(&self, user: &UserId) {
+        let feeds = self
+            .events
+            .bus
+            .swarms()
+            .get_mut(&self.swarm)
+            .and_then(|swarm| swarm.feeds.remove(user));
+        for feed in feeds
+            .into_iter()
+            .flatten()
+            .filter_map(|feed| feed.upgrade())
+        {
+            feed.send_replace(true);
+        }
+    }
+
+    fn subscribe_inner(&self, #[cfg(feature = "multi_org")] user: Option<&UserId>) -> Subscription {
         let (closed, _) = watch::channel(false);
+        let closed = Arc::new(closed);
         let receiver = {
             let mut swarms = self.events.bus.swarms();
-            match swarms.get_mut(&self.swarm) {
-                Some(swarm) => {
+            let (swarm, receiver) = match swarms.entry(self.swarm.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let swarm = entry.into_mut();
                     swarm.subscriptions += 1;
-                    swarm.sender.subscribe()
+                    let receiver = swarm.sender.subscribe();
+                    (swarm, receiver)
                 }
-                None => {
+                std::collections::hash_map::Entry::Vacant(entry) => {
                     let (sender, receiver) = broadcast::channel(self.events.bus.buffer);
-                    let swarm = Swarm {
+                    let swarm = entry.insert(Swarm {
                         sender,
                         subscriptions: 1,
-                    };
-                    swarms.insert(self.swarm.clone(), swarm);
-                    receiver
+                        #[cfg(feature = "multi_org")]
+                        feeds: HashMap::new(),
+                    });
+                    (swarm, receiver)
                 }
+            };
+            #[cfg(not(feature = "multi_org"))]
+            let _ = swarm;
+            #[cfg(feature = "multi_org")]
+            if let Some(user) = user {
+                swarm
+                    .feeds
+                    .entry(user.clone())
+                    .or_default()
+                    .push(Arc::downgrade(&closed));
             }
+            receiver
         };
         Subscription {
             receiver,
             bus: Arc::downgrade(&self.events.bus),
             swarm: self.swarm.clone(),
             shutdown: self.events.shutdown.clone(),
-            closed: Arc::new(closed),
+            closed,
+            #[cfg(feature = "multi_org")]
+            user: user.cloned(),
         }
     }
 }
@@ -333,12 +384,13 @@ pub(crate) struct Subscription {
     swarm: Arc<str>,
     shutdown: Option<Shutdown>,
     closed: Arc<watch::Sender<bool>>,
+    #[cfg(feature = "multi_org")]
+    user: Option<UserId>,
 }
 
 /// Closes a [`Subscription`]: it then ends, as if nothing more could be
 /// published. Closing twice, or after the subscription is gone, does
-/// nothing. Only tests close a subscription; the rules end theirs by
-/// dropping it.
+/// nothing. Tests use this handle to close an individual subscription.
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct Closer(Arc<watch::Sender<bool>>);
@@ -413,6 +465,16 @@ impl Drop for Subscription {
         let Some(swarm) = swarms.get_mut(&self.swarm) else {
             return;
         };
+        #[cfg(feature = "multi_org")]
+        if let Some(user) = &self.user
+            && let Some(feeds) = swarm.feeds.get_mut(user)
+        {
+            let closed = Arc::downgrade(&self.closed);
+            feeds.retain(|feed| !feed.ptr_eq(&closed));
+            if feeds.is_empty() {
+                swarm.feeds.remove(user);
+            }
+        }
         swarm.subscriptions -= 1;
         if swarm.subscriptions == 0 {
             swarms.remove(&self.swarm);
@@ -642,6 +704,29 @@ mod tests {
         assert_eq!(events.buffers(), 1);
         drop(closed);
         assert_eq!(events.buffers(), 0);
+    }
+
+    #[cfg(feature = "multi_org")]
+    #[test]
+    fn dropping_product_feeds_cleans_up_their_user_entries() {
+        let events = Events::new(Settings::DEFAULT);
+        let swarm = events.in_swarm("sw_a");
+        let alice = UserId::new("user_alice");
+        let bob = UserId::new("user_bob");
+        let first = swarm.subscribe_for(&alice);
+        let second = swarm.subscribe_for(&alice);
+        let other = swarm.subscribe_for(&bob);
+        assert_eq!(events.bus.swarms()["sw_a"].feeds[&alice].len(), 2);
+
+        drop(first);
+        assert_eq!(events.bus.swarms()["sw_a"].feeds[&alice].len(), 1);
+        drop(second);
+        let swarms = events.bus.swarms();
+        let active = &swarms["sw_a"];
+        assert!(!active.feeds.contains_key(&alice));
+        assert_eq!(active.feeds[&bob].len(), 1);
+        drop(swarms);
+        drop(other);
     }
 
     /// A subscription made while the swarm's last other one is being

@@ -58,11 +58,38 @@ impl Api for Rules {
 
     fn reply_announcements<'a>(
         &'a self,
-        _handle: Option<&'a str>,
-        _owner: &'a UserId,
+        handle: Option<&'a str>,
+        owner: &'a UserId,
     ) -> Answer<'a, ReplyAnnouncements> {
-        // No org or user announcement is stored yet.
-        Box::pin(async { Ok(ReplyAnnouncements::default()) })
+        Box::pin(async move {
+            let handle = handle.map(str::to_owned);
+            let owner = owner.clone();
+            self.db()
+                .read(move |store, swarm| {
+                    let org = store.org_of(swarm)?;
+                    let owner = match handle {
+                        Some(handle) => {
+                            store
+                                .avatar_owner(swarm, &handle)?
+                                .ok_or_else(|| RuleError::agent_not_found(&handle))?
+                                .1
+                        }
+                        None => owner,
+                    };
+                    if store.user_org(&owner)?.as_ref() != Some(&org) {
+                        return Err(RuleError::new(Code::NotFound, "no such user"));
+                    }
+                    Ok(ReplyAnnouncements {
+                        org: store
+                            .current_org_announcement(&org)?
+                            .filter(|a| !a.text.is_empty()),
+                        user: store
+                            .current_user_announcement(&owner)?
+                            .filter(|a| !a.text.is_empty()),
+                    })
+                })
+                .await
+        })
     }
 }
 

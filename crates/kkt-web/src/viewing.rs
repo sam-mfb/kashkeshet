@@ -81,6 +81,12 @@ pub(crate) trait Forms: Send + Sync {
     /// The name of the cookie that carries a session ID for this page.
     fn session_cookie_name(&self) -> &str;
 
+    /// A watch that finishes when the session with this ID ends, for
+    /// its open live feed, which closes at once rather than at its
+    /// next notice. `None` on an open page, or when the request
+    /// carried no session, so that feed runs on.
+    fn session_end(&self, session_id: Option<&str>) -> Option<crate::SessionEnd>;
+
     /// Whether this page's session cookie is marked `Secure` by
     /// configuration. Only sign-in by redirect reads it (from its
     /// listener's configured address); the key page works its own out
@@ -131,6 +137,13 @@ pub(crate) struct GateForms<S> {
 impl<S: Held> Forms for GateForms<S> {
     fn session_cookie_name(&self) -> &str {
         &self.session_cookie
+    }
+
+    fn session_end(&self, session_id: Option<&str>) -> Option<crate::SessionEnd> {
+        if !self.sessions.sign_in_required() {
+            return None;
+        }
+        session_id.map(|id| self.sessions.session_end(id))
     }
 
     #[cfg(feature = "multi_org")]

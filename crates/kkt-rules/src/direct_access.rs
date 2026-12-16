@@ -8,6 +8,7 @@
 //! keeps no copy, so a revocation takes effect on the agent's next call.
 
 use super::*;
+use crate::audit::{ChangeAt, ChangeAudit, ChangeBy};
 
 /// The operator's direct access to the agents of one swarm. Needs only the
 /// database, the swarm and a clock, not a running server.
@@ -84,7 +85,9 @@ impl DirectAccess {
     /// such agent. Needs Change.
     pub async fn revoke(&self, operator: &Operator, handle: String) -> Result<Revoked> {
         self.may(operator, Permission::Change, Scope::Swarm)?;
-        let now = clock::to_text(self.clock.now());
+        let audit = ChangeAudit::direct(self.clock.now());
+        let now = audit.at.to_text();
+        let operator = operator.clone();
         self.db
             .write(move |store, swarm| {
                 let agent = store
@@ -94,6 +97,13 @@ impl DirectAccess {
                     Some(at) => Ok(Revoked::Already { at }),
                     None => {
                         store.set_revoked(swarm, &handle, &now)?;
+                        audit.record(
+                            store,
+                            ChangeBy::Operator(&operator),
+                            ChangeAt::Swarm(swarm),
+                            "revoke",
+                            &handle,
+                        )?;
                         Ok(Revoked::Now { at: now })
                     }
                 }

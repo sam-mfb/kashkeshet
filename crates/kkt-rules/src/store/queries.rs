@@ -41,6 +41,14 @@ impl<'a> std::ops::Deref for Writer<'a> {
     }
 }
 
+#[cfg(feature = "multi_org")]
+impl Writer<'_> {
+    /// The same transaction, for a product's part of an atomic change.
+    pub(crate) fn connection(&self) -> &Connection<'_> {
+        self.0
+    }
+}
+
 /// How search excerpts are drawn: matches in `**`, `…` where the text is
 /// cut, a window of 12 words.
 const EXCERPT: Excerpt = Excerpt {
@@ -432,7 +440,7 @@ impl Reader<'_> {
     }
 
     /// The org `swarm` is in, or `None` if there is no such swarm.
-    fn org_in(&self, swarm: &SwarmId) -> StoreResult<Option<OrgId>> {
+    pub(crate) fn org_in(&self, swarm: &SwarmId) -> StoreResult<Option<OrgId>> {
         let select = Select::columns("swarms", &["org"]).filter(eq("id", swarm.as_str()));
         self.first(&select, |r| Ok(OrgId::new(r.get::<String>(0)?)))
     }
@@ -461,6 +469,30 @@ impl Reader<'_> {
     fn agent_id(&self, swarm: &SwarmId, name: &str) -> StoreResult<Option<i64>> {
         let select = Select::columns("agents_v2", &["id"]).filter(self.avatar(swarm, name)?);
         self.first(&select, |r| Ok(r.get(0)?))
+    }
+
+    pub(crate) fn avatar_owner(
+        &self,
+        swarm: &SwarmId,
+        handle: &str,
+    ) -> StoreResult<Option<(i64, UserId)>> {
+        self.avatar_owner_where(self.avatar(swarm, handle)?)
+    }
+
+    #[cfg(feature = "multi_org")]
+    pub(crate) fn visible_avatar_owner(
+        &self,
+        swarm: &SwarmId,
+        handle: &str,
+    ) -> StoreResult<Option<(i64, UserId)>> {
+        self.avatar_owner_where(self.avatar(swarm, handle)?.and(eq("hidden", false)))
+    }
+
+    fn avatar_owner_where(&self, filter: Condition) -> StoreResult<Option<(i64, UserId)>> {
+        let select = Select::columns("agents_v2", &["id", "owner"]).filter(filter);
+        self.first(&select, |row| {
+            Ok((row.get(0)?, UserId::new(row.get::<String>(1)?)))
+        })
     }
 
     /// The ID of the avatar `name`. Fails unless it is in `swarm`.

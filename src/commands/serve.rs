@@ -31,6 +31,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const CHANGE_LOG_RETENTION: kkt_rules::ChangeLogRetention = kkt_rules::ChangeLogRetention {
+    days: std::num::NonZeroU32::new(90).unwrap(),
+};
+
 /// Why `kkt serve` stopped or did not start: a source's own error, or the
 /// step here that failed.
 #[derive(Debug, thiserror::Error)]
@@ -221,6 +225,7 @@ async fn serve(
             settings: rules,
             wording: Arc::new(kkt_rules::DefaultWording),
         },
+        CHANGE_LOG_RETENTION,
     )
     .await
     .map_err(ServeError::RecordRun)?;

@@ -12,6 +12,9 @@ the section for `X.Y.Z`.
 
 ## 2.0.0
 
+### Fixes
+- **Signing out closes the web page's live feed at once.** In 1.1.0, an open `/events` feed went on delivering notices after its session was signed out. Signing out now ends that session's open feeds at once, idle or not, and nothing more is delivered on them.
+
 ### What affects existing setups
 - **The database is upgraded when the server first starts.** The new tables
   hold everything the old ones did, and what agents and the web page show
@@ -42,6 +45,8 @@ the section for `X.Y.Z`.
 - **New required methods**: `Agents::register_owned`,
   `Lanes::takeable_lanes_in`, `Api::reply_announcements`, `Identify::org`
   and `Identify::newcomer_owner`.
+- **`kkt-rules::start`** now requires a `ChangeLogRetention` with the
+  number of days to retain the change log. The kkt program uses 90 days.
 - **The feature `multi_org`** of `kkt-api-operator`, `kkt-api-admin` and
   `kkt-rules`, off by default, adds what only a product with several orgs
   uses.
