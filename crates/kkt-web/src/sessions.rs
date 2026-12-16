@@ -54,24 +54,40 @@ pub struct Sessions<T> {
     /// changes it.
     open_form_token: String,
     live: Mutex<HashMap<[u8; 32], Started<T>>>,
-    /// The hash of each session ended with [`Sessions::end`], for
-    /// watchers ([`Sessions::session_end`]) such as an open live feed,
-    /// which must close at once rather than at its next notice.
+    /// Tells watchers ([`Sessions::session_end`]) that a session has
+    /// ended, such as an open live feed, which must close at once
+    /// rather than at its next notice.
     ended: tokio::sync::broadcast::Sender<[u8; 32]>,
+    /// The hash of every session ended so far: the state a watch
+    /// reads as well as the tells it hears, so a watch made after the
+    /// end, and a tell lost to lag, still see it. Kept for the run,
+    /// like the sessions themselves.
+    ended_so_far: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
 }
 
 /// A watch for one session's end, made by [`Sessions::session_end`].
-/// It finishes when that session is ended (or when the sessions go
-/// away); other sessions' ends do not finish it.
+/// It finishes when that session has ended (or when the sessions go
+/// away); other sessions' ends do not finish it. The end is state,
+/// not only an event: a session that ended before the watch was made,
+/// and an end the watch's tells fell behind on, both finish it.
 pub struct SessionEnd {
     wanted: [u8; 32],
     watch: tokio::sync::broadcast::Receiver<[u8; 32]>,
+    ended_so_far: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
 }
 
 impl SessionEnd {
-    /// Finishes once the watched session ends.
+    /// Finishes once the watched session has ended.
     pub async fn ended(&mut self) {
         loop {
+            if self
+                .ended_so_far
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&self.wanted)
+            {
+                return;
+            }
             match self.watch.recv().await {
                 Ok(ended) if ended == self.wanted => return,
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -104,6 +120,9 @@ impl<T: Held> Sessions<T> {
             access,
             live: Mutex::new(HashMap::new()),
             ended: tokio::sync::broadcast::channel(16).0,
+            ended_so_far: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         }
     }
 
@@ -182,6 +201,10 @@ impl<T: Held> Sessions<T> {
     pub fn end(&self, id: &str) {
         let key = hash(id);
         self.live().remove(&key);
+        self.ended_so_far
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
         let _ = self.ended.send(key);
     }
 
@@ -191,6 +214,7 @@ impl<T: Held> Sessions<T> {
         SessionEnd {
             wanted: hash(id),
             watch: self.ended.subscribe(),
+            ended_so_far: self.ended_so_far.clone(),
         }
     }
 

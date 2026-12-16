@@ -1260,9 +1260,19 @@ async fn events_with_recheck(
     headers: HeaderMap,
     axum::Extension(recheck): axum::Extension<redirect::Recheck>,
 ) -> Response {
+    // The watch for the session's end is taken before any check, and
+    // reads the end as state, so a signing-out during the checks
+    // below is still seen.
+    let end = recheck.session_end();
     let notices = match pages.api.subscribe(&pages.operator).await {
         Ok(notices) => notices,
-        Err(e) => return pages.error(e, &headers),
+        Err(e) => {
+            // Even an error answer is checked before it is sent.
+            if !recheck.passes().await {
+                return (StatusCode::UNAUTHORIZED, "unauthenticated").into_response();
+            }
+            return pages.error(e, &headers);
+        }
     };
     // The feed's first answer is itself checked before it is sent:
     // a subscription made while the viewer still had access delivers
@@ -1271,7 +1281,6 @@ async fn events_with_recheck(
         return (StatusCode::UNAUTHORIZED, "unauthenticated").into_response();
     }
     let log = pages.log.clone();
-    let end = recheck.session_end();
     let stream = futures::stream::unfold(
         (notices, recheck, end),
         |(mut notices, recheck, mut end)| async move {
@@ -1550,16 +1559,20 @@ async fn old_announcement_address() -> Response {
 }
 async fn server_announcement(pages: Pages, headers: HeaderMap) -> Response {
     match pages.api.server_announcement_history(&pages.operator).await {
-        Ok(history) => page(
-            pages.log.as_ref(),
-            ServerAnnouncementPage {
-                current_text: history.first().map_or_else(String::new, |v| v.text.clone()),
-                history,
-                max_chars: pages.api.limits().max_server_announcement_chars,
-                sign_out: pages.sign_out,
-                form_token: pages.form_token(&headers),
-            },
-        ),
+        Ok(history) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Server);
+            page(
+                pages.log.as_ref(),
+                ServerAnnouncementPage {
+                    current_text: history.first().map_or_else(String::new, |v| v.text.clone()),
+                    history,
+                    max_chars: pages.api.limits().max_server_announcement_chars,
+                    sign_out: pages.sign_out,
+                    form_token: pages.form_token(&headers),
+                },
+            )
+        }
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -1577,7 +1590,11 @@ async fn save_server_announcement(
         .save_server_announcement(pages.actor(), form.text)
         .await
     {
-        Ok(_) => HttpRedirect::to(ANNOUNCEMENT_PATH).into_response(),
+        Ok(_) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Server);
+            HttpRedirect::to(ANNOUNCEMENT_PATH).into_response()
+        }
         Err(e) => pages.error(e, &headers),
     }
 }

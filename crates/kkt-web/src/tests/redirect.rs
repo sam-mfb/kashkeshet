@@ -118,7 +118,9 @@ impl RedirectGate for Double {
                 pending: b"kept-state".to_vec(),
             },
             Start::NotOffered => Redirect::NotOffered,
-            Start::Failed => Redirect::Failed(SignInRefused::new("the provider is down")),
+            Start::Failed => Redirect::Failed(SignInRefused::new(
+                "provider refused: code=abc token=synthetic-secret-123",
+            )),
         };
         Box::pin(std::future::ready(redirect))
     }
@@ -399,16 +401,14 @@ async fn a_start_that_fails_or_is_not_offered_shows_an_error_and_no_key_form() {
         assert!(!reply.body.contains("not offered"), "{}", reply.body);
         assert!(!reply.body.contains("name=\"key\""), "no key form");
         assert!(cookie_value(&reply, "pro_session").is_none());
-        // ...and is in the log instead, for the operator.
+        // ...and the log holds only the step and a fixed kind: the
+        // gate's text is in neither place.
+        let logged = format!("{:?}", log.entries());
+        assert!(!logged.contains("synthetic-secret-123"), "{logged}");
+        assert!(!logged.contains("provider refused"), "{logged}");
+        assert!(!logged.contains("not offered"), "{logged}");
         if start == Start::Failed {
-            assert!(
-                log.entries().iter().any(|entry| entry
-                    .fields
-                    .iter()
-                    .any(|(_, value)| value.contains("the provider is down"))),
-                "{:?}",
-                log.entries()
-            );
+            assert!(logged.contains("failed"), "{logged}");
         }
     }
 }
@@ -510,48 +510,37 @@ fn only_a_path_on_the_pages_own_origin_is_kept() {
 
 #[tokio::test]
 async fn an_answer_for_a_demoted_or_different_viewer_is_discarded() {
-    // Demoted to a swarm scope: the server announcement's answer is
-    // discarded, and a swarm page still goes through.
-    let first_sessions = sessions(Access::SignIn);
-    let session = first_sessions.start("alice".to_string());
-    let mut gate = Double::new(Start::ToProvider);
-    gate.after = After::Demote;
-    let site = build_site(
-        Arc::new(gate),
-        first_sessions,
-        config(Duration::from_secs(600)),
-    );
-    let reply = send(&site, get("/announcement", &[("pro_session", &session)])).await;
-    assert_eq!(reply.status, StatusCode::SEE_OTHER);
-    assert_eq!(reply.location.as_deref(), Some(PROVIDER));
-    let history = send(&site, get("/history", &[("pro_session", &session)])).await;
-    assert_eq!(history.status, StatusCode::SEE_OTHER);
-    assert_eq!(history.location.as_deref(), Some(PROVIDER));
-    // The front page is discarded as well: it renders this server
-    // run, so it read at the server's level too.
-    let front = send(&site, get("/", &[("pro_session", &session)])).await;
-    assert_eq!(front.status, StatusCode::SEE_OTHER);
+    // Each protected answer gets its own admission at the server's
+    // scope, so the demotion lands while that answer is pending, not
+    // before the request was admitted.
+    async fn demoted(path: &str) -> Reply {
+        let sessions = sessions(Access::SignIn);
+        let session = sessions.start("alice".to_string());
+        let mut gate = Double::new(Start::ToProvider);
+        gate.after = After::Demote;
+        let site = build_site(Arc::new(gate), sessions, config(Duration::from_secs(600)));
+        send(&site, get(path, &[("pro_session", &session)])).await
+    }
+    for path in ["/announcement", "/history", "/", "/lanes"] {
+        let reply = demoted(path).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(reply.location.as_deref(), Some(PROVIDER), "{path}");
+    }
     // A page that read only its swarm's records still goes through.
-    let page = send(&site, get("/stale-agents", &[("pro_session", &session)])).await;
-    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let reply = demoted("/stale-agents").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
 
     // Another user entirely: even a swarm page is discarded.
-    let other_sessions = sessions(Access::SignIn);
-    let session = other_sessions.start("alice".to_string());
+    let sessions = sessions(Access::SignIn);
+    let session = sessions.start("alice".to_string());
     let mut gate = Double::new(Start::ToProvider);
     gate.after = After::OtherUser;
-    let site = build_site(
-        Arc::new(gate),
-        other_sessions,
-        config(Duration::from_secs(600)),
-    );
+    let site = build_site(Arc::new(gate), sessions, config(Duration::from_secs(600)));
     let reply = send(&site, get("/", &[("pro_session", &session)])).await;
     assert_eq!(reply.status, StatusCode::SEE_OTHER);
     assert_eq!(reply.location.as_deref(), Some(PROVIDER));
 }
 
-/// A feed whose viewer fails the check before its first answer is
-/// refused at once, with no stream.
 #[tokio::test]
 async fn a_feed_whose_first_check_fails_is_refused() {
     let sessions = sessions(Access::SignIn);
@@ -699,6 +688,7 @@ async fn a_post_without_its_form_token_changes_nothing() {
 /// viewer, and the provider is the test's second site.
 struct BrowserGate {
     location: String,
+    finished: std::sync::atomic::AtomicUsize,
 }
 
 impl Gate for BrowserGate {
@@ -731,6 +721,8 @@ impl RedirectGate for BrowserGate {
         _query: &'a str,
         _pending: Vec<u8>,
     ) -> BoxFuture<'a, SignIn<String>> {
+        self.finished
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(std::future::ready(SignIn::Admitted("alice".to_string())))
     }
 }
@@ -781,6 +773,12 @@ fn chromium() -> Option<std::path::PathBuf> {
 async fn the_browser_round_trip_across_two_sites() {
     use axum::routing::get as route_get;
     let Some(browser) = chromium() else {
+        // The required CI step sets KKT_TEST_BROWSER_REQUIRED: there,
+        // and only there, a missing browser is a failure, not a skip.
+        assert!(
+            std::env::var_os("KKT_TEST_BROWSER_REQUIRED").is_none(),
+            "no Chromium found, and this run requires one (set KKT_TEST_CHROMIUM)"
+        );
         eprintln!("no Chromium found (set KKT_TEST_CHROMIUM); browser round trip not run");
         return;
     };
@@ -788,24 +786,41 @@ async fn the_browser_round_trip_across_two_sites() {
         .await
         .expect("page listener");
     let page_addr = page_listener.local_addr().expect("page address");
-    let provider = axum::Router::new().route(
-        "/authorize",
-        route_get(move || async move {
-            axum::response::Redirect::temporary(&format!(
-                "http://{page_addr}/auth/callback?code=ok"
-            ))
-        }),
-    );
+    // The provider is a site of its own: it loads a document, and
+    // the document navigates to the callback, as a real provider's
+    // page sends the browser back. A bare redirect from the provider
+    // would not test the cookie in the same way.
+    let provider = axum::Router::new()
+        .route(
+            "/authorize",
+            route_get(move || async move {
+                axum::response::Html(format!(
+                    "<!doctype html><title>Provider</title>                 <p>signing you in</p>                 <script>location.replace('http://page.test:{}/auth/callback?code=ok')</script>",
+                    page_addr.port()
+                ))
+            }),
+        )
+        .route(
+            "/go",
+            route_get(move || async move {
+                axum::response::Html(format!(
+                    "<!doctype html><title>Provider</title>                 <p>back to the page</p>                 <script>location.replace('http://page.test:{}/history')</script>",
+                    page_addr.port()
+                ))
+            }),
+        );
     let provider_listener = tokio::net::TcpListener::bind("127.0.0.2:0")
         .await
         .expect("provider listener");
     let provider_addr = provider_listener.local_addr().expect("provider address");
+    let gate = Arc::new(BrowserGate {
+        location: format!("http://provider.test:{}/authorize", provider_addr.port()),
+        finished: std::sync::atomic::AtomicUsize::new(0),
+    });
     let site = router_with_redirect(
         preview() as Arc<dyn OperatorApi>,
-        AllowedHosts::new(&[]).expect("loopback hosts"),
-        Arc::new(BrowserGate {
-            location: format!("http://{provider_addr}/authorize"),
-        }),
+        AllowedHosts::new(&["page.test".to_string()]).expect("the page\u{2019}s host"),
+        gate.clone(),
         sessions(Access::SignIn),
         Arc::new(kkt_log::testing::CapturedLog::default()),
         Settings::DEFAULT,
@@ -821,7 +836,12 @@ async fn the_browser_round_trip_across_two_sites() {
             .expect("provider server");
     });
 
-    let profile = std::env::temp_dir().join(format!("kkt-web-browser-test-{}", std::process::id()));
+    // Scratch lives under target/, as the repo's tests keep it: the
+    // system temp dir may be read-only where tests run.
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("../../target"));
+    let profile = target.join(format!("tmp/kkt-web-browser-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&profile);
     std::fs::create_dir_all(&profile).expect("a browser profile");
     let output = tokio::process::Command::new(&browser)
@@ -830,22 +850,748 @@ async fn the_browser_round_trip_across_two_sites() {
             "--disable-gpu",
             "--no-sandbox",
             "--dump-dom",
+            "--host-resolver-rules=MAP page.test 127.0.0.1, MAP provider.test 127.0.0.2",
             &format!("--user-data-dir={}", profile.display()),
-            &format!("http://{page_addr}/history"),
+            &format!("http://page.test:{}/history", page_addr.port()),
         ])
         .output()
         .await
         .expect("Chromium runs");
-    page_server.abort();
-    provider_server.abort();
-    let _ = std::fs::remove_dir_all(&profile);
+    let dom = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        gate.finished.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the callback completed once"
+    );
+    assert!(
+        dom.contains("Upgrade history"),
+        "the browser ends on the authenticated history, not in a sign-in loop: {dom}"
+    );
+    assert!(
+        !dom.contains("Provider"),
+        "the browser ends on the authenticated history, not in a sign-in loop: {dom}"
+    );
+    // A second visit, initiated from the provider's site: the session
+    // cookie must be carried on that cross-site top-level request
+    // too. A `Strict` cookie is withheld there, and the visit falls
+    // back into sign-in; `Lax` is sent, as it must be.
+    let output = tokio::process::Command::new(&browser)
+        .args([
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--dump-dom",
+            "--host-resolver-rules=MAP page.test 127.0.0.1, MAP provider.test 127.0.0.2",
+            &format!("--user-data-dir={}", profile.display()),
+            &format!("http://provider.test:{}/go", provider_addr.port()),
+        ])
+        .output()
+        .await
+        .expect("Chromium runs again");
     let dom = String::from_utf8_lossy(&output.stdout);
     assert!(
-        dom.contains("Kashkeshet"),
-        "the browser ends on the page, not in a sign-in loop: {dom}"
+        dom.contains("Upgrade history"),
+        "the session cookie is carried on a cross-site visit: {dom}"
+    );
+    assert_eq!(
+        gate.finished.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no second sign-in was needed"
     );
     assert!(
         !dom.contains("ERR_TOO_MANY_REDIRECTS"),
-        "the browser ends on the page, not in a sign-in loop: {dom}"
+        "the browser ends on the authenticated history, not in a sign-in loop: {dom}"
     );
+    page_server.abort();
+    provider_server.abort();
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// With `secure` configured, the pending cookie is cleared with the
+/// `Secure` it was set with, so the browser deletes it.
+#[tokio::test]
+async fn a_cleared_pending_cookie_keeps_its_secure_mark() {
+    let mut sign_in = config(Duration::from_secs(600));
+    sign_in.secure = true;
+    let site = build_site(
+        Arc::new(Double::new(Start::ToProvider)),
+        sessions(Access::SignIn),
+        sign_in,
+    );
+    let start = send(&site, get("/", &[])).await;
+    let pending = cookie_value(&start, "pro_pending").expect("a pending ID");
+    let set = start
+        .cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("pro_pending="))
+        .expect("a pending cookie");
+    assert!(set.contains("Secure"), "{set}");
+    let back = send(
+        &site,
+        get("/auth/callback?code=ok", &[("pro_pending", pending)]),
+    )
+    .await;
+    let cleared = back
+        .cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("pro_pending="))
+        .expect("the pending cookie is cleared");
+    assert!(cleared.contains("Secure"), "{cleared}");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+}
+
+/// Every write route refuses a `POST` without its form token and
+/// changes nothing; the reads change nothing either, which is what
+/// makes the session cookie's `Lax` safe.
+#[tokio::test]
+async fn every_write_needs_its_token_and_reads_change_nothing() {
+    let sources = preview();
+    let sessions = sessions(Access::SignIn);
+    let session = sessions.start("alice".to_string());
+    let site = router_with_redirect(
+        sources.clone() as Arc<dyn OperatorApi>,
+        AllowedHosts::new(&[]).expect("loopback hosts"),
+        Arc::new(Double::new(Start::ToProvider)),
+        sessions,
+        Arc::new(kkt_log::testing::CapturedLog::default()),
+        Settings::DEFAULT,
+        config(Duration::from_secs(600)),
+    )
+    .expect("sign-in sessions");
+    let operator = kkt_api_sim::preview_viewer().operator;
+    let api = sources.in_swarm_operator(SwarmId::new(PREVIEW_SWARM));
+    let before = api
+        .overview(
+            &operator,
+            crate::WEB_ACTIVITY_WINDOW,
+            crate::WEB_ACTIVITY_BUCKET,
+        )
+        .await
+        .expect("overview");
+    let channel = before
+        .channels
+        .first()
+        .map(|activity| activity.info.id.clone())
+        .expect("a channel in the preview world");
+    let agent = before
+        .agents
+        .first()
+        .map(|activity| activity.info.handle.clone())
+        .expect("an agent in the preview world");
+    let lane = api
+        .lanes(&operator)
+        .await
+        .ok()
+        .and_then(|lanes| lanes.first().map(|lane| lane.name.clone()));
+
+    // Every write route, without a form token.
+    let mut writes = vec![
+        "/channels/create".to_string(),
+        format!("/channels/{channel}/purpose"),
+        format!("/channels/{channel}/visibility"),
+        format!("/channels/{channel}/members/add"),
+        format!("/channels/{channel}/members/remove"),
+        format!("/channels/{channel}/owner"),
+        format!("/channels/{channel}/hide"),
+        format!("/agents/{agent}/hide"),
+        format!("/agents/{agent}/recovery-code"),
+        "/stale-agents/hide".to_string(),
+        "/announcement".to_string(),
+        "/lanes".to_string(),
+        "/logout".to_string(),
+    ];
+    if let Some(lane) = &lane {
+        writes.push(format!("/lanes/{lane}"));
+        writes.push(format!("/lanes/{lane}/retire"));
+    }
+    // Fields enough for each route's form to parse; the token is
+    // the empty one no page issued.
+    let form = "name=x&open=1&text=t&description=d&purpose=p&handle=amber-falcon&owner=amber-falcon&chosen=&hours=24"
+        .to_string();
+    for path in &writes {
+        let reply = send(
+            &site,
+            post(path, &[("pro_session", &session)], form.clone()),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    // The reads, with the session: none of them changes the world.
+    for path in [
+        "/",
+        "/history",
+        "/announcement",
+        "/lanes",
+        "/stale-agents",
+        &format!("/channels/{channel}"),
+        &format!("/agents/{agent}"),
+    ] {
+        let reply = send(&site, get(path, &[("pro_session", &session)])).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
+    }
+    let after = api
+        .overview(
+            &operator,
+            crate::WEB_ACTIVITY_WINDOW,
+            crate::WEB_ACTIVITY_BUCKET,
+        )
+        .await
+        .expect("overview");
+    let ids = |overview: &kkt_api_operator::Overview| {
+        overview
+            .channels
+            .iter()
+            .map(|activity| activity.info.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&after), ids(&before), "no channel was made or hidden");
+    assert_eq!(
+        after.agents.len(),
+        before.agents.len(),
+        "no agent was hidden"
+    );
+}
+
+/// The preview, with a subscription that always fails: for the feed's
+/// error answer, which is checked before it is sent like any other.
+struct NoSubscribe {
+    inner: Arc<Preview>,
+}
+
+impl kkt_api_agent::Api for NoSubscribe {
+    fn in_swarm(&self, swarm: SwarmId) -> Arc<dyn kkt_api_agent::Api> {
+        self.inner.in_swarm(swarm)
+    }
+    fn limits(&self) -> kkt_api_agent::Limits {
+        self.inner.limits()
+    }
+    fn current_server_announcement(
+        &self,
+    ) -> kkt_api_agent::Answer<'_, Option<kkt_api_agent::ServerAnnouncement>> {
+        self.inner.current_server_announcement()
+    }
+    fn reply_announcements<'a>(
+        &'a self,
+        handle: Option<&'a str>,
+        owner: &'a kkt_api_agent::UserId,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::ReplyAnnouncements> {
+        self.inner.reply_announcements(handle, owner)
+    }
+}
+
+impl kkt_api_agent::Agents for NoSubscribe {
+    fn authenticate<'a>(
+        &'a self,
+        token: Option<&'a str>,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::Agent> {
+        self.inner.authenticate(token)
+    }
+    fn register_with_client(
+        &self,
+        client: Option<kkt_api_agent::ClientInfo>,
+        proposed: Option<String>,
+        lane: Option<String>,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::Registration> {
+        self.inner.register_with_client(client, proposed, lane)
+    }
+    fn register_owned(
+        &self,
+        owner: kkt_api_agent::UserId,
+        client: Option<kkt_api_agent::ClientInfo>,
+        proposed: Option<String>,
+        lane: Option<String>,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::Registration> {
+        self.inner.register_owned(owner, client, proposed, lane)
+    }
+    fn reclaim_with_client(
+        &self,
+        handle: String,
+        recovery_code: String,
+        client: Option<kkt_api_agent::ClientInfo>,
+        lane: Option<String>,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::Reclaimed> {
+        self.inner
+            .reclaim_with_client(handle, recovery_code, client, lane)
+    }
+    fn unregister<'a>(&'a self, me: &'a kkt_api_agent::Agent) -> kkt_api_agent::Answer<'a, ()> {
+        self.inner.unregister(me)
+    }
+    fn set_description<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        text: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::AgentInfo> {
+        self.inner.set_description(me, text)
+    }
+    fn list_agents<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        query: Option<String>,
+        lane: Option<String>,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::Page<kkt_api_agent::AgentInfo>> {
+        self.inner.list_agents(me, query, lane, limit, cursor)
+    }
+}
+
+impl kkt_api_agent::Channels for NoSubscribe {
+    fn create_channel<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        new: NewChannel,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::ChannelInfo> {
+        self.inner.create_channel(me, new)
+    }
+    fn list_channels<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        q: kkt_api_agent::ChannelQuery,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::Page<kkt_api_agent::ChannelInfo>> {
+        self.inner.list_channels(me, q)
+    }
+    fn join_channel<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        channel_id: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::ChannelInfo> {
+        self.inner.join_channel(me, channel_id)
+    }
+    fn leave_channel<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        channel_id: String,
+    ) -> kkt_api_agent::Answer<'a, ()> {
+        self.inner.leave_channel(me, channel_id)
+    }
+    fn add_to_channel<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        channel_id: String,
+        agents: Vec<String>,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::Members> {
+        self.inner.add_to_channel(me, channel_id, agents)
+    }
+    fn remove_from_channel<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        channel_id: String,
+        agent: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::Members> {
+        self.inner.remove_from_channel(me, channel_id, agent)
+    }
+    fn transfer_owner<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        channel_id: String,
+        agent: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::ChannelInfo> {
+        self.inner.transfer_owner(me, channel_id, agent)
+    }
+    fn set_purpose(
+        &self,
+        actor: Actor,
+        channel_id: String,
+        purpose: String,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::ChannelInfo> {
+        self.inner.set_purpose(actor, channel_id, purpose)
+    }
+    fn set_note<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        channel_id: String,
+        text: String,
+    ) -> kkt_api_agent::Answer<'a, ()> {
+        self.inner.set_note(me, channel_id, text)
+    }
+    fn get_note<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        channel_id: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::ChannelNote> {
+        self.inner.get_note(me, channel_id)
+    }
+    fn hide_channel<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        channel_id: String,
+    ) -> kkt_api_agent::Answer<'a, ()> {
+        self.inner.hide_channel(me, channel_id)
+    }
+    fn list_members<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        channel_id: String,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::Members> {
+        self.inner.list_members(me, channel_id, limit, cursor)
+    }
+}
+
+impl kkt_api_agent::Messages for NoSubscribe {
+    fn send<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        channel_id: String,
+        body: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::Message> {
+        self.inner.send(me, channel_id, body)
+    }
+    fn read<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        q: kkt_api_agent::ReadQuery,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::MessagePage> {
+        self.inner.read(me, q)
+    }
+    fn get_message<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        id: i64,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::Message> {
+        self.inner.get_message(me, id)
+    }
+    fn search<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        q: kkt_api_agent::SearchQuery,
+    ) -> kkt_api_agent::Answer<'a, Vec<kkt_api_agent::SearchHit>> {
+        self.inner.search(me, q)
+    }
+    fn activity<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        after_id: i64,
+    ) -> kkt_api_agent::Answer<'a, Vec<kkt_api_agent::ActivityRow>> {
+        self.inner.activity(me, after_id)
+    }
+    fn wait_for_messages<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        q: kkt_api_agent::WaitQuery,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::WaitResult> {
+        self.inner.wait_for_messages(me, q)
+    }
+}
+
+impl kkt_api_agent::Memory for NoSubscribe {
+    fn remember<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        name: String,
+        text: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::MemorySaved> {
+        self.inner.remember(me, name, text)
+    }
+    fn recall<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        name: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::MemoryEntry> {
+        self.inner.recall(me, name)
+    }
+    fn forget<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        name: String,
+    ) -> kkt_api_agent::Answer<'a, ()> {
+        self.inner.forget(me, name)
+    }
+    fn list_memories<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::MemoryList> {
+        self.inner.list_memories(me, limit, cursor)
+    }
+}
+
+impl kkt_api_agent::Lanes for NoSubscribe {
+    fn held_lane<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+    ) -> kkt_api_agent::Answer<'a, Option<kkt_api_agent::HeldLane>> {
+        self.inner.held_lane(me)
+    }
+    fn take_lane<'a>(
+        &'a self,
+        me: &'a kkt_api_agent::Agent,
+        lane: Option<String>,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::LaneTaking> {
+        self.inner.take_lane(me, lane)
+    }
+    fn takeable_lanes_page(
+        &self,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::Page<kkt_api_agent::Lane>> {
+        self.inner.takeable_lanes_page(limit, cursor)
+    }
+    fn takeable_lanes_in(
+        &self,
+        org: kkt_api_agent::OrgId,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::Page<kkt_api_agent::Lane>> {
+        self.inner.takeable_lanes_in(org, limit, cursor)
+    }
+}
+
+impl kkt_api_operator::Views for NoSubscribe {
+    fn overview<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+        window: Duration,
+        bucket: Duration,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_operator::Overview> {
+        self.inner.overview(operator, window, bucket)
+    }
+    fn hidden_channels<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+        window: Duration,
+        bucket: Duration,
+    ) -> kkt_api_agent::Answer<'a, Vec<kkt_api_operator::ChannelActivity>> {
+        self.inner.hidden_channels(operator, window, bucket)
+    }
+    fn channel_view<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+        id: String,
+        before_id: Option<i64>,
+        page_messages: usize,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_operator::ChannelView> {
+        self.inner
+            .channel_view(operator, id, before_id, page_messages)
+    }
+    fn agent_view<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+        handle: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::AgentView> {
+        self.inner.agent_view(operator, handle)
+    }
+    fn subscribe<'a>(
+        &'a self,
+        _operator: &'a kkt_api_agent::Operator,
+    ) -> kkt_api_agent::Answer<'a, Box<dyn kkt_api_operator::Notices>> {
+        Box::pin(std::future::ready(Err(kkt_api_agent::RuleError::new(
+            kkt_api_agent::Code::Internal,
+            "no subscription in this test",
+        ))))
+    }
+}
+
+impl kkt_api_operator::Changes for NoSubscribe {
+    fn create_channel_as_operator(
+        &self,
+        actor: Actor,
+        new: NewChannel,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::ChannelInfo> {
+        self.inner.create_channel_as_operator(actor, new)
+    }
+    fn change_channel(
+        &self,
+        actor: Actor,
+        channel_id: String,
+        change: kkt_api_operator::ChannelChange,
+    ) -> kkt_api_agent::Answer<'_, ()> {
+        self.inner.change_channel(actor, channel_id, change)
+    }
+    fn hide_agent(&self, actor: Actor, handle: String) -> kkt_api_agent::Answer<'_, ()> {
+        self.inner.hide_agent(actor, handle)
+    }
+    fn stale_agents<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+        idle: Duration,
+    ) -> kkt_api_agent::Answer<'a, Vec<kkt_api_operator::StaleAgent>> {
+        self.inner.stale_agents(operator, idle)
+    }
+    fn hide_stale_agents(
+        &self,
+        actor: Actor,
+        idle: Duration,
+        chosen: Vec<String>,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_operator::StaleHidden> {
+        self.inner.hide_stale_agents(actor, idle, chosen)
+    }
+    fn new_recovery_code<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+        handle: String,
+    ) -> kkt_api_agent::Answer<'a, String> {
+        self.inner.new_recovery_code(operator, handle)
+    }
+}
+
+impl kkt_api_operator::Lanes for NoSubscribe {
+    fn lanes<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+    ) -> kkt_api_agent::Answer<'a, Vec<kkt_api_agent::Lane>> {
+        self.inner.lanes(operator)
+    }
+    fn lanes_page<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::Page<kkt_api_agent::Lane>> {
+        self.inner.lanes_page(operator, limit, cursor)
+    }
+    fn lane<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+        name: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_agent::Lane> {
+        self.inner.lane(operator, name)
+    }
+    fn lane_history<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+        name: String,
+    ) -> kkt_api_agent::Answer<'a, kkt_api_operator::LaneHistory> {
+        self.inner.lane_history(operator, name)
+    }
+    fn save_lane(
+        &self,
+        actor: Actor,
+        save: kkt_api_operator::LaneSave,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::Lane> {
+        self.inner.save_lane(actor, save)
+    }
+    fn create_lane(
+        &self,
+        actor: Actor,
+        save: kkt_api_operator::LaneSave,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::Lane> {
+        self.inner.create_lane(actor, save)
+    }
+    fn update_lane(
+        &self,
+        actor: Actor,
+        save: kkt_api_operator::LaneSave,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::Lane> {
+        self.inner.update_lane(actor, save)
+    }
+    fn retire_lane(
+        &self,
+        actor: Actor,
+        name: String,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::Lane> {
+        self.inner.retire_lane(actor, name)
+    }
+}
+
+impl kkt_api_operator::Server for NoSubscribe {
+    fn server_announcement_history<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+    ) -> kkt_api_agent::Answer<'a, Vec<kkt_api_agent::ServerAnnouncement>> {
+        self.inner.server_announcement_history(operator)
+    }
+    fn save_server_announcement(
+        &self,
+        actor: Actor,
+        text: String,
+    ) -> kkt_api_agent::Answer<'_, kkt_api_agent::ServerAnnouncement> {
+        self.inner.save_server_announcement(actor, text)
+    }
+    fn server_runs<'a>(
+        &'a self,
+        operator: &'a kkt_api_agent::Operator,
+    ) -> kkt_api_agent::Answer<'a, Vec<kkt_api_operator::ServerRunInfo>> {
+        self.inner.server_runs(operator)
+    }
+}
+
+impl OperatorApi for NoSubscribe {
+    fn in_swarm_operator(&self, _swarm: SwarmId) -> Arc<dyn OperatorApi> {
+        // The failing subscription is in every swarm; the preview
+        // serves each swarm from the same world keeper.
+        Arc::new(NoSubscribe {
+            inner: self.inner.clone(),
+        })
+    }
+}
+
+/// A feed whose subscription fails is still checked before its error
+/// answer is sent: with the viewer's access gone, the refusal is
+/// `401`, not the subscription's error page.
+#[tokio::test]
+async fn a_failed_subscription_is_checked_before_its_error_is_sent() {
+    let sessions = sessions(Access::SignIn);
+    let session = sessions.start("alice".to_string());
+    let mut gate = Double::new(Start::ToProvider);
+    gate.after = After::Gone;
+    let site = router_with_redirect(
+        Arc::new(NoSubscribe { inner: preview() }) as Arc<dyn OperatorApi>,
+        AllowedHosts::new(&[]).expect("loopback hosts"),
+        Arc::new(gate),
+        sessions,
+        Arc::new(kkt_log::testing::CapturedLog::default()),
+        Settings::DEFAULT,
+        config(Duration::from_secs(600)),
+    )
+    .expect("sign-in sessions");
+    let reply = send(&site, get("/events", &[("pro_session", &session)])).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.body);
+}
+
+/// A watch made after its session ended finishes at once: the end is
+/// state a watch reads, not only an event it might miss.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "real time only bounds how long the test waits for a watch that should already be finished"
+)]
+async fn a_watch_made_after_the_end_sees_it() {
+    let sessions = sessions(Access::SignIn);
+    let id = sessions.start("alice".to_string());
+    sessions.end(&id);
+    let mut watch = sessions.session_end(&id);
+    tokio::time::timeout(Duration::from_secs(5), watch.ended())
+        .await
+        .expect("the end is already state");
+}
+
+/// A feed whose session ends behind a flood of other ends — more
+/// than the tells hold — still closes: lag cannot hide the end.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the live feed has no clock; real time only bounds how long the test waits for it to close"
+)]
+async fn a_lagged_feed_still_closes_when_its_session_ends() {
+    let sessions = sessions(Access::SignIn);
+    let session = sessions.start("alice".to_string());
+    let site = build_site(
+        Arc::new(Double::new(Start::ToProvider)),
+        sessions.clone(),
+        config(Duration::from_secs(600)),
+    );
+    let feed = {
+        let site = site.clone();
+        let session = session.clone();
+        tokio::spawn(async move { send(&site, get("/events", &[("pro_session", &session)])).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // End the feed's own session, then flood the tells past their
+    // buffer with other sessions' ends, so its own end is pushed out
+    // of what the watch can hear.
+    sessions.end(&session);
+    for _ in 0..40 {
+        let other = sessions.start("someone".to_string());
+        sessions.end(&other);
+    }
+    let reply = tokio::time::timeout(Duration::from_secs(10), feed)
+        .await
+        .expect("the feed closes despite the lag")
+        .expect("the feed task");
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(!reply.body.contains("event:"), "{}", reply.body);
 }

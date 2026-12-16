@@ -39,6 +39,12 @@ pub enum Redirect {
 /// A gate that signs a viewer in by redirect and callback. The page
 /// holds the round trip; the gate owns what the trip means: where the
 /// viewer goes, what is kept meanwhile, and who the callback admits.
+///
+/// When a sign-in fails, the page tells the browser one fixed
+/// sentence and logs only which step failed and a fixed kind of
+/// failure. It never logs the gate's text, which can hold a query, a
+/// code or a token: a gate that wants its detail in a log logs it
+/// itself, from inside these calls.
 pub trait RedirectGate: Gate {
     /// Where to send a viewer who must sign in, and what to keep until
     /// they return to the callback.
@@ -247,13 +253,15 @@ pub(crate) fn return_path(uri: &axum::http::Uri, callback_path: &str) -> String 
 pub(crate) const SIGN_IN_FAILED: &str =
     "Signing in did not work. Please go back to the page you wanted and try again.";
 
-/// Records why a sign-in failed, for the operator to find.
-fn log_failure(log: &Arc<dyn Log>, reason: &str) {
+/// Records that a sign-in failed: which step, and a fixed kind. The
+/// gate's own text is never logged — it can hold a query, a code or a
+/// token — so the product's gate logs its own detail.
+fn log_failure(log: &Arc<dyn Log>, step: &'static str, kind: &'static str) {
     log.record(
         Level::Error,
         module_path!(),
         format_args!("sign-in by redirect failed"),
-        &[Field::display("reason", &reason)],
+        &[Field::display("step", &step), Field::display("kind", &kind)],
     );
 }
 
@@ -287,11 +295,11 @@ pub(crate) async fn begin_redirect<S: Held>(
                 .into_response()
         }
         Redirect::NotOffered => {
-            log_failure(&site.log, "sign-in by redirect is not offered");
+            log_failure(&site.log, "start", "not_offered");
             redirect_error(&site.log, StatusCode::INTERNAL_SERVER_ERROR, SIGN_IN_FAILED)
         }
-        Redirect::Failed(reason) => {
-            log_failure(&site.log, &reason.to_string());
+        Redirect::Failed(_reason) => {
+            log_failure(&site.log, "start", "failed");
             redirect_error(&site.log, StatusCode::INTERNAL_SERVER_ERROR, SIGN_IN_FAILED)
         }
     }
@@ -344,10 +352,13 @@ fn clear_session_cookie(name: &str, secure: bool) -> String {
     format!("{name}=; Path=/; HttpOnly; SameSite=Lax;{secure} Max-Age=0")
 }
 
-/// Clears the pending cookie.
+/// Clears the pending cookie, with the `Secure` it was set with: a
+/// cookie set `Secure` (or under a `__Host-` or `__Secure-` name) is
+/// only deleted by a clearing cookie that matches it.
 fn clear_pending_cookie(sign_in: &RedirectSignIn) -> String {
+    let secure = if sign_in.secure { " Secure;" } else { "" };
     format!(
-        "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+        "{}=; Path=/; HttpOnly; SameSite=Lax;{secure} Max-Age=0",
         sign_in.pending_cookie
     )
 }
@@ -394,7 +405,6 @@ pub(crate) async fn admit_redirect<S: Held>(
                 site.sessions.clone(),
                 session_id.clone(),
                 viewer,
-                page_level(request.uri().path()),
                 required,
             );
             request.extensions_mut().insert(recheck.clone());
@@ -418,27 +428,10 @@ pub(crate) async fn admit_redirect<S: Held>(
     }
 }
 
-/// The level of a page, which a recheck's scope must cover: the
-/// lanes are the org's, the server announcement is the server's, and
-/// every other page, the live feed included, is its swarm's. This is
-/// the page's part of the levels the application's operations are
-/// checked at; a page that shows another level's record (the front
-/// page shows this run) is gated by that record's own rule as well.
-pub(crate) fn page_level(path: &str) -> kkt_api_agent::Scope {
-    use kkt_api_agent::Scope;
-    if path == crate::ANNOUNCEMENT_PATH {
-        Scope::Server
-    } else if path == crate::lanes::LANES_PATH || path.starts_with("/lanes/") {
-        Scope::Org
-    } else {
-        Scope::Swarm
-    }
-}
-
 /// The recheck for the viewer a request began with: the same session,
 /// asked again, must admit the same viewer — the same swarm, the same
-/// user — who may still `Read` at the level of the page the answer
-/// belongs to. A viewer admitted in another swarm, as another user,
+/// user — who may still `Read` at the highest level the answer
+/// read at, recorded where it was read. A viewer admitted in another swarm, as another user,
 /// or with a scope that no longer covers the page, fails it, however
 /// much access they still hold elsewhere.
 pub(crate) fn recheck_for<S: Held>(
@@ -446,7 +439,6 @@ pub(crate) fn recheck_for<S: Held>(
     sessions: Arc<Sessions<S>>,
     session_id: Option<String>,
     expected: Viewer,
-    level: kkt_api_agent::Scope,
     required: RequiredLevel,
 ) -> Recheck {
     let watch_sessions = sessions.clone();
@@ -472,7 +464,7 @@ pub(crate) fn recheck_for<S: Held>(
                             && viewer.operator.user() == expected.operator.user()
                             && viewer
                                 .operator
-                                .may_at(kkt_api_agent::Permission::Read, level.max(required.get()))
+                                .may_at(kkt_api_agent::Permission::Read, required.get())
                                 .is_ok()
                     }
                     Admit::No(_) | Admit::Refused(_) => false,
@@ -526,8 +518,8 @@ pub(crate) async fn callback<S: Held>(
             }
             response
         }
-        SignIn::Refused(reason) => {
-            log_failure(&site.log, &reason.to_string());
+        SignIn::Refused(_reason) => {
+            log_failure(&site.log, "callback", "refused");
             let mut response = redirect_error(&site.log, StatusCode::UNAUTHORIZED, SIGN_IN_FAILED);
             response.headers_mut().append(
                 header::SET_COOKIE,

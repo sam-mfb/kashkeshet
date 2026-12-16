@@ -122,6 +122,27 @@ jobs:
           chmod 555 target/no-tmp
           TMPDIR="$PWD/target/no-tmp" cargo test --workspace --locked --lib --bins --tests
 
+      # The sign-in-by-redirect browser test, required on Linux: the
+      # workspace run above does not turn multi_org on, so this runs it
+      # on its own, with a real Chromium. A missing browser or a
+      # missing test fails the step; the test never skips here. Its
+      # scratch stays under target/, like every test's.
+      - name: Browser sign-in test
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            echo "this step requires a Chromium on the runner" >&2
+            exit 1
+          fi
+          export KKT_TEST_CHROMIUM="$(command -v google-chrome || command -v chromium)"
+          KKT_TEST_BROWSER_REQUIRED=1 cargo test -p kkt-web --locked \
+            --features multi_org --lib \
+            tests::redirect::the_browser_round_trip_across_two_sites \
+            -- --exact --nocapture 2>&1 | tee target/browser-sign-in-test.log
+          grep -q "1 passed" target/browser-sign-in-test.log
+
       # The HTTP-only end-to-end tests again, against each program run as a
       # process of its own: `kkt serve` and the second program, kkt-keymode,
       # which assembles key mode from the same crates (tests/common).
