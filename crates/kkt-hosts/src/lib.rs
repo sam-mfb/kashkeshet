@@ -197,6 +197,18 @@ pub fn public_address(setting: &'static str, text: &str) -> Result<PublicAddress
              (such as kkt.example or [::1]:8443), not {text:?}"
         )));
     };
+    // A host of nothing but digits and dots is an IPv4 address or it is
+    // nothing: a URL's host parser reads it as one, and refuses it when
+    // its numbers are out of range, so this check does the same. The
+    // `Host` header's parser keeps accepting such text, as it always
+    // has; only a public address must be a host a URL can name.
+    let is_numeric = host.name.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    if is_numeric && host.name.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(refused(format!(
+            "must be a host name or IP address with an optional port \
+             (such as kkt.example or [::1]:8443), not {text:?}"
+        )));
+    }
     if scheme == "http" && !is_loopback_host(&host.name) {
         return Err(refused(format!(
             "must be an https address, not {text:?}: plain http is \
@@ -530,6 +542,21 @@ mod tests {
                 .expect_err("a public address is only an origin");
             assert_eq!(err.name, "mcp_public_address", "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_numeric_public_host_must_be_an_ipv4_address() {
+        for bad in ["https://999.999.999.999", "https://999.999.999.999:8443"] {
+            let err = public_address("mcp_public_address", bad)
+                .expect_err("a numeric host that is no IPv4 address");
+            assert_eq!(err.name, "mcp_public_address", "{bad:?}");
+        }
+        let valid = public_address("mcp_public_address", "https://192.0.2.1:8443")
+            .expect("an IPv4 public address");
+        assert_eq!(valid.url("/mcp"), "https://192.0.2.1:8443/mcp");
+        // The `Host` header's own check is unchanged: it still takes
+        // the numeric text as a host name, as it did before.
+        assert!(hosts(&["999.999.999.999"]).allows("999.999.999.999"));
     }
 
     #[test]

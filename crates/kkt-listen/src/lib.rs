@@ -153,19 +153,22 @@ mod tests {
         assert!(TcpStream::connect(address).await.is_err());
     }
 
-    /// The body of a plain `GET path` to `address`.
-    async fn body(address: SocketAddr, path: &str) -> String {
+    /// The body of a plain `GET path` to `address`, and the address of
+    /// the client socket that asked: the peer the server must have seen.
+    async fn body_and_peer(address: SocketAddr, path: &str) -> (String, SocketAddr) {
         let mut stream = TcpStream::connect(address).await.expect("connect");
+        let peer = stream.local_addr().expect("client address");
         let request =
             format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await.expect("write");
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.expect("read");
         let response = String::from_utf8_lossy(&response);
-        response
+        let body = response
             .split_once("\r\n\r\n")
             .map(|(_, body)| body.to_string())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (body, peer)
     }
 
     #[tokio::test]
@@ -189,10 +192,15 @@ mod tests {
             async move { stopped.await.expect("the test sends stop") },
             |e| panic!("could not set TCP_NODELAY: {e}"),
         ));
-        let peer = body(address, "/peer").await;
-        assert!(peer.starts_with("127.0.0.1:"), "{peer}");
-        let via_info = body(address, "/connect-info").await;
-        assert!(via_info.starts_with("127.0.0.1:"), "{via_info}");
+        // Each extractor names the whole peer, port included: the
+        // address of the client socket that made this connection, not
+        // the listener's own address.
+        for path in ["/peer", "/connect-info"] {
+            let (body, peer) = body_and_peer(address, path).await;
+            let seen: SocketAddr = body.parse().expect("the peer as an address");
+            assert_eq!(seen, peer, "{path}");
+            assert_ne!(seen, address, "{path}");
+        }
         stop.send(()).expect("stop");
         served.await.expect("join").expect("served");
     }
