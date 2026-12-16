@@ -883,6 +883,23 @@ fn broken_copies() -> Vec<(&'static str, Copy, &'static str)> {
             "\"hidden\"",
         ),
         (
+            "agents",
+            |c| copy_agents(c).and_then(|()| set(c, "agents_v2", "token_hash", Value::Null)),
+            "\"token_hash\"",
+        ),
+        (
+            // One avatar's alone, the others' as they were.
+            "agents",
+            |c| {
+                copy_agents(c)?;
+                let one = Condition::Eq(col("id"), 2.into());
+                let blanked = Update::new("agents_v2", one).set("token_hash", Vec::<u8>::new());
+                assert_eq!(c.update(&blanked)?, 1);
+                Ok(())
+            },
+            "\"token_hash\"",
+        ),
+        (
             "channels",
             |c| copy_channels(c).and_then(|()| set(c, "channels_v2", "owner", 1)),
             "owner",

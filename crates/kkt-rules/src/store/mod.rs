@@ -41,7 +41,7 @@ mod reads;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use schema::{BY_ORG, CORE, legacy, plan, schema};
+pub use schema::{CORE, MESSAGES_BY_ORG, legacy, plan, schema};
 
 use crate::ServerRunInfo;
 use kkt_api_agent::{ActivityRow, Message, OrgId, SearchHit, ServerAnnouncement, SwarmId, UserId};
@@ -203,7 +203,8 @@ pub struct AgentClient {
 #[derive(Clone, Debug)]
 pub struct NewAgentRecord {
     pub name: String,
-    pub token_hash: Vec<u8>,
+    /// `None` for an avatar with no token, which none finds.
+    pub token_hash: Option<Vec<u8>>,
     pub recovery_hash: Option<Vec<u8>>,
     pub created_at: String,
     pub last_seen: Option<String>,

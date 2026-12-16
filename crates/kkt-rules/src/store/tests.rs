@@ -3,6 +3,7 @@
 //! and reopening are the program's tests (`tests/database_files.rs`).
 
 use super::*;
+use kkt_db::{Condition, Select, Sort, Value, col, through};
 
 /// A fresh database in memory, with the core's tables.
 fn memory() -> Db {
@@ -38,7 +39,7 @@ async fn world(messages: &[(&'static str, &'static str, &'static str)]) -> Db {
                 &UserId::main(),
                 &NewAgentRecord {
                     name: name.into(),
-                    token_hash: name.as_bytes().to_vec(),
+                    token_hash: Some(name.as_bytes().to_vec()),
                     recovery_hash: None,
                     created_at: T.into(),
                     last_seen: None,
@@ -294,6 +295,189 @@ async fn newer_messages_cover_only_my_channels_and_the_ones_listed() {
     // `b` is not in the closed channel, so message 2 is not theirs to see.
     let (messages, _) = newer("b", None).await;
     assert_eq!(messages.iter().map(|m| m.id).collect::<Vec<_>>(), [3]);
+}
+
+/// Listed channels are asked about one at a time. That must answer exactly
+/// as the one question over them all does: the same messages in the same
+/// order, cut at the same place, and the same count, whatever the list
+/// repeats or may not see.
+#[tokio::test]
+async fn listed_channels_answer_as_one_question_over_them_all_would() {
+    const CHANNELS: u64 = 8;
+    // The same numbers every time: a multiplicative generator.
+    let mut state: u64 = 20_261_023;
+    let mut draw = move |below: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) % below
+    };
+    let db = world(&[]).await;
+    let sent: Vec<u64> = (0..400).map(|_| draw(CHANNELS)).collect();
+    db.write(move |w| {
+        let home = SwarmId::main();
+        for i in 0..CHANNELS {
+            let id = format!("ch_{i}");
+            w.insert_channel(&home, &open_channel(&id, "a"))?;
+            // `a` is in all but the last two.
+            if i < CHANNELS - 2 {
+                w.add_member(&home, &id, "a", T)?;
+            }
+        }
+        for i in sent {
+            w.insert_message(&home, &message(&format!("ch_{i}"), "b"))?;
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .expect("channels and messages");
+
+    for _ in 0..300 {
+        // Up to twelve of eight channels and one there is not, so most
+        // lists repeat some.
+        let listed: Vec<String> = (0..=draw(12))
+            .map(|_| format!("ch_{}", draw(CHANNELS + 1)))
+            .collect();
+        let after_id = draw(420) as i64;
+        let n = draw(30) as usize;
+        db.read(move |r| {
+            let home = SwarmId::main();
+            let one_question = |members_only: bool| {
+                let mut all = vec![
+                    Condition::Gt(col("number"), after_id.into()),
+                    Condition::Eq(col("swarm"), home.as_str().into()),
+                    Condition::OneOf(col("channel_id"), listed.iter().map(Value::from).collect()),
+                ];
+                if members_only {
+                    let mine = Select::columns("memberships_v2", &["channel_id"])
+                        .filter(Condition::Eq(through("agent_id", "name"), "a".into()));
+                    all.push(Condition::In(col("channel_id"), Box::new(mine)));
+                }
+                let select = Select::columns("messages_v2", &["number", "channel_id"])
+                    .filter(Condition::All(all))
+                    .order(Sort::asc(col("number")));
+                r.0.select(&select)?
+                    .iter()
+                    .map(|row| Ok((row.get(0)?, row.get(1)?)))
+                    .collect::<StoreResult<Vec<(i64, String)>>>()
+            };
+            let seen = |messages: Vec<Message>| -> Vec<(i64, String)> {
+                messages.into_iter().map(|m| (m.id, m.channel_id)).collect()
+            };
+            let about = format!("{listed:?} after {after_id}, {n}");
+
+            let expected = one_question(true)?;
+            let filter = NewerFilter {
+                scope: joined("a"),
+                after_id,
+                channel_ids: Some(listed.clone()),
+            };
+            assert_eq!(
+                r.count_newer_messages(&filter)?,
+                expected.len() as i64,
+                "{about}"
+            );
+            let cut: Vec<_> = expected.into_iter().take(n).collect();
+            assert_eq!(seen(r.newer_messages(&filter, n)?), cut, "{about}");
+
+            let expected = one_question(false)?;
+            let count = r.count_any_newer_messages(&home, after_id, Some(&listed))?;
+            assert_eq!(count, expected.len() as i64, "{about}");
+            let cut: Vec<_> = expected.into_iter().take(n).collect();
+            let found = r.any_newer_messages(&home, after_id, Some(&listed), n)?;
+            assert_eq!(seen(found), cut, "{about}");
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .expect("the same answers");
+    }
+}
+
+/// A page from many backlogged channels reads the bodies on that page and no
+/// others, however many channels are listed.
+#[tokio::test]
+async fn a_page_from_many_channels_reads_only_its_own_bodies() {
+    const CHANNELS: usize = 30;
+    const PAGE: usize = 10;
+    const BODY: usize = 1000;
+    let place = kkt_db::testing::FastPlace::new().expect("an in-memory database");
+    let backend = place.open_plans(&[plan()]).expect("the core's tables");
+    let counted = kkt_db::testing::FaultyBackend::new(backend);
+    let db = Db::new(std::sync::Arc::new(counted.clone()));
+    let ids: Vec<String> = (0..CHANNELS).map(|i| format!("ch_{i}")).collect();
+    let made = ids.clone();
+    db.write(move |w| {
+        let home = SwarmId::main();
+        w.insert_server_run(&run("1.0.0"))?;
+        w.insert_agent(&home, &UserId::main(), &avatar("a", ""))?;
+        for id in &made {
+            w.insert_channel(&home, &open_channel(id, "a"))?;
+            w.add_member(&home, id, "a", T)?;
+        }
+        for _ in 0..PAGE {
+            for id in &made {
+                let long = NewMessageRecord {
+                    body: "x".repeat(BODY),
+                    ..message(id, "a")
+                };
+                w.insert_message(&home, &long)?;
+            }
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .expect("a backlog in every channel");
+
+    for admin in [false, true] {
+        let before = counted.text_given();
+        let ids = ids.clone();
+        let page = db
+            .read(move |r| {
+                if admin {
+                    return r.any_newer_messages(&SwarmId::main(), 0, Some(&ids), PAGE);
+                }
+                let filter = NewerFilter {
+                    scope: joined("a"),
+                    after_id: 0,
+                    channel_ids: Some(ids),
+                };
+                r.newer_messages(&filter, PAGE)
+            })
+            .await
+            .expect("a page");
+        assert_eq!(page.len(), PAGE);
+        let given = counted.text_given() - before;
+        assert!(given >= (PAGE * BODY) as u64, "{given}");
+        assert!(
+            given < (2 * PAGE * BODY) as u64,
+            "{given} bytes for the page"
+        );
+    }
+}
+
+/// Several avatars last seen in the same second are in the order they
+/// registered, whatever their names or tokens.
+#[tokio::test]
+async fn avatars_last_seen_together_are_in_the_order_they_registered() {
+    let db = memory();
+    let names = ["mole", "wren", "ant", "toad", "bee"];
+    db.write(move |w| {
+        w.insert_server_run(&run("1.0.0"))?;
+        for (i, name) in names.iter().enumerate() {
+            let agent = avatar(name, &format!("{}", 9 - i));
+            w.insert_agent(&SwarmId::main(), &UserId::main(), &agent)?;
+        }
+        w.set_last_seen(&SwarmId::main(), "toad", "2026-10-24T00:00:00Z")?;
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .expect("avatars");
+    let order = db
+        .read(|r| r.agents_by_last_seen(&SwarmId::main()))
+        .await
+        .expect("avatars");
+    let order: Vec<_> = order.into_iter().map(|agent| agent.name).collect();
+    assert_eq!(order, ["toad", "mole", "wren", "ant", "bee"]);
 }
 
 #[tokio::test]
@@ -570,7 +754,7 @@ async fn a_taken_name_is_found_whatever_its_case() {
             &UserId::main(),
             &NewAgentRecord {
                 name: "Mixed-Case".into(),
-                token_hash: vec![21],
+                token_hash: Some(vec![21]),
                 recovery_hash: None,
                 created_at: T.into(),
                 last_seen: None,
@@ -603,7 +787,7 @@ async fn recovery_lookup_requires_both_name_and_hash_and_token_replacement_is_lo
             &UserId::main(),
             &NewAgentRecord {
                 name: "recoverable".into(),
-                token_hash: vec![11],
+                token_hash: Some(vec![11]),
                 recovery_hash: Some(vec![42]),
                 created_at: T.into(),
                 last_seen: None,
@@ -889,7 +1073,7 @@ async fn two_orgs() -> Db {
 fn avatar(name: &str, tag: &str) -> NewAgentRecord {
     NewAgentRecord {
         name: name.into(),
-        token_hash: format!("{name} of {tag}").into_bytes(),
+        token_hash: Some(format!("{name} of {tag}").into_bytes()),
         recovery_hash: None,
         created_at: T.into(),
         last_seen: None,
@@ -989,6 +1173,45 @@ async fn nothing_is_tied_to_another_org() {
         .await
         .expect("what is left");
     assert_eq!(left, (vec!["a".into(), "b".into()], 0, false, false, 0));
+}
+
+/// Any number of avatars may have no token, and no token finds one: not the
+/// empty text, nor its hash, nor the hash of the avatar's own name.
+#[tokio::test]
+async fn an_avatar_with_no_token_is_found_by_none() {
+    let db = world(&[]).await;
+    db.write(|w| {
+        for name in ["silent", "mute"] {
+            let agent = NewAgentRecord {
+                token_hash: None,
+                ..avatar(name, "")
+            };
+            w.insert_agent(&SwarmId::main(), &UserId::main(), &agent)?;
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .expect("two avatars with no token");
+    let found = db
+        .read(|r| {
+            let home = SwarmId::main();
+            let hash = crate::auth::hash_token;
+            assert!(r.agent(&home, "silent")?.is_some());
+            for tried in [vec![], vec![0], hash(""), hash("silent"), hash("null")] {
+                if let Some(agent) = r.agent_by_token_hash(&home, &tried)? {
+                    return Ok(Some(agent.name));
+                }
+                if let Some(agent) = r.agent_by_recovery_hash(&home, "silent", &tried)? {
+                    return Ok(Some(agent.name));
+                }
+            }
+            // One that has a token is still found by it.
+            assert!(r.agent_by_token_hash(&home, b"a")?.is_some());
+            Ok::<_, StoreError>(None)
+        })
+        .await
+        .expect("lookups");
+    assert_eq!(found, None);
 }
 
 /// A handle is one avatar's in an org, whichever of its swarms that is in,
