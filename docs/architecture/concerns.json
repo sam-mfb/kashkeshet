@@ -124,9 +124,14 @@
    "concern": "Which host names the server answers to, and which addresses it may listen on.",
    "kind": "logic"
   },
+  "kkt-records": {
+   "layer": "core",
+   "concern": "The records every level of kkt's operations shares, as a contract: agents, channels, messages, memory, lanes and announcements, the queries, who acts, the swarm, and the errors.",
+   "kind": "contract"
+  },
   "kkt-api-agent": {
    "layer": "core",
-   "concern": "What a registered agent may do, as a contract: `Api`, with its areas (agents, channels, messages, memory and lanes) and their limits, and the records and errors every level shares.",
+   "concern": "What a registered agent may do, as a contract: `Api`, with its areas (agents, channels, messages, memory and lanes) and their limits.",
    "kind": "contract"
   },
   "kkt-api-operator": {

@@ -3,11 +3,13 @@
 //! It is slow on purpose: every change works on a copy of the whole
 //! database, which replaces it only if the change keeps every constraint.
 
+use super::{CheckedPlace, Faults};
 use crate::search::{Found, Indexer, Reindex, Terms, Words};
 use crate::{
-    Assign, Backend, BackendConnection, Column, Condition, Constraint, ConstraintKind, Count,
-    DbError, Delete, Done, Evolve, Field, Group, Insert, Operand, OrderBy, Related, Row, Schema,
-    Select, Set, Sort, Step, Table, Update, Value, Work,
+    Assign, Backend, BackendConnection, CheckedMigration, CheckedStep, Column, Condition,
+    Constraint, ConstraintKind, Count, DbError, Delete, Done, Evolve, EvolveChecked, Field, Group,
+    Insert, Operand, OrderBy, Plan, Related, Row, Schema, Select, Set, Sort, Step, Table, Update,
+    Upgrade, Value, Work,
 };
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -37,6 +39,7 @@ struct Data {
 /// program does on restart, finds what was written there.
 #[derive(Clone, Default)]
 pub struct MemoryPlace {
+    drop_faults: Faults,
     state: Arc<Mutex<State>>,
 }
 
@@ -48,6 +51,14 @@ impl MemoryPlace {
     /// Brings the database here up to date with `sets` and opens it.
     pub fn open(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
         self.migrate(sets)?;
+        Ok(Arc::new(MemoryBackend {
+            state: self.state.clone(),
+        }))
+    }
+
+    /// Brings the database up to date with plans and opens it.
+    pub fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        self.migrate_plans(plans)?;
         Ok(Arc::new(MemoryBackend {
             state: self.state.clone(),
         }))
@@ -85,56 +96,170 @@ impl Evolve for MemoryPlace {
             ));
         }
         for step in steps {
-            let mut schema = state.schema.clone();
-            step.apply_to(&mut schema)?;
-            match step {
-                Step::AddTable(table) => {
-                    state.data.insert(table.name, Data::default());
-                }
-                Step::AddColumn { table, column } => {
-                    let fill = column.default.clone().unwrap_or(Value::Null);
-                    if let Some(data) = state.data.get_mut(table) {
-                        for row in &mut data.rows {
-                            row.push(fill.clone());
-                        }
-                    }
-                }
-                Step::AddSearch { table, column } => {
-                    let at = position(schema.require(table)?, column)?;
-                    if let Some(data) = state.data.get_mut(table) {
-                        let indexer = Indexer::new();
-                        data.words = data
-                            .rows
-                            .iter()
-                            .map(|row| match &row[at] {
-                                Value::Text(text) => Some(indexer.words(text)),
-                                _ => None,
-                            })
-                            .collect();
-                    }
-                }
-                Step::AddIndex { .. } | Step::AddConstraint { .. } | Step::Fill { .. } => {}
-            }
-            state.schema = schema;
-            if let Step::Fill { run, .. } = step {
-                let schema = state.schema.clone();
-                let connection = MemoryConnection {
-                    state: RefCell::new(state),
-                    write: true,
-                };
-                run(&connection.connection(&schema))?;
-                state = connection.state.into_inner();
-            }
-            check_all(&state)?;
+            apply_step(&mut state, step)?;
         }
-        if &state.schema != after {
+        if !state.schema.same_definition(after) {
             return Err(DbError::Backend(
                 "the migration's steps do not add up to its schema".into(),
             ));
         }
+        state.schema = after.clone();
         state.versions.insert(set, version);
         *guard = state;
         Ok(())
+    }
+}
+
+impl State {
+    fn run(
+        &mut self,
+        write: bool,
+        run: impl FnOnce(&crate::Connection) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let schema = self.schema.clone();
+        let connection = MemoryConnection {
+            state: RefCell::new(std::mem::take(self)),
+            write,
+        };
+        run(&connection.connection(&schema))?;
+        *self = connection.state.into_inner();
+        Ok(())
+    }
+
+    fn last_key(&self, table: &str) -> Result<i64, DbError> {
+        self.data
+            .get(table)
+            .map(|data| data.last_key)
+            .ok_or_else(|| DbError::Backend(format!("the key counter for {table} is missing")))
+    }
+}
+
+fn apply_step(state: &mut State, step: &Step) -> Result<(), DbError> {
+    let mut schema = state.schema.clone();
+    step.apply_to(&mut schema)?;
+    match step {
+        Step::AddTable(table) => {
+            state.data.insert(table.name, Data::default());
+        }
+        Step::AddColumn { table, column } => {
+            let fill = column.default.clone().unwrap_or(Value::Null);
+            if let Some(data) = state.data.get_mut(table) {
+                for row in &mut data.rows {
+                    row.push(fill.clone());
+                }
+            }
+        }
+        Step::AddSearch { table, column } => {
+            let at = position(schema.require(table)?, column)?;
+            if let Some(data) = state.data.get_mut(table) {
+                let indexer = Indexer::new();
+                data.words = data
+                    .rows
+                    .iter()
+                    .map(|row| match &row[at] {
+                        Value::Text(text) => Some(indexer.words(text)),
+                        _ => None,
+                    })
+                    .collect();
+            }
+        }
+        Step::AddIndex { .. } | Step::AddConstraint { .. } | Step::Fill { .. } => {}
+    }
+    state.schema = schema;
+    if let Step::Fill { run, .. } = step {
+        state.run(true, run)?;
+    }
+    check_all(state)
+}
+
+impl EvolveChecked for MemoryPlace {
+    fn apply_checked(
+        &self,
+        set: &'static str,
+        version: u32,
+        before: &Schema,
+        after: &Schema,
+        migration: &CheckedMigration,
+    ) -> Result<(), DbError> {
+        let replacement = migration.prepare(before)?;
+        if !replacement.after().same_definition(after) {
+            return Err(DbError::Schema(
+                "the declared replacement disagrees with the final schema".into(),
+            ));
+        }
+        let mut guard = self.lock()?;
+        if &guard.schema != before
+            || guard.versions.get(set).copied().unwrap_or(0).checked_add(1) != Some(version)
+        {
+            return Err(DbError::Schema(
+                "the checked migration no longer matches the database".into(),
+            ));
+        }
+        let mut state = guard.clone();
+        for step in &migration.steps {
+            apply_step(&mut state, step)?;
+        }
+        state.schema = replacement.during().clone();
+        check_all(&state)?;
+
+        let mut counters = Vec::new();
+        for pair in &migration.pairs {
+            let counter = if pair.carry_key {
+                state.last_key(pair.old)?
+            } else {
+                0
+            };
+            state.schema = replacement.copy_schema(pair, counter);
+            state.run(true, pair.copy)?;
+            counters.push(counter);
+        }
+        state.schema = replacement.during().clone();
+        for (pair, &counter) in migration.pairs.iter().zip(&counters) {
+            if pair.carry_key {
+                let Some(new) = state.data.get_mut(pair.new) else {
+                    return Err(DbError::Backend(format!(
+                        "the key counter for {} is missing",
+                        pair.new
+                    )));
+                };
+                new.last_key = new.last_key.max(counter);
+                if state.last_key(pair.new)? != counter || state.last_key(pair.old)? != counter {
+                    return Err(super::counter_not_carried(pair));
+                }
+            }
+        }
+        for (pair, counter) in migration.pairs.iter().zip(counters) {
+            state.run(false, |connection| {
+                replacement.check(pair, connection, counter)
+            })?;
+        }
+        for table in replacement.drops() {
+            self.drop_faults.dropping(table)?;
+            state.data.remove(table);
+        }
+        state.schema = after.clone();
+        state.versions.insert(set, version);
+        *guard = state;
+        Ok(())
+    }
+
+    fn pending_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        super::pending_plans(self, plans)
+    }
+
+    fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        super::migrate_plans(self, plans)
+    }
+}
+
+impl CheckedPlace for MemoryPlace {
+    fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        MemoryPlace::open_plans(self, plans)
+    }
+
+    fn fail_next_drop(&self, table: &'static str) -> DbError {
+        self.drop_faults.schedule(table);
+        super::drop_failure(table)
     }
 }
 
@@ -589,6 +714,64 @@ fn check_all(state: &State) -> Result<(), DbError> {
                 }
             }
         }
+        for step in state.schema.checked_steps(table.name) {
+            match step {
+                CheckedStep::AddUnique { columns, .. } => {
+                    let positions: Vec<_> = columns
+                        .iter()
+                        .map(|c| position(table, c))
+                        .collect::<Result<_, _>>()?;
+                    let mut seen = std::collections::HashSet::new();
+                    for row in rows {
+                        let key: Vec<_> = positions.iter().map(|&i| &row[i]).collect();
+                        if key.iter().all(|v| !v.is_null()) && !seen.insert(key) {
+                            return Err(refused(table, None, ConstraintKind::Unique));
+                        }
+                    }
+                }
+                CheckedStep::AddMatching {
+                    reference, columns, ..
+                } => {
+                    check_matching(&view, table, rows, reference, columns)?;
+                }
+                CheckedStep::AddSearch { .. } => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_matching(
+    view: &View,
+    table: &Table,
+    rows: &[Vec<Value>],
+    reference: &str,
+    columns: &[(&str, &str)],
+) -> Result<(), DbError> {
+    let link = position(table, reference)?;
+    let target = table.columns[link]
+        .references
+        .as_ref()
+        .ok_or_else(|| DbError::Schema(format!("{}.{reference} is not a reference", table.name)))?;
+    let other = view.table(target.table)?;
+    let target_key = position(other, target.column)?;
+    let pairs: Vec<_> = columns
+        .iter()
+        .map(|(local, remote)| Ok((position(table, local)?, position(other, remote)?)))
+        .collect::<Result<_, DbError>>()?;
+    for row in rows {
+        if row[link].is_null() || target.except.as_ref() == Some(&row[link]) {
+            continue;
+        }
+        let matching = view.rows(target.table).iter().any(|other| {
+            other[target_key] == row[link]
+                && pairs
+                    .iter()
+                    .all(|&(local, remote)| row[local] == other[remote])
+        });
+        if !matching {
+            return Err(refused(table, Some(reference), ConstraintKind::Reference));
+        }
     }
     Ok(())
 }
@@ -636,7 +819,16 @@ impl MemoryConnection {
         existing: Existing,
         index: &Reindex,
     ) -> Result<(bool, Option<i64>), DbError> {
-        self.state.borrow().schema.check_insert(insert)?;
+        let explicit_key = {
+            let state = self.state.borrow();
+            match existing {
+                Existing::Refuse => state.schema.check_new_row(insert)?,
+                _ => {
+                    state.schema.check_insert(insert)?;
+                    None
+                }
+            }
+        };
         self.change(|state| {
             let table = state.schema.require(insert.table)?.clone();
             let mut row = Vec::new();
@@ -682,10 +874,33 @@ impl MemoryConnection {
             }
             let key = match table.key() {
                 Some(key) => {
-                    data.last_key += 1;
-                    let i = position(&table, key.name)?;
-                    row[i] = Value::Int(data.last_key);
-                    Some(data.last_key)
+                    let assigned = match explicit_key {
+                        Some(assigned) => assigned,
+                        None => data.last_key.checked_add(1).ok_or_else(|| {
+                            DbError::Backend(format!(
+                                "{} has exhausted its increasing key",
+                                table.name
+                            ))
+                        })?,
+                    };
+                    if let Some(explicit_key) = explicit_key {
+                        let i = position(&table, key.name)?;
+                        if data
+                            .rows
+                            .iter()
+                            .any(|row| row[i] == Value::Int(explicit_key))
+                        {
+                            let (column, kind) = if table.primary_key == [key.name] {
+                                (None, ConstraintKind::PrimaryKey)
+                            } else {
+                                (Some(key.name), ConstraintKind::Unique)
+                            };
+                            return Err(refused(&table, column, kind));
+                        }
+                    }
+                    data.last_key = data.last_key.max(assigned);
+                    row[position(&table, key.name)?] = Value::Int(assigned);
+                    Some(assigned)
                 }
                 None => None,
             };

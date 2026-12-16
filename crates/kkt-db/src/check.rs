@@ -207,14 +207,28 @@ pub(crate) fn group(schema: &Schema, group: &Group) -> Result<(), DbError> {
     condition(schema, table, &group.filter)
 }
 
-fn values(table: &Table, values: &[(&'static str, Value)]) -> Result<(), DbError> {
+fn values(
+    table: &Table,
+    values: &[(&'static str, Value)],
+    copy_limit: Option<i64>,
+) -> Result<Option<i64>, DbError> {
+    let mut explicit_key = None;
     for (i, (name, value)) in values.iter().enumerate() {
         if values[..i].iter().any(|(n, _)| n == name) {
             return fail(format!("{}.{name} is given twice", table.name));
         }
         let column = table.require(name)?;
         if column.ty == ColumnType::Key {
-            return fail(format!("{}.{name} is assigned by the database", table.name));
+            let Some(limit) = copy_limit else {
+                return fail(format!("{}.{name} is assigned by the database", table.name));
+            };
+            let Value::Int(key) = value else {
+                return fail(format!("{}.{name} needs an integer key", table.name));
+            };
+            if *key <= 0 || *key > limit {
+                return fail(format!("{}.{name} must be in 1..={limit}", table.name));
+            }
+            explicit_key = Some(*key);
         }
         if !column.ty.admits(value) {
             return fail(format!(
@@ -225,11 +239,11 @@ fn values(table: &Table, values: &[(&'static str, Value)]) -> Result<(), DbError
             ));
         }
     }
-    Ok(())
+    Ok(explicit_key)
 }
 
 pub(crate) fn insert(schema: &Schema, insert: &Insert) -> Result<(), DbError> {
-    values(schema.require(insert.table)?, &insert.values)
+    values(schema.require(insert.table)?, &insert.values, None).map(drop)
 }
 
 pub(crate) fn update(schema: &Schema, update: &Update) -> Result<(), DbError> {
@@ -241,7 +255,7 @@ pub(crate) fn update(schema: &Schema, update: &Update) -> Result<(), DbError> {
             Assign::To(v) | Assign::IfNull(v) => (*name, v.clone()),
         })
         .collect();
-    values(table, &set)?;
+    values(table, &set, None)?;
     condition(schema, table, &update.filter)
 }
 
@@ -296,6 +310,17 @@ impl Schema {
     /// Checks an insert: its table, and each value against its column.
     pub fn check_insert(&self, insert: &Insert) -> Result<(), DbError> {
         self::insert(self, insert)
+    }
+
+    /// Validates an insert and returns its explicit key, when a replacement
+    /// copy is authorized to supply one. For save or insert-unless-present,
+    /// use `check_insert`.
+    pub fn check_new_row(&self, insert: &Insert) -> Result<Option<i64>, DbError> {
+        values(
+            self.require(insert.table)?,
+            &insert.values,
+            self.copy_limit(insert.table),
+        )
     }
 
     /// Checks an update: its table, filter and assignments.

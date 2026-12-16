@@ -9,4 +9,5 @@ publish = false
 
 [dependencies]
 kkt-api-agent = { path = "../kkt-api-agent" }
+kkt-records = { path = "../kkt-records" }
 serde.workspace = true
