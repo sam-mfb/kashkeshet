@@ -43,6 +43,10 @@ struct Grant {
     agent_in: SwarmId,
     /// The avatar its agent is, by its token, whatever token a call gives.
     agent_is: Option<String>,
+    /// The only token a call may give, refused without a lookup if another.
+    only_token: Option<String>,
+    /// Whether the caller's org can be told.
+    org_known: bool,
     user: UserId,
     /// The swarms its operator may act in, the first for a call that names
     /// none.
@@ -69,6 +73,8 @@ impl Access {
                 good: true,
                 agent_in: main(),
                 agent_is: None,
+                only_token: None,
+                org_known: true,
                 user: UserId::main(),
                 operates: vec![main(), other()],
                 permissions: vec![Permission::Read, Permission::Change],
@@ -131,6 +137,12 @@ impl Identify for Access {
         Box::pin(async move {
             let grant = self.ask("avatar", principal)?;
             let swarm = grant.agent_in;
+            if grant.only_token.is_some() && grant.only_token.as_deref() != token {
+                return Err(RuleError::new(
+                    Code::Unauthenticated,
+                    "this token is not your avatar's",
+                ));
+            }
             let token = grant.agent_is.as_deref().or(token);
             let actor = tokens.authenticate(swarm.clone(), token).await?;
             Ok(Identified { swarm, actor })
@@ -142,7 +154,13 @@ impl Identify for Access {
     }
 
     fn org<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, OrgId> {
-        Box::pin(async move { self.ask("org", principal).map(|_| OrgId::main()) })
+        Box::pin(async move {
+            if self.ask("org", principal)?.org_known {
+                Ok(OrgId::main())
+            } else {
+                Err(RuleError::new(Code::Internal, "the database is away"))
+            }
+        })
     }
 
     fn newcomer_owner<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, UserId> {
@@ -1109,6 +1127,138 @@ async fn a_message_sent_after_access_ended_is_not_given_to_a_wait() {
     };
     let (reply, ()) = tokio::join!(product.agent("wait_for_messages", wait), late);
     reply.challenged(AGENT_METADATA);
+}
+
+/// Gives the avatar `was` a new token, so that its old one is no good.
+async fn reclaimed(product: &Product, was: &kkt_api_agent::Registration) {
+    let (handle, code) = (was.handle.clone(), was.recovery_code.clone());
+    product
+        .rules
+        .reclaim(handle, code)
+        .await
+        .expect("reclaimed");
+}
+
+/// As a product does whose credential names the avatar itself.
+#[tokio::test]
+async fn a_token_refused_without_a_lookup_is_a_tool_error_too() {
+    let product = Product::new().await;
+    let (token, channel) = product.seeded(main(), "apples").await;
+    let read = json!({ "channel_id": channel, "token": token });
+    let mine_is = |only: &str| {
+        let only = Some(only.to_string());
+        product.access.change(|grant| grant.only_token = only);
+    };
+    mine_is("act_mine");
+    let reply = product.agent("read", read.clone()).await;
+    assert_eq!(reply.challenge, None);
+    reply.refused("unauthenticated");
+
+    // And at the check before the result is sent.
+    mine_is(&token);
+    product
+        .access
+        .change_after_next(|grant| grant.only_token = Some("act_mine".into()));
+    let reply = product.agent("read", read).await;
+    assert_eq!(reply.challenge, None);
+    assert!(!reply.refused("unauthenticated").contains("apples"));
+}
+
+#[tokio::test]
+async fn a_credential_that_cannot_be_checked_is_not_challenged_and_the_log_says_so() {
+    let product = Product::new().await;
+    product.access.change(|grant| grant.org_known = false);
+    let wrong = json!({ "token": "act_none" });
+    let reply = product.agent("whoami", wrong).await;
+    assert_eq!(reply.challenge, None);
+    assert!(
+        reply
+            .refused("unauthenticated")
+            .contains("missing or unknown token")
+    );
+    let logged = format!("{:?}", product.log.entries());
+    assert!(
+        logged.contains("could not check the credential"),
+        "{logged}"
+    );
+    assert!(logged.contains("the database is away"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_wait_whose_token_is_reclaimed_ends_with_a_tool_error() {
+    let product = Product::new().await;
+    let rules = product.rules.clone();
+    let (sends, channel) = product.seeded(main(), "apples").await;
+    let sender = rules.authenticate(Some(&sends)).await.expect("itself");
+    let me = rules.register().await.expect("an avatar");
+    let waiter = rules.authenticate(Some(&me.token)).await.expect("itself");
+    Channels::join_channel(&rules, &waiter, channel.clone())
+        .await
+        .expect("joined");
+    let wait = json!({ "token": me.token, "after_id": 1, "timeout_s": 5 });
+    let late = async {
+        while product.access.asked.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        reclaimed(&product, &me).await;
+        Messages::send(&rules, &sender, channel, "secret".into())
+            .await
+            .expect("sent");
+    };
+    let (reply, ()) = tokio::join!(product.agent("wait_for_messages", wait), late);
+    assert_eq!(reply.challenge, None);
+    assert!(!reply.refused("unauthenticated").contains("secret"));
+}
+
+/// Signing in again would not mend the `token` a call gives, so a wrong one
+/// is the tool's own error, at the start and at the check before the result
+/// is sent. With a credential that is not good, it is still a challenge.
+#[tokio::test]
+async fn a_wrong_avatar_token_is_a_tool_error_only_under_a_good_credential() {
+    let product = Product::new().await;
+    let (token, channel) = product.seeded(main(), "apples").await;
+    let (elsewhere, _) = product.seeded(other(), "pears").await;
+    let before = product.rules.register().await.expect("an avatar");
+    reclaimed(&product, &before).await;
+    let read = |token: Value| json!({ "channel_id": channel, "token": token });
+    let mut said = Vec::new();
+    for wrong in [
+        json!(null),
+        json!("act_none"),
+        json!(elsewhere),
+        json!(before.token),
+    ] {
+        let reply = product.agent("read", read(wrong.clone())).await;
+        assert_eq!(reply.challenge, None);
+        said.push(reply.refused("unauthenticated"));
+
+        product.access.change(|grant| grant.good = false);
+        let reply = product.agent("read", read(wrong)).await;
+        reply.challenged(AGENT_METADATA);
+        product.access.change(|grant| grant.good = true);
+    }
+    // In kkt's own words, which tell one kind from another no more than kkt
+    // does.
+    assert!(said[0].contains("missing or unknown token"), "{}", said[0]);
+    assert!(said.iter().all(|one| *one == said[0]), "{said:?}");
+
+    product.access.change(|grant| grant.good = false);
+    let reply = product.agent("read", read(json!(token))).await;
+    reply.challenged(AGENT_METADATA);
+    product.access.change(|grant| grant.good = true);
+
+    let reclaim = json!({ "handle": "no-one", "recovery_code": "no-code" });
+    let reply = product.agent("reclaim", reclaim).await;
+    assert_eq!(reply.challenge, None);
+    reply.refused("unauthenticated");
+
+    // The token is good when the call starts, and not when it ends.
+    product
+        .access
+        .change_after_next(|grant| grant.agent_is = Some("act_none".into()));
+    let reply = product.agent("read", read(json!(token))).await;
+    assert_eq!(reply.challenge, None);
+    assert!(!reply.refused("unauthenticated").contains("apples"));
 }
 
 /// The credential stays good and in the same swarm, but acts for another
