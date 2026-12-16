@@ -223,6 +223,10 @@ fn probes() -> Probes {
     Probes {
         agents: AGENTS.iter().map(|a| a.to_string()).collect(),
         channels: CHANNELS.iter().map(|c| c.to_string()).collect(),
+        general_channel: "ch_general".into(),
+        closed_channel: "ch_closed".into(),
+        hidden_channel: "ch_hidden".into(),
+        search_window: ("2026-10-01T00:00:00Z".into(), "2026-11-01T00:00:00Z".into()),
         message_ids: MESSAGE_IDS.to_vec(),
         tokens: owned(&TOKENS),
         recovery: owned(&RECOVERY),

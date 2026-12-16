@@ -2,12 +2,15 @@
 //! (`v1_1_0.sqlite`), and what every store read, MCP call and live notice
 //! answers on it.
 //!
-//! `v1_1_0.sqlite` holds three server runs of kkt 1.1.0, active, revoked,
-//! unregistered and hidden avatars, open, closed, empty, ownerless and
-//! hidden channels, server announcements and lanes from both the web page
-//! and an admin key, imported lanes with and without a commit, memory
-//! entries, messages across ID gaps, and `messages` and `memberships` key
-//! counters above their largest remaining rows.
+//! `v1_1_0.sqlite` is built with kkt 1.1.0 across three server runs and
+//! adjusted with SQL so rows carry distinct timestamps and run IDs, a
+//! channel owned by an avatar other than its creator, and nulls in every
+//! nullable column that an install upgraded from older versions can hold.
+//! It holds active, revoked, unregistered and hidden avatars, open, closed,
+//! empty, ownerless and hidden channels, server announcements and lanes from
+//! both the web page and an admin key, imported lanes with and without a
+//! commit, memory entries, messages across ID gaps, and `messages` and
+//! `memberships` key counters above their largest remaining rows.
 //!
 //! The store answers are pinned in `v1_1_0_reads.txt` and the HTTP `/mcp`,
 //! `/mcp-admin` and `/events` answers in `v1_1_0_mcp.txt`, both recorded
@@ -63,12 +66,10 @@ const TOKENS: [(&str, &str); 7] = [
     ("swift-badger", "act_1d0slfr9cj9viuw44842ubiyeo"),
 ];
 
-const RECOVERY: [(&str, &str); 6] = [
+const RECOVERY: [(&str, &str); 4] = [
     ("amber-falcon", "arc_ld8wome5j1xhrc0bvpcwzefglq"),
     ("brave-otter", "arc_mxyc75hjdn473l0l1fg290pwxg"),
     ("calm-heron", "arc_635o84yupxdb0yyn7oyj4jiutn"),
-    ("old-wren", "arc_cte6nhg5dg62rljjn4teyfsywm"),
-    ("quiet-lynx", "arc_rk3606ji2ozbmovct5xsxcfpqw"),
     ("soft-anchovy", "arc_162pkle71yu5llcflzaccs9x6g"),
 ];
 
@@ -168,6 +169,10 @@ fn probes() -> Probes {
     Probes {
         agents: AGENTS.iter().map(|a| a.to_string()).collect(),
         channels: CHANNELS.iter().map(|c| c.to_string()).collect(),
+        general_channel: CH_GENERAL.into(),
+        closed_channel: CH_CLOSED.into(),
+        hidden_channel: CH_HIDDEN.into(),
+        search_window: ("2026-10-01T00:00:00Z".into(), "2026-11-01T00:00:00Z".into()),
         message_ids: MESSAGE_IDS.to_vec(),
         tokens: owned(&TOKENS),
         recovery: owned(&RECOVERY),
@@ -910,6 +915,17 @@ async fn mcp_and_notice_transcript(test: &str) -> String {
         ),
         (
             "search_messages",
+            "in october window",
+            json!({
+                "token": amber,
+                "query": "builds",
+                "since": "2026-10-01T00:00:00Z",
+                "until": "2026-11-01T00:00:00Z",
+                "format": "json"
+            }),
+        ),
+        (
+            "search_messages",
             "since future empty",
             json!({"token": amber, "query": "hello", "since": "2026-12-17T00:00:00Z", "format": "text"}),
         ),
@@ -997,32 +1013,48 @@ async fn mcp_and_notice_transcript(test: &str) -> String {
         &rec_amber_json,
     );
 
-    let (err, rec_wren_json) = call_tool(
+    let (err, rec_wren_err) = call_tool(
         &mcp,
         "reclaim",
         json!({
             "handle": "old-wren",
-            "recovery_code": recovery_of("old-wren"),
+            "recovery_code": "arc_cte6nhg5dg62rljjn4teyfsywm",
             "format": "json"
         }),
     )
     .await;
     record_block(
         &mut out,
-        "/mcp reclaim (old-wren rotated recovery json)",
+        "/mcp reclaim (old-wren without recovery error)",
         err,
-        &rec_wren_json,
+        &rec_wren_err,
     );
-    let wren_reclaimed_token = serde_json::from_str::<Value>(&rec_wren_json).expect("reclaim json")
-        ["token"]
+
+    let (err, rec_anchovy_json) = call_tool(
+        &mcp,
+        "reclaim",
+        json!({
+            "handle": "soft-anchovy",
+            "recovery_code": recovery_of("soft-anchovy"),
+            "format": "json"
+        }),
+    )
+    .await;
+    record_block(
+        &mut out,
+        "/mcp reclaim (soft-anchovy rotated recovery json)",
+        err,
+        &rec_anchovy_json,
+    );
+    let _anchovy_reclaimed_token = serde_json::from_str::<Value>(&rec_anchovy_json)
+        .expect("reclaim json")["token"]
         .as_str()
-        .expect("reclaimed wren token")
-        .to_string();
+        .expect("reclaimed soft-anchovy token");
 
     let (err, join_text) = call_tool(
         &mcp,
         "join_channel",
-        json!({"token": &wren_reclaimed_token, "channel_id": CH_GENERAL, "format": "text"}),
+        json!({"token": wren, "channel_id": CH_GENERAL, "format": "text"}),
     )
     .await;
     record_block(
@@ -1036,7 +1068,7 @@ async fn mcp_and_notice_transcript(test: &str) -> String {
         &mcp,
         "send",
         json!({
-            "token": &wren_reclaimed_token,
+            "token": wren,
             "channel_id": CH_GENERAL,
             "body": "first message after opening the 1.1.0 database",
             "format": "text"
@@ -1049,7 +1081,7 @@ async fn mcp_and_notice_transcript(test: &str) -> String {
         &mcp,
         "send",
         json!({
-            "token": &wren_reclaimed_token,
+            "token": wren,
             "channel_id": CH_GENERAL,
             "body": "second message after opening the 1.1.0 database",
             "format": "json"
@@ -1085,7 +1117,7 @@ async fn mcp_and_notice_transcript(test: &str) -> String {
     let (err, leave_text) = call_tool(
         &mcp,
         "leave_channel",
-        json!({"token": &wren_reclaimed_token, "channel_id": &live_ch, "format": "text"}),
+        json!({"token": wren, "channel_id": &live_ch, "format": "text"}),
     )
     .await;
     record_block(&mut out, "/mcp leave_channel (old-wren)", err, &leave_text);
@@ -1247,4 +1279,361 @@ async fn highest_message_id_reads_a_v1_1_0_file_and_an_opened_file_unchanged() {
         std::fs::read(&opened).expect("read opened after highest"),
         opened_before
     );
+}
+
+/// Every data table and column in `v1_1_0.sqlite`, in schema order.
+const FIXTURE_TABLES: [(&str, &[&str]); 10] = [
+    (
+        "agents",
+        &[
+            "name",
+            "token_hash",
+            "created_at",
+            "last_seen",
+            "run_id",
+            "revoked_at",
+            "recovery_hash",
+            "description",
+            "hidden",
+            "client_name",
+            "client_version",
+            "client_recorded_at",
+            "client_run_id",
+            "lane",
+            "lane_version",
+            "lane_taken_at",
+            "lane_run_id",
+            "swarm",
+        ],
+    ),
+    (
+        "channels",
+        &[
+            "id",
+            "name",
+            "purpose",
+            "is_open",
+            "created_by",
+            "created_at",
+            "note",
+            "note_edited_by",
+            "note_edited_at",
+            "hidden",
+            "owner",
+            "run_id",
+            "note_run_id",
+            "swarm",
+        ],
+    ),
+    (
+        "lane_versions",
+        &[
+            "lane",
+            "version",
+            "description",
+            "text",
+            "saved_at",
+            "run_id",
+            "saved_by_admin",
+            "source_folder",
+            "source_commit",
+        ],
+    ),
+    (
+        "lanes",
+        &[
+            "name",
+            "created_at",
+            "run_id",
+            "retired_at",
+            "retired_by_admin",
+            "retired_run_id",
+        ],
+    ),
+    ("memberships", &["seq", "channel_id", "agent", "joined_at"]),
+    (
+        "memory_entries",
+        &["agent", "name", "text", "saved_at", "run_id"],
+    ),
+    (
+        "messages",
+        &["id", "channel_id", "agent", "body", "created_at", "run_id"],
+    ),
+    (
+        "operator_instructions",
+        &["version", "text", "saved_at", "run_id", "saved_by_admin"],
+    ),
+    (
+        "server_runs",
+        &[
+            "id",
+            "started_at",
+            "version",
+            "git_commit",
+            "settings",
+            "instructions_sha256",
+        ],
+    ),
+    ("swarms", &["id", "created_at", "run_id"]),
+];
+
+fn query_strings(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut stmt = conn.prepare(sql).expect("prepare query");
+    stmt.query_map([], |r| r.get(0))
+        .expect("run query")
+        .map(|r| r.expect("read row"))
+        .collect()
+}
+
+fn dump_table_projection(
+    conn: &Connection,
+    label: &str,
+    columns: &[(&str, &str)],
+    from_clause: &str,
+) -> Vec<String> {
+    let expr = columns
+        .iter()
+        .map(|(name, value)| format!("'{name}=' || {value}"))
+        .collect::<Vec<_>>()
+        .join(" || ' | ' || ");
+    query_strings(
+        conn,
+        &format!("SELECT {expr} FROM {from_clause} ORDER BY 1"),
+    )
+    .into_iter()
+    .map(|row| format!("{label}: {row}"))
+    .collect()
+}
+
+fn dump_v1_1_0_rows(conn: &Connection) -> Vec<String> {
+    let has_v2: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agents_v2')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("check for v2 tables");
+
+    let mut rows = Vec::new();
+    for (table, cols) in FIXTURE_TABLES {
+        let projected = if !has_v2 {
+            let pairs: Vec<(&str, String)> = cols
+                .iter()
+                .map(|c| (*c, format!("quote(\"{c}\")")))
+                .collect();
+            let refs: Vec<(&str, &str)> =
+                pairs.iter().map(|(c, expr)| (*c, expr.as_str())).collect();
+            dump_table_projection(conn, table, &refs, &format!("\"{table}\""))
+        } else {
+            match table {
+                "agents" => dump_table_projection(
+                    conn,
+                    table,
+                    &[
+                        ("name", "quote(a.name)"),
+                        ("token_hash", "quote(a.token_hash)"),
+                        ("created_at", "quote(a.created_at)"),
+                        ("last_seen", "quote(a.last_seen)"),
+                        ("run_id", "quote(a.run_id)"),
+                        ("revoked_at", "quote(a.revoked_at)"),
+                        ("recovery_hash", "quote(a.recovery_hash)"),
+                        ("description", "quote(a.description)"),
+                        ("hidden", "quote(a.hidden)"),
+                        ("client_name", "quote(a.client_name)"),
+                        ("client_version", "quote(a.client_version)"),
+                        ("client_recorded_at", "quote(a.client_recorded_at)"),
+                        ("client_run_id", "quote(a.client_run_id)"),
+                        ("lane", "quote(l.name)"),
+                        ("lane_version", "quote(a.lane_version)"),
+                        ("lane_taken_at", "quote(a.lane_taken_at)"),
+                        ("lane_run_id", "quote(a.lane_run_id)"),
+                        ("swarm", "quote(a.swarm)"),
+                    ],
+                    "agents_v2 a LEFT JOIN lanes_v2 l ON l.id = a.lane_id",
+                ),
+                "channels" => dump_table_projection(
+                    conn,
+                    table,
+                    &[
+                        ("id", "quote(c.id)"),
+                        ("name", "quote(c.name)"),
+                        ("purpose", "quote(c.purpose)"),
+                        ("is_open", "quote(c.is_open)"),
+                        (
+                            "created_by",
+                            "CASE WHEN c.created_by IS NULL THEN quote('operator') ELSE quote(cb.name) END",
+                        ),
+                        ("created_at", "quote(c.created_at)"),
+                        ("note", "quote(c.note)"),
+                        ("note_edited_by", "quote(eb.name)"),
+                        ("note_edited_at", "quote(c.note_edited_at)"),
+                        ("hidden", "quote(c.hidden)"),
+                        ("owner", "quote(ow.name)"),
+                        ("run_id", "quote(c.run_id)"),
+                        ("note_run_id", "quote(c.note_run_id)"),
+                        ("swarm", "quote(c.swarm)"),
+                    ],
+                    "channels_v2 c \
+                     LEFT JOIN agents_v2 cb ON cb.id = c.created_by \
+                     LEFT JOIN agents_v2 eb ON eb.id = c.note_edited_by \
+                     LEFT JOIN agents_v2 ow ON ow.id = c.owner",
+                ),
+                "lane_versions" => dump_table_projection(
+                    conn,
+                    table,
+                    &[
+                        ("lane", "quote(l.name)"),
+                        ("version", "quote(lv.version)"),
+                        ("description", "quote(lv.description)"),
+                        ("text", "quote(lv.text)"),
+                        ("saved_at", "quote(lv.saved_at)"),
+                        ("run_id", "quote(lv.run_id)"),
+                        ("saved_by_admin", "quote(lv.saved_by_admin)"),
+                        ("source_folder", "quote(lv.source_folder)"),
+                        ("source_commit", "quote(lv.source_commit)"),
+                    ],
+                    "lane_versions_v2 lv LEFT JOIN lanes_v2 l ON l.id = lv.lane_id",
+                ),
+                "lanes" => dump_table_projection(
+                    conn,
+                    table,
+                    &[
+                        ("name", "quote(name)"),
+                        ("created_at", "quote(created_at)"),
+                        ("run_id", "quote(run_id)"),
+                        ("retired_at", "quote(retired_at)"),
+                        ("retired_by_admin", "quote(retired_by_admin)"),
+                        ("retired_run_id", "quote(retired_run_id)"),
+                    ],
+                    "lanes_v2",
+                ),
+                "memberships" => dump_table_projection(
+                    conn,
+                    table,
+                    &[
+                        ("seq", "quote(m.seq)"),
+                        ("channel_id", "quote(m.channel_id)"),
+                        ("agent", "quote(a.name)"),
+                        ("joined_at", "quote(m.joined_at)"),
+                    ],
+                    "memberships_v2 m LEFT JOIN agents_v2 a ON a.id = m.agent_id",
+                ),
+                "memory_entries" => dump_table_projection(
+                    conn,
+                    table,
+                    &[
+                        ("agent", "quote(a.name)"),
+                        ("name", "quote(m.name)"),
+                        ("text", "quote(m.text)"),
+                        ("saved_at", "quote(m.saved_at)"),
+                        ("run_id", "quote(m.run_id)"),
+                    ],
+                    "memory_entries_v2 m LEFT JOIN agents_v2 a ON a.id = m.agent_id",
+                ),
+                "messages" => dump_table_projection(
+                    conn,
+                    table,
+                    &[
+                        ("id", "quote(m.id)"),
+                        ("channel_id", "quote(m.channel_id)"),
+                        (
+                            "agent",
+                            "CASE WHEN m.agent_id IS NULL THEN quote('operator') ELSE quote(a.name) END",
+                        ),
+                        ("body", "quote(m.body)"),
+                        ("created_at", "quote(m.created_at)"),
+                        ("run_id", "quote(m.run_id)"),
+                    ],
+                    "messages_v2 m LEFT JOIN agents_v2 a ON a.id = m.agent_id",
+                ),
+                "operator_instructions" | "server_runs" | "swarms" => {
+                    let pairs: Vec<(&str, String)> = cols
+                        .iter()
+                        .map(|c| (*c, format!("quote(\"{c}\")")))
+                        .collect();
+                    let refs: Vec<(&str, &str)> =
+                        pairs.iter().map(|(c, expr)| (*c, expr.as_str())).collect();
+                    dump_table_projection(conn, table, &refs, &format!("\"{table}\""))
+                }
+                other => panic!("unexpected fixture table {other}"),
+            }
+        };
+        rows.extend(projected);
+    }
+    rows
+}
+
+#[test]
+fn every_row_and_column_of_the_v1_1_0_fixture_survives_opening() {
+    let dir = temp_dir("v1_1_0-rows");
+    let path = copy_fixture(dir.path(), "v1_1_0.sqlite");
+
+    let before = {
+        let conn = Connection::open(&path).expect("open fixture copy before upgrade");
+        let actual_tables = query_strings(
+            &conn,
+            "SELECT name FROM sqlite_master
+             WHERE type = 'table'
+               AND name NOT IN ('kkt_db_versions', 'sqlite_sequence')
+               AND name NOT LIKE 'kkt_search_%'
+             ORDER BY name",
+        );
+        let expected_tables: Vec<String> =
+            FIXTURE_TABLES.iter().map(|(t, _)| (*t).into()).collect();
+        assert_eq!(
+            actual_tables, expected_tables,
+            "FIXTURE_TABLES must cover every data table in v1_1_0.sqlite"
+        );
+        for (table, expected_cols) in FIXTURE_TABLES {
+            let actual_cols = query_strings(
+                &conn,
+                &format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid"),
+            );
+            let expected_cols: Vec<String> = expected_cols.iter().map(|c| (*c).into()).collect();
+            assert_eq!(
+                actual_cols, expected_cols,
+                "FIXTURE_TABLES must cover every column of {table}"
+            );
+        }
+        dump_v1_1_0_rows(&conn)
+    };
+
+    drop(kashkeshet::machine::database::open(&path).expect("open the 1.1.0 database"));
+
+    let conn = Connection::open(&path).expect("reopen after opening");
+    let broken_fks = query_strings(&conn, "SELECT \"table\" FROM pragma_foreign_key_check");
+    assert!(
+        broken_fks.is_empty(),
+        "foreign keys broken after opening: {broken_fks:?}"
+    );
+    let has_v2: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agents_v2')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("check for v2 tables");
+    if has_v2 {
+        assert_eq!(
+            query_strings(
+                &conn,
+                "SELECT DISTINCT org FROM swarms
+                 UNION SELECT DISTINCT org FROM lanes_v2
+                 UNION SELECT DISTINCT org FROM agents_v2
+                 UNION SELECT DISTINCT org FROM channels_v2
+                 UNION SELECT DISTINCT org FROM messages_v2"
+            ),
+            ["org_main"]
+        );
+        assert_eq!(
+            query_strings(&conn, "SELECT DISTINCT owner FROM agents_v2"),
+            ["user_main"]
+        );
+        assert_eq!(
+            query_strings(&conn, "SELECT id FROM messages_v2 WHERE number != id"),
+            Vec::<String>::new()
+        );
+    }
+    let after = dump_v1_1_0_rows(&conn);
+    assert_eq!(after, before);
 }

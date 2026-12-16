@@ -17,6 +17,14 @@ use std::fmt::Write as _;
 pub struct Probes {
     pub agents: Vec<String>,
     pub channels: Vec<String>,
+    /// The open general channel's ID, for channel-filtered reads and searches.
+    pub general_channel: String,
+    /// A closed `"design"` channel's ID, for channel-list `after` cursors.
+    pub closed_channel: String,
+    /// A hidden channel's ID, for channel-filtered reads.
+    pub hidden_channel: String,
+    /// `(since, until)` for time-bounded message search.
+    pub search_window: (String, String),
     pub message_ids: Vec<i64>,
     /// An avatar's handle and its token.
     pub tokens: Vec<(String, String)>,
@@ -351,7 +359,10 @@ fn answers(s: &Reader<'_>, probes: &Probes) -> Result<String, StoreError> {
     for (name, scope) in views {
         for shared_with in [None, Some("amber-falcon"), Some("old-wren")] {
             for text in [None, Some("design"), Some("EVERY")] {
-                for after in [None, Some(("design".to_string(), "ch_closed".to_string()))] {
+                for after in [
+                    None,
+                    Some(("design".to_string(), probes.closed_channel.clone())),
+                ] {
                     for limit in [1, 100] {
                         let filter = ChannelFilter {
                             scope: scope.clone(),
@@ -373,7 +384,10 @@ fn answers(s: &Reader<'_>, probes: &Probes) -> Result<String, StoreError> {
         for after_id in [0, 8, 101] {
             for channel_ids in [
                 None,
-                Some(vec!["ch_general".to_string(), "ch_hidden".to_string()]),
+                Some(vec![
+                    probes.general_channel.clone(),
+                    probes.hidden_channel.clone(),
+                ]),
             ] {
                 let filter = NewerFilter {
                     scope: scope.clone(),
@@ -393,7 +407,11 @@ fn answers(s: &Reader<'_>, probes: &Probes) -> Result<String, StoreError> {
             }
         }
         for agent in probes.agents.iter().map(String::as_str) {
-            for channel_id in [None, Some("ch_general"), Some("ch_hidden")] {
+            for channel_id in [
+                None,
+                Some(probes.general_channel.as_str()),
+                Some(probes.hidden_channel.as_str()),
+            ] {
                 let filter = SentFilter {
                     agent: agent.to_string(),
                     channel_id: channel_id.map(str::to_string),
@@ -438,7 +456,7 @@ fn answers(s: &Reader<'_>, probes: &Probes) -> Result<String, StoreError> {
                 (
                     "in general",
                     SearchFilter {
-                        channel_id: Some("ch_general".into()),
+                        channel_id: Some(probes.general_channel.clone()),
                         ..base.clone()
                     },
                 ),
@@ -460,8 +478,8 @@ fn answers(s: &Reader<'_>, probes: &Probes) -> Result<String, StoreError> {
                 (
                     "in october",
                     SearchFilter {
-                        since: Some("2026-10-01T00:00:00Z".into()),
-                        until: Some("2026-11-01T00:00:00Z".into()),
+                        since: Some(probes.search_window.0.clone()),
+                        until: Some(probes.search_window.1.clone()),
                         ..base.clone()
                     },
                 ),
@@ -531,7 +549,10 @@ fn answers(s: &Reader<'_>, probes: &Probes) -> Result<String, StoreError> {
 
     // Everything, for the admin endpoint.
     for text in [None, Some("design"), Some("secret")] {
-        for after in [None, Some(("design".to_string(), "ch_closed".to_string()))] {
+        for after in [
+            None,
+            Some(("design".to_string(), probes.closed_channel.clone())),
+        ] {
             for limit in [1, 100] {
                 line(
                     format!("any_channel_ids({text:?}, {after:?}, {limit})"),
@@ -552,7 +573,10 @@ fn answers(s: &Reader<'_>, probes: &Probes) -> Result<String, StoreError> {
         );
         for channel_ids in [
             None,
-            Some(vec!["ch_general".to_string(), "ch_hidden".to_string()]),
+            Some(vec![
+                probes.general_channel.clone(),
+                probes.hidden_channel.clone(),
+            ]),
         ] {
             for limit in [2, 100] {
                 line(
