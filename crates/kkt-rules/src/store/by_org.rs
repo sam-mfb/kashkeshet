@@ -351,6 +351,10 @@ fn agreements() -> Vec<CheckedStep> {
         matching("channels_v2", "owner", &["org"]),
         matching("messages_v2", "channel_id", &["swarm", "org"]),
         matching("messages_v2", "agent_id", &["org"]),
+        // A row's org is what was acted on, and an org's admins read the log
+        // by it. Its user and avatar say who acted, and a server operator
+        // may act on an org not their own, so neither is matched.
+        matching("change_log", "swarm", &["org"]),
         CheckedStep::AddUnique {
             table: "messages_v2",
             columns: vec!["swarm", "number"],

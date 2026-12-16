@@ -630,6 +630,17 @@ async fn the_new_tables_refuse_rows_that_mix_orgs() {
         .await
         .expect("another org");
 
+        let change = |user: &str| {
+            row!(
+                "change_log",
+                at = T,
+                run_id = 1,
+                user = user,
+                surface = "page",
+                kind = "made",
+                subject = "room",
+            )
+        };
         let channel = |org: &str| {
             row!(
                 "channels_v2",
@@ -693,6 +704,18 @@ async fn the_new_tables_refuse_rows_that_mix_orgs() {
                 ConstraintKind::Reference,
             ),
             (
+                "a change in another org's swarm",
+                change("user_other")
+                    .value("org", "org_main")
+                    .value("swarm", "sw_other"),
+                ConstraintKind::Reference,
+            ),
+            (
+                "a change in a swarm, with no org",
+                change("user_other").value("swarm", "sw_other"),
+                ConstraintKind::Reference,
+            ),
+            (
                 "a number given twice in a swarm",
                 message("sw_main", "org_main", 5),
                 ConstraintKind::Unique,
@@ -706,7 +729,7 @@ async fn the_new_tables_refuse_rows_that_mix_orgs() {
             }
             assert_eq!(read(&*db, table, &["id"]).await, before, "{what}");
         }
-        // The same rows are taken when all they name is in their own org.
+        // Rows like these are taken when what they name is in their own org.
         let channel = channel("org_other").value("created_by", 4);
         let agent = agent("new", 5, "org_other", "user_other").value("lane_id", 3);
         let message = message("sw_main", "org_main", 7).value("agent_id", 1);
@@ -716,10 +739,16 @@ async fn the_new_tables_refuse_rows_that_mix_orgs() {
                 channel.value("note_edited_by", 4).value("owner", 4),
                 agent,
                 message,
+                // Who acted may be of another org than what they acted on.
+                change("user_main")
+                    .value("org", "org_other")
+                    .value("swarm", "sw_other"),
+                change("user_main").value("org", "org_other"),
+                change("user_main"),
             ],
         )
         .await
-        .expect("rows within one org");
+        .expect("rows that agree on their org");
     }
 }
 
