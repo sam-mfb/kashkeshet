@@ -1232,15 +1232,48 @@ async fn agent(pages: Pages, Path(handle): Path<String>, headers: HeaderMap) -> 
 /// afterwards, and `agent_hidden` each channel's. Every event but `message`
 /// also carries `toast`, what its toast says (`toast::of`). A `lagged` event
 /// means this stream fell behind and missed some, not how many; the page
-/// reloads. The stream ends when the application's notices do.
+/// reloads. The stream ends when its session does, or when the application's
+/// notices do.
 async fn events(pages: Pages, headers: HeaderMap) -> Response {
+    // The feed closes at once when its session ends — at signing
+    // out, above all — idle or not, and nothing more is delivered on
+    // it. The browser's one reconnect then meets a refused feed and
+    // stops, as the page's script already handles. An open page, or a
+    // request with no session, has no end to watch and runs on.
+    let end = pages
+        .gate
+        .session_end(sign_in::session_cookie(&headers).as_deref());
     let notices = match pages.api.subscribe(&pages.operator).await {
         Ok(notices) => notices,
         Err(e) => return pages.error(e, &headers),
     };
     let log = pages.log.clone();
-    let stream = notices_stream(notices)
-        .map(move |notice| Ok::<_, Infallible>(sse_event(log.as_ref(), &notice)));
+    let notices = Box::pin(notices_stream(notices));
+    let stream = futures::stream::unfold((notices, end), |(mut notices, mut end)| async move {
+        let notice = match end.as_mut() {
+            Some(end) => {
+                if end.is_ended() {
+                    return None;
+                }
+                // Check `end` before `notices` so a notice ready at
+                // the same moment as sign-out is never delivered.
+                let notice =
+                    match futures::future::select(Box::pin(end.ended()), Box::pin(notices.next()))
+                        .await
+                    {
+                        futures::future::Either::Left(((), _)) => return None,
+                        futures::future::Either::Right((notice, _)) => notice?,
+                    };
+                if end.is_ended() {
+                    return None;
+                }
+                notice
+            }
+            None => notices.next().await?,
+        };
+        Some((notice, (notices, end)))
+    })
+    .map(move |notice| Ok::<_, Infallible>(sse_event(log.as_ref(), &notice)));
     Sse::new(stream)
         .keep_alive(
             KeepAlive::new()
