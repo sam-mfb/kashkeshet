@@ -303,6 +303,9 @@ kkt-toml = { path = "crates/kkt-toml" }
 # Managed with dist 0.33.1. See docs/releases.md for workflow regeneration.
 [workspace.metadata.dist]
 cargo-dist-version = "0.33.1"
+# Build the released package on its own so it does not inherit features
+# from the workspace's development and product programs.
+precise-builds = true
 ci = ["github"]
 hosting = ["github"]
 force-latest = false

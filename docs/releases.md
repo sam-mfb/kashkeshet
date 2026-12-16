@@ -171,14 +171,13 @@ dist plan --tag="$TAG" --output-format=json | jq -r .announcement_github_body > 
 python3 .github/scripts/release-notes.py "$TAG" target/tmp/release-body.txt
 python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 # Example native target; use the target shown by `rustc -vV` on your machine.
-export KKT_RELEASE_CARGO="$(command -v cargo)"
-RELEASE_TOOLS="$(mktemp -d)"
-cp .github/scripts/cargo-locked.sh "$RELEASE_TOOLS/cargo"
-chmod +x "$RELEASE_TOOLS/cargo"
-PATH="$RELEASE_TOOLS:$PATH" dist build --artifacts=local --target=aarch64-unknown-linux-gnu
+bash .github/scripts/build-release-artifacts.sh --artifacts=local --target=aarch64-unknown-linux-gnu
 python3 .github/scripts/check-release.py aarch64-unknown-linux-gnu
-rm -rf "$RELEASE_TOOLS"
 ```
+
+Dist and Docker both select the `kashkeshet` package alone. Each recipe
+checks Cargo's build output for `multi_org` and `testing` before shipping
+the binary. CI runs both recipes.
 
 Run the archive check from a clean committed tree with fresh native build
 output. When switching package versions, use a fresh checkout or clear that
@@ -191,7 +190,7 @@ records `-dirty` and fails the check. `dist build
 `.github/workflows/release.yml` starts from dist's generated workflow but
 has maintained changes for the stable/RC tag filters, the exact Cargo tag
 and release notes check (`.github/scripts/check-release-tag.py`), locked
-Cargo wrapper, release-check tests, packaged provenance check, and the
+Cargo wrapper, release-check tests, build feature and packaged provenance checks, and the
 `Create GitHub Release` step, which builds the page from `CHANGELOG.md`
 (`.github/scripts/release-notes.py`) and uses the tag as its title. `allow-dirty = ["ci"]`
 in the dist config permits those edits. When updating dist, temporarily

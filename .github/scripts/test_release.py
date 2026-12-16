@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -15,6 +16,11 @@ SCRIPTS = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("check_release", SCRIPTS / "check-release.py")
 CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
+FEATURE_SPEC = importlib.util.spec_from_file_location(
+    "check_release_features", SCRIPTS / "check-release-features.py"
+)
+FEATURE_CHECK = importlib.util.module_from_spec(FEATURE_SPEC)
+FEATURE_SPEC.loader.exec_module(FEATURE_CHECK)
 TAG_SPEC = importlib.util.spec_from_file_location("check_release_tag", SCRIPTS / "check-release-tag.py")
 TAG_CHECK = importlib.util.module_from_spec(TAG_SPEC)
 TAG_SPEC.loader.exec_module(TAG_CHECK)
@@ -315,9 +321,49 @@ class ReleaseChecks(unittest.TestCase):
         ]:
             with self.subTest(args=args):
                 result = subprocess.check_output(
-                    ["sh", str(SCRIPTS / "cargo-locked.sh"), *args], env=env, text=True
+                    ["bash", str(SCRIPTS / "cargo-locked.sh"), *args], env=env, text=True
                 )
                 self.assertEqual(result.splitlines(), expected)
+
+    def test_cargo_wrapper_records_build_output_and_preserves_failure(self):
+        cargo = self.root / "real-cargo"
+        cargo.write_text("#!/bin/sh\nprintf 'cargo output\\n'\nexit 7\n")
+        cargo.chmod(0o700)
+        messages = self.root / "cargo.jsonl"
+        result = subprocess.run(
+            ["bash", str(SCRIPTS / "cargo-locked.sh"), "build"],
+            env=dict(
+                os.environ, KKT_RELEASE_CARGO=str(cargo),
+                KKT_RELEASE_CARGO_MESSAGES=str(messages),
+            ),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, "cargo output\n")
+        self.assertEqual(messages.read_text(), result.stdout)
+
+    def test_release_features_need_the_binary_and_check_cached_artifacts(self):
+        def artifact(name, features=(), kind="lib"):
+            return {
+                "reason": "compiler-artifact",
+                "package_id": f"path+file:///src/{name}#1.1.0",
+                "target": {"name": name, "kind": [kind]},
+                "features": features,
+                "executable": "/src/target/release/kkt" if kind == "bin" else None,
+                "fresh": True,
+            }
+
+        members = [artifact(name) for name in ("kkt-mcp", "kkt-rules", "kkt-server", "kkt-web")]
+        binary = artifact("kkt", kind="bin")
+        finished = {"reason": "build-finished", "success": True}
+        bad_member = artifact("kkt-web", ("multi_org", "testing"))
+        self.assertEqual(FEATURE_CHECK.check(map(json.dumps, [*members, binary, finished])), {})
+        self.assertEqual(
+            FEATURE_CHECK.check(map(json.dumps, [*members, bad_member, binary, finished])),
+            {bad_member["package_id"]: {"multi_org", "testing"}},
+        )
+        with self.assertRaisesRegex(ValueError, "complete kkt build"):
+            FEATURE_CHECK.check(map(json.dumps, [*members, finished]))
 
 
 if __name__ == "__main__":
