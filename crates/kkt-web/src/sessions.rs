@@ -54,6 +54,31 @@ pub struct Sessions<T> {
     /// changes it.
     open_form_token: String,
     live: Mutex<HashMap<[u8; 32], Started<T>>>,
+    /// The hash of each session ended with [`Sessions::end`], for
+    /// watchers ([`Sessions::session_end`]) such as an open live feed,
+    /// which must close at once rather than at its next notice.
+    ended: tokio::sync::broadcast::Sender<[u8; 32]>,
+}
+
+/// A watch for one session's end, made by [`Sessions::session_end`].
+/// It finishes when that session is ended (or when the sessions go
+/// away); other sessions' ends do not finish it.
+pub struct SessionEnd {
+    wanted: [u8; 32],
+    watch: tokio::sync::broadcast::Receiver<[u8; 32]>,
+}
+
+impl SessionEnd {
+    /// Finishes once the watched session ends.
+    pub async fn ended(&mut self) {
+        loop {
+            match self.watch.recv().await {
+                Ok(ended) if ended == self.wanted => return,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
 }
 
 struct Started<T> {
@@ -78,6 +103,7 @@ impl<T: Held> Sessions<T> {
             lifetime,
             access,
             live: Mutex::new(HashMap::new()),
+            ended: tokio::sync::broadcast::channel(16).0,
         }
     }
 
@@ -151,9 +177,21 @@ impl<T: Held> Sessions<T> {
         }
     }
 
-    /// Ends the session with ID `id`, if there is one.
+    /// Ends the session with ID `id`, if there is one. Watchers of
+    /// that session ([`Sessions::session_end`]) are told at once.
     pub fn end(&self, id: &str) {
-        self.live().remove(&hash(id));
+        let key = hash(id);
+        self.live().remove(&key);
+        let _ = self.ended.send(key);
+    }
+
+    /// A watch that finishes when the session with ID `id` is ended
+    /// with [`Sessions::end`].
+    pub fn session_end(&self, id: &str) -> SessionEnd {
+        SessionEnd {
+            wanted: hash(id),
+            watch: self.ended.subscribe(),
+        }
     }
 
     /// The token a page puts in its forms, so a change can be told from a

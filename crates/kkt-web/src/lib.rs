@@ -26,7 +26,7 @@ mod viewing;
 pub use gate::{Admit, Gate, SignIn, SignInRefused, Viewer};
 #[cfg(feature = "multi_org")]
 pub use redirect::{OpenAccess, Redirect, RedirectGate, RedirectSignIn};
-pub use sessions::{Access, Held, Session, Sessions, WEB_SESSION_ID_CHARS};
+pub use sessions::{Access, Held, Session, SessionEnd, Sessions, WEB_SESSION_ID_CHARS};
 pub use settings::{MAX_WEB_PAGE_MESSAGES, PageLimits, Problem, Settings};
 
 use askama::Template;
@@ -107,6 +107,10 @@ struct Pages {
     log: Arc<dyn Log>,
     sign_out: bool,
     settings: Settings,
+    /// The level this response has read at, for the redirect page's
+    /// final recheck. Only sign-in by redirect tracks it.
+    #[cfg(feature = "multi_org")]
+    required_level: Option<redirect::RequiredLevel>,
 }
 
 impl FromRequestParts<Site> for Pages {
@@ -121,6 +125,8 @@ impl FromRequestParts<Site> for Pages {
                 log: site.log.clone(),
                 sign_out: site.sign_out,
                 settings: site.settings,
+                #[cfg(feature = "multi_org")]
+                required_level: parts.extensions.get::<redirect::RequiredLevel>().cloned(),
             }),
             // Every page route is behind `viewing::admit`, so this is a
             // route added without it.
@@ -138,6 +144,15 @@ impl FromRequestParts<Site> for Pages {
 }
 
 impl Pages {
+    /// Records that this response read at `level`, for the redirect
+    /// page's final recheck. No record is kept on the key page.
+    #[cfg(feature = "multi_org")]
+    fn require(&self, level: kkt_api_agent::Scope) {
+        if let Some(required) = &self.required_level {
+            required.raise(level);
+        }
+    }
+
     /// The token this viewer's forms carry; empty if the viewer has none.
     fn form_token(&self, headers: &HeaderMap) -> String {
         self.gate
@@ -182,6 +197,8 @@ pub fn router<S: Held>(
         gate: gate.clone(),
         sessions: sessions.clone(),
         session_cookie: sign_in::WEB_SESSION_COOKIE.to_string(),
+        #[cfg(feature = "multi_org")]
+        cookie_secure: false,
     });
     let viewing = Arc::new(Viewing {
         gate,
@@ -279,6 +296,8 @@ pub fn router_with_redirect<S: Held>(
         gate: gate.clone() as Arc<dyn Gate<SignedIn = S>>,
         sessions: sessions.clone(),
         session_cookie: sign_in.session_cookie.clone(),
+        #[cfg(feature = "multi_org")]
+        cookie_secure: sign_in.secure,
     });
     let site = Arc::new(redirect::RedirectSite {
         gate: gate.clone(),
@@ -585,32 +604,40 @@ async fn index(pages: Pages, Query(params): Query<IndexParams>, headers: HeaderM
         .overview(&pages.operator, WEB_ACTIVITY_WINDOW, WEB_ACTIVITY_BUCKET)
         .await
     {
-        Ok(o) => page(
-            pages.log.as_ref(),
-            IndexPage {
-                hidden_count: hidden.len(),
-                channels: in_creation_order(ChannelRow::all(o.channels, false), |c| {
-                    (&c.activity.info.created_at, &c.activity.info.id)
-                })
-                .into_iter()
-                .chain(in_creation_order(hidden, |c| {
-                    (&c.activity.info.created_at, &c.activity.info.id)
-                }))
-                .collect(),
-                show_hidden,
-                agents: in_creation_order(o.agents, |a| (&a.info.created_at, &a.info.handle)),
-                uptime: o
-                    .current_run
-                    .as_ref()
-                    .and_then(|r| uptime(&r.started_at, &o.now)),
-                current_run: o.current_run,
-                now: o.now,
-                window_secs: WEB_ACTIVITY_WINDOW.as_secs(),
-                bucket_secs: WEB_ACTIVITY_BUCKET.as_secs(),
-                sign_out: pages.sign_out,
-                form_token: pages.form_token(&headers),
-            },
-        ),
+        Ok(o) => {
+            // The front page renders this server run, the server's
+            // record: a response that carries it read at `Server`.
+            #[cfg(feature = "multi_org")]
+            if o.current_run.is_some() {
+                pages.require(kkt_api_agent::Scope::Server);
+            }
+            page(
+                pages.log.as_ref(),
+                IndexPage {
+                    hidden_count: hidden.len(),
+                    channels: in_creation_order(ChannelRow::all(o.channels, false), |c| {
+                        (&c.activity.info.created_at, &c.activity.info.id)
+                    })
+                    .into_iter()
+                    .chain(in_creation_order(hidden, |c| {
+                        (&c.activity.info.created_at, &c.activity.info.id)
+                    }))
+                    .collect(),
+                    show_hidden,
+                    agents: in_creation_order(o.agents, |a| (&a.info.created_at, &a.info.handle)),
+                    uptime: o
+                        .current_run
+                        .as_ref()
+                        .and_then(|r| uptime(&r.started_at, &o.now)),
+                    current_run: o.current_run,
+                    now: o.now,
+                    window_secs: WEB_ACTIVITY_WINDOW.as_secs(),
+                    bucket_secs: WEB_ACTIVITY_BUCKET.as_secs(),
+                    sign_out: pages.sign_out,
+                    form_token: pages.form_token(&headers),
+                },
+            )
+        }
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -677,14 +704,18 @@ struct HistoryPage {
 /// The upgrade history: every server run and what produced it.
 async fn history(pages: Pages, headers: HeaderMap) -> Response {
     match pages.api.server_runs(&pages.operator).await {
-        Ok(runs) => page(
-            pages.log.as_ref(),
-            HistoryPage {
-                runs,
-                sign_out: pages.sign_out,
-                form_token: pages.form_token(&headers),
-            },
-        ),
+        Ok(runs) => {
+            #[cfg(feature = "multi_org")]
+            pages.require(kkt_api_agent::Scope::Server);
+            page(
+                pages.log.as_ref(),
+                HistoryPage {
+                    runs,
+                    sign_out: pages.sign_out,
+                    form_token: pages.form_token(&headers),
+                },
+            )
+        }
         Err(e) => pages.error(e, &headers),
     }
 }
@@ -1233,14 +1264,37 @@ async fn events_with_recheck(
         Ok(notices) => notices,
         Err(e) => return pages.error(e, &headers),
     };
+    // The feed's first answer is itself checked before it is sent:
+    // a subscription made while the viewer still had access delivers
+    // nothing once that access is gone.
+    if !recheck.passes().await {
+        return (StatusCode::UNAUTHORIZED, "unauthenticated").into_response();
+    }
     let log = pages.log.clone();
-    let stream = futures::stream::unfold((notices, recheck), |(mut notices, recheck)| async move {
-        let notice = notices.next().await?;
-        if !recheck.passes().await {
-            return None;
-        }
-        Some((notice, (notices, recheck)))
-    })
+    let end = recheck.session_end();
+    let stream = futures::stream::unfold(
+        (notices, recheck, end),
+        |(mut notices, recheck, mut end)| async move {
+            let notice = {
+                let next = notices.next();
+                match end.as_mut() {
+                    // The feed closes at once when its session ends,
+                    // idle or not — at signing out, above all.
+                    Some(end) => {
+                        match futures::future::select(Box::pin(next), Box::pin(end.ended())).await {
+                            futures::future::Either::Left((notice, _)) => notice?,
+                            futures::future::Either::Right(((), _)) => return None,
+                        }
+                    }
+                    None => next.await?,
+                }
+            };
+            if !recheck.passes().await {
+                return None;
+            }
+            Some((notice, (notices, recheck, end)))
+        },
+    )
     .map(move |notice| Ok::<_, Infallible>(sse_event(log.as_ref(), &notice)));
     Sse::new(stream)
         .keep_alive(

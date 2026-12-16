@@ -47,6 +47,8 @@ struct Double {
     start: Start,
     after: After,
     asked: Mutex<usize>,
+    /// With `After::Gone`, admissions from this count on say no.
+    no_from: usize,
 }
 
 impl Double {
@@ -55,6 +57,7 @@ impl Double {
             start,
             after: After::Same,
             asked: Mutex::new(0),
+            no_from: 2,
         }
     }
 }
@@ -86,7 +89,7 @@ impl Gate for Double {
         *asked += 1;
         let first = *asked == 1;
         let admit = match session {
-            Session::Live(_) if first || self.after == After::Same => {
+            Session::Live(_) if first || self.after == After::Same || *asked < self.no_from => {
                 Admit::Yes(viewer_with(kkt_api_agent::Scope::Server, "user-alice"))
             }
             Session::Live(_) => match self.after {
@@ -141,6 +144,7 @@ fn config(lifetime: Duration) -> RedirectSignIn {
         pending_cookie: "pro_pending".to_string(),
         callback_path: "/auth/callback".to_string(),
         pending_lifetime: lifetime,
+        secure: false,
     }
 }
 
@@ -279,6 +283,14 @@ async fn the_round_trip_lands_back_on_the_path_asked_for() {
     .await;
     assert_eq!(back.location.as_deref(), Some("/history"));
     let session = cookie_value(&back, "pro_session").expect("a session ID");
+    let session_cookie = back
+        .cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("pro_session="))
+        .expect("a session cookie");
+    assert!(session_cookie.contains("SameSite=Lax"), "{session_cookie}");
+    assert!(session_cookie.contains("HttpOnly"), "{session_cookie}");
+    assert!(!session_cookie.contains("Domain"), "{session_cookie}");
     assert_eq!(
         sessions.session(Some(session)),
         Session::Live("alice".to_string())
@@ -346,27 +358,58 @@ async fn a_refused_callback_signs_nobody_in() {
     )
     .await;
     assert_eq!(back.status, StatusCode::UNAUTHORIZED);
-    assert!(back.body.contains("the provider refused"), "{}", back.body);
+    assert!(
+        back.body.contains(crate::redirect::SIGN_IN_FAILED),
+        "{}",
+        back.body
+    );
+    assert!(!back.body.contains("the provider refused"), "{}", back.body);
     assert!(!back.body.contains("name=\"key\""), "no key form");
     assert!(cookie_value(&back, "pro_session").is_none());
 }
 
 #[tokio::test]
 async fn a_start_that_fails_or_is_not_offered_shows_an_error_and_no_key_form() {
-    for (start, words) in [
-        (Start::Failed, "the provider is down"),
-        (Start::NotOffered, "not offered"),
-    ] {
-        let site = build_site(
+    for start in [Start::Failed, Start::NotOffered] {
+        let log = Arc::new(kkt_log::testing::CapturedLog::default());
+        let site = router_with_redirect(
+            preview() as Arc<dyn OperatorApi>,
+            AllowedHosts::new(&[]).expect("loopback hosts"),
             Arc::new(Double::new(start)),
             sessions(Access::SignIn),
+            log.clone(),
+            Settings::DEFAULT,
             config(Duration::from_secs(600)),
-        );
+        )
+        .expect("sign-in sessions");
         let reply = send(&site, get("/", &[])).await;
         assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(reply.body.contains(words), "{}", reply.body);
+        // The browser gets one fixed sentence. The gate's own text —
+        // an internal detail — stays out of the answer...
+        assert!(
+            reply.body.contains(crate::redirect::SIGN_IN_FAILED),
+            "{}",
+            reply.body
+        );
+        assert!(
+            !reply.body.contains("the provider is down"),
+            "{}",
+            reply.body
+        );
+        assert!(!reply.body.contains("not offered"), "{}", reply.body);
         assert!(!reply.body.contains("name=\"key\""), "no key form");
         assert!(cookie_value(&reply, "pro_session").is_none());
+        // ...and is in the log instead, for the operator.
+        if start == Start::Failed {
+            assert!(
+                log.entries().iter().any(|entry| entry
+                    .fields
+                    .iter()
+                    .any(|(_, value)| value.contains("the provider is down"))),
+                "{:?}",
+                log.entries()
+            );
+        }
     }
 }
 
@@ -395,6 +438,7 @@ async fn the_feed_ends_at_the_first_notice_whose_check_fails() {
     let session = sessions.start("alice".to_string());
     let mut gate = Double::new(Start::ToProvider);
     gate.after = After::Gone;
+    gate.no_from = 3;
     let sources = preview();
     let site = router_with_redirect(
         sources.clone() as Arc<dyn OperatorApi>,
@@ -447,14 +491,21 @@ fn only_a_path_on_the_pages_own_origin_is_kept() {
         return_path(&uri("//evil.example/history"), "/auth/callback"),
         "/"
     );
+    // An absolute-form target has an authority: not the page's own.
     assert_eq!(
         return_path(&uri("https://evil.example/history"), "/auth/callback"),
-        "/history",
+        "/"
     );
     assert_eq!(
         return_path(&uri("/auth/callback?code=ok"), "/auth/callback"),
         "/"
     );
+    // A backslash, which a browser reads as a separator.
+    assert_eq!(return_path(&uri("/a\\b"), "/auth/callback"), "/");
+    assert_eq!(return_path(&uri("/\\evil.example"), "/auth/callback"), "/");
+    // The logout would end the session the callback just started.
+    assert_eq!(return_path(&uri("/logout"), "/auth/callback"), "/");
+    assert_eq!(return_path(&uri("/logout?next=/"), "/auth/callback"), "/");
 }
 
 #[tokio::test]
@@ -473,7 +524,15 @@ async fn an_answer_for_a_demoted_or_different_viewer_is_discarded() {
     let reply = send(&site, get("/announcement", &[("pro_session", &session)])).await;
     assert_eq!(reply.status, StatusCode::SEE_OTHER);
     assert_eq!(reply.location.as_deref(), Some(PROVIDER));
-    let page = send(&site, get("/", &[("pro_session", &session)])).await;
+    let history = send(&site, get("/history", &[("pro_session", &session)])).await;
+    assert_eq!(history.status, StatusCode::SEE_OTHER);
+    assert_eq!(history.location.as_deref(), Some(PROVIDER));
+    // The front page is discarded as well: it renders this server
+    // run, so it read at the server's level too.
+    let front = send(&site, get("/", &[("pro_session", &session)])).await;
+    assert_eq!(front.status, StatusCode::SEE_OTHER);
+    // A page that read only its swarm's records still goes through.
+    let page = send(&site, get("/stale-agents", &[("pro_session", &session)])).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
 
     // Another user entirely: even a swarm page is discarded.
@@ -489,4 +548,304 @@ async fn an_answer_for_a_demoted_or_different_viewer_is_discarded() {
     let reply = send(&site, get("/", &[("pro_session", &session)])).await;
     assert_eq!(reply.status, StatusCode::SEE_OTHER);
     assert_eq!(reply.location.as_deref(), Some(PROVIDER));
+}
+
+/// A feed whose viewer fails the check before its first answer is
+/// refused at once, with no stream.
+#[tokio::test]
+async fn a_feed_whose_first_check_fails_is_refused() {
+    let sessions = sessions(Access::SignIn);
+    let session = sessions.start("alice".to_string());
+    let mut gate = Double::new(Start::ToProvider);
+    gate.after = After::Gone;
+    let site = build_site(Arc::new(gate), sessions, config(Duration::from_secs(600)));
+    let reply = send(&site, get("/events", &[("pro_session", &session)])).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
+/// A callback with no pending cookie — a browser that never started
+/// the trip — is refused and signs nobody in.
+#[tokio::test]
+async fn a_callback_without_the_initiating_cookie_is_refused() {
+    let site = build_site(
+        Arc::new(Double::new(Start::ToProvider)),
+        sessions(Access::SignIn),
+        config(Duration::from_secs(600)),
+    );
+    let reply = send(&site, get("/auth/callback?code=ok", &[])).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(cookie_value(&reply, "pro_session").is_none());
+    assert!(!reply.body.contains("name=\"key\""), "no key form");
+}
+
+fn post(path: &str, cookies: &[(&str, &str)], form: String) -> axum::http::Request<Body> {
+    let mut request = HttpRequest::builder()
+        .method("POST")
+        .uri(path)
+        .header("Host", "localhost")
+        .header("Origin", "http://localhost")
+        .header("Content-Type", "application/x-www-form-urlencoded");
+    for (name, value) in cookies {
+        request = request.header("Cookie", format!("{name}={value}"));
+    }
+    request.body(Body::from(form)).expect("request")
+}
+
+/// Signing out ends a live session whatever the gate says of it now,
+/// and an open feed — idle, with no notice coming — closes at once.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the live feed has no clock; real time only bounds how long the test waits for it to close"
+)]
+async fn signing_out_ends_the_session_and_closes_an_idle_feed() {
+    let first = sessions(Access::SignIn);
+    let session = first.start("alice".to_string());
+    let token = first
+        .form_token(Some(&session))
+        .expect("a live session's form token");
+    let site = build_site(
+        Arc::new(Double::new(Start::ToProvider)),
+        first.clone(),
+        config(Duration::from_secs(600)),
+    );
+    let feed = {
+        let site = site.clone();
+        let session = session.clone();
+        tokio::spawn(async move { send(&site, get("/events", &[("pro_session", &session)])).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let out = send(
+        &site,
+        post(
+            "/logout",
+            &[("pro_session", &session)],
+            format!("form_token={token}"),
+        ),
+    )
+    .await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    assert_eq!(first.session(Some(&session)), Session::Ended);
+    let reply = tokio::time::timeout(Duration::from_secs(10), feed)
+        .await
+        .expect("the feed closes at once")
+        .expect("the feed task");
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(!reply.body.contains("event:"), "{}", reply.body);
+
+    // And signing out ends a live session even when the gate no
+    // longer admits its holder at all.
+    let other = sessions(Access::SignIn);
+    let session = other.start("alice".to_string());
+    let token = other
+        .form_token(Some(&session))
+        .expect("a live session's form token");
+    let mut gate = Double::new(Start::ToProvider);
+    gate.after = After::Gone;
+    let site = build_site(
+        Arc::new(gate),
+        other.clone(),
+        config(Duration::from_secs(600)),
+    );
+    let out = send(
+        &site,
+        post(
+            "/logout",
+            &[("pro_session", &session)],
+            format!("form_token={token}"),
+        ),
+    )
+    .await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    assert_eq!(other.session(Some(&session)), Session::Ended);
+}
+
+/// Every change on the redirect page is a `POST` with its form
+/// token: without it, signing out (and any other change) is refused
+/// and nothing happens.
+#[tokio::test]
+async fn a_post_without_its_form_token_changes_nothing() {
+    let sessions = sessions(Access::SignIn);
+    let session = sessions.start("alice".to_string());
+    let site = build_site(
+        Arc::new(Double::new(Start::ToProvider)),
+        sessions.clone(),
+        config(Duration::from_secs(600)),
+    );
+    let out = send(
+        &site,
+        post("/logout", &[("pro_session", &session)], String::new()),
+    )
+    .await;
+    assert_eq!(out.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        sessions.session(Some(&session)),
+        Session::Live("alice".to_string()),
+        "the session is untouched"
+    );
+    let create = send(
+        &site,
+        post(
+            "/channels/create",
+            &[("pro_session", &session)],
+            "name=nope&open=1".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(create.status, StatusCode::FORBIDDEN);
+}
+
+/// A gate for the browser test: any live session admits the preview's
+/// viewer, and the provider is the test's second site.
+struct BrowserGate {
+    location: String,
+}
+
+impl Gate for BrowserGate {
+    type SignedIn = String;
+
+    fn admits(&self, session: Session<String>) -> BoxFuture<'_, Admit<Viewer>> {
+        let admit = match session {
+            Session::Live(_) => Admit::Yes(viewer_with(kkt_api_agent::Scope::Server, "user-alice")),
+            Session::Absent | Session::Ended => Admit::No("sign in first".to_string()),
+        };
+        Box::pin(std::future::ready(admit))
+    }
+
+    fn sign_in(&self, _key: &str) -> SignIn<String> {
+        SignIn::Refused(SignInRefused::new("no key sign-in here"))
+    }
+}
+
+impl RedirectGate for BrowserGate {
+    fn start_redirect(&self) -> BoxFuture<'_, Redirect> {
+        let redirect = Redirect::To {
+            location: self.location.clone(),
+            pending: b"kept-state".to_vec(),
+        };
+        Box::pin(std::future::ready(redirect))
+    }
+
+    fn finish_redirect<'a>(
+        &'a self,
+        _query: &'a str,
+        _pending: Vec<u8>,
+    ) -> BoxFuture<'a, SignIn<String>> {
+        Box::pin(std::future::ready(SignIn::Admitted("alice".to_string())))
+    }
+}
+
+/// A Chromium binary for the browser test, when this machine has one:
+/// `KKT_TEST_CHROMIUM`, then the usual names, then a Playwright cache.
+fn chromium() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("KKT_TEST_CHROMIUM") {
+        return Some(std::path::PathBuf::from(path));
+    }
+    for name in ["google-chrome", "chromium", "chromium-browser"] {
+        if let Ok(found) = std::process::Command::new("which").arg(name).output()
+            && found.status.success()
+        {
+            let text = String::from_utf8_lossy(&found.stdout);
+            if let Some(line) = text.lines().next() {
+                return Some(std::path::PathBuf::from(line.trim()));
+            }
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let cache = std::path::PathBuf::from(home).join(".cache/ms-playwright");
+    let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(cache)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .flat_map(|folder| {
+            [
+                folder.join("chrome-headless-shell-linux-arm64/chrome-headless-shell"),
+                folder.join("chrome-headless-shell-linux-arm64/headless_shell"),
+                folder.join("chrome-linux/headless_shell"),
+                folder.join("chrome-linux/chrome"),
+                folder.join("chrome-linux-arm64/chrome"),
+            ]
+        })
+        .filter(|path| path.exists())
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+/// The whole round trip in a real browser, across two sites: the page
+/// on one host, the provider on another. Only the browser can say
+/// whether the session cookie set at the callback is carried into the
+/// page after the cross-site return; a hand-supplied cookie in a test
+/// request cannot. Without a Chromium on the machine the test says
+/// so and does not run; `KKT_TEST_CHROMIUM` names one.
+#[tokio::test]
+async fn the_browser_round_trip_across_two_sites() {
+    use axum::routing::get as route_get;
+    let Some(browser) = chromium() else {
+        eprintln!("no Chromium found (set KKT_TEST_CHROMIUM); browser round trip not run");
+        return;
+    };
+    let page_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("page listener");
+    let page_addr = page_listener.local_addr().expect("page address");
+    let provider = axum::Router::new().route(
+        "/authorize",
+        route_get(move || async move {
+            axum::response::Redirect::temporary(&format!(
+                "http://{page_addr}/auth/callback?code=ok"
+            ))
+        }),
+    );
+    let provider_listener = tokio::net::TcpListener::bind("127.0.0.2:0")
+        .await
+        .expect("provider listener");
+    let provider_addr = provider_listener.local_addr().expect("provider address");
+    let site = router_with_redirect(
+        preview() as Arc<dyn OperatorApi>,
+        AllowedHosts::new(&[]).expect("loopback hosts"),
+        Arc::new(BrowserGate {
+            location: format!("http://{provider_addr}/authorize"),
+        }),
+        sessions(Access::SignIn),
+        Arc::new(kkt_log::testing::CapturedLog::default()),
+        Settings::DEFAULT,
+        config(Duration::from_secs(600)),
+    )
+    .expect("sign-in sessions");
+    let page_server = tokio::spawn(async move {
+        axum::serve(page_listener, site).await.expect("page server");
+    });
+    let provider_server = tokio::spawn(async move {
+        axum::serve(provider_listener, provider)
+            .await
+            .expect("provider server");
+    });
+
+    let profile = std::env::temp_dir().join(format!("kkt-web-browser-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&profile);
+    std::fs::create_dir_all(&profile).expect("a browser profile");
+    let output = tokio::process::Command::new(&browser)
+        .args([
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--dump-dom",
+            &format!("--user-data-dir={}", profile.display()),
+            &format!("http://{page_addr}/history"),
+        ])
+        .output()
+        .await
+        .expect("Chromium runs");
+    page_server.abort();
+    provider_server.abort();
+    let _ = std::fs::remove_dir_all(&profile);
+    let dom = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        dom.contains("Kashkeshet"),
+        "the browser ends on the page, not in a sign-in loop: {dom}"
+    );
+    assert!(
+        !dom.contains("ERR_TOO_MANY_REDIRECTS"),
+        "the browser ends on the page, not in a sign-in loop: {dom}"
+    );
 }

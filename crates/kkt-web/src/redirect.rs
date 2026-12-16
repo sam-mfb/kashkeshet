@@ -11,7 +11,7 @@
 //! viewer must still be the viewer the request began with.
 
 use crate::gate::{Admit, Gate, SignIn, SignInRefused, Viewer};
-use crate::sessions::{Held, Sessions};
+use crate::sessions::{Held, Session, Sessions};
 use crate::sign_in::{self, EVENTS_PATH};
 use crate::viewing::ViewerApi;
 use crate::{ErrorPage, page};
@@ -20,7 +20,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures::future::BoxFuture;
-use kkt_log::Log;
+use kkt_log::{Field, Level, Log};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -68,6 +68,11 @@ pub struct RedirectSignIn {
     pub callback_path: String,
     /// How long a pending sign-in is kept.
     pub pending_lifetime: Duration,
+    /// Whether this listener is reached over HTTPS, from the
+    /// configured public address: both of its cookies are marked
+    /// `Secure`. It is never read from a request, whose `Host` a
+    /// proxy that ends TLS can rewrite.
+    pub secure: bool,
 }
 
 /// Sessions made with `Access::Open`, handed to
@@ -144,15 +149,52 @@ impl Pending {
     }
 }
 
+/// The highest level a response has read at, as it was read. Put on
+/// the request by the redirect page's admission, raised by a page
+/// that reads a higher level's record (the front page and the history
+/// read this server run), and read by the recheck before the answer
+/// is sent: a page is checked at the level of what it actually read,
+/// not only at its route's level.
+#[derive(Clone)]
+pub(crate) struct RequiredLevel(pub Arc<Mutex<kkt_api_agent::Scope>>);
+
+impl RequiredLevel {
+    pub(crate) fn new() -> RequiredLevel {
+        RequiredLevel(Arc::new(Mutex::new(kkt_api_agent::Scope::Swarm)))
+    }
+
+    /// Records a read at `level`, when it is higher than so far.
+    pub(crate) fn raise(&self, level: kkt_api_agent::Scope) {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if level > *held {
+            *held = level;
+        }
+    }
+
+    fn get(&self) -> kkt_api_agent::Scope {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// A check that the viewer a request began with is still admitted, for
 /// the same session. Put on the request by the redirect page's
 /// admission, and asked again before each answer is sent.
 #[derive(Clone)]
-pub(crate) struct Recheck(pub Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>);
+pub(crate) struct Recheck {
+    check: Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>,
+    watch: Arc<dyn Fn() -> Option<crate::SessionEnd> + Send + Sync>,
+}
 
 impl Recheck {
     pub(crate) async fn passes(&self) -> bool {
-        (self.0)().await
+        (self.check)().await
+    }
+
+    /// A watch that finishes when the request's session is ended, for
+    /// a live feed, which closes at once rather than at its next
+    /// notice. `None` when the request carried no session.
+    pub(crate) fn session_end(&self) -> Option<crate::SessionEnd> {
+        (self.watch)()
     }
 }
 
@@ -166,20 +208,53 @@ pub(crate) struct RedirectSite<S> {
     pub log: Arc<dyn Log>,
 }
 
-/// The path a viewer asked for, kept as the return path: a path with
-/// its query, on the page's own origin only. Anything else — a full
-/// address, a protocol-relative path, the callback itself — becomes
-/// `/`, so a saved path can never send a signed-in viewer elsewhere or
-/// back into sign-in.
+/// Where signing out lives, which a return path may not name either:
+/// it would end the session the callback just started.
+const LOGOUT_PATH: &str = "/logout";
+
+/// The path a viewer asked for, kept as the return path. It is kept
+/// only if it starts with a single `/`, has no backslash and no
+/// control character, and is not the callback or the logout; the
+/// saved text is the path with its query. Anything else — an
+/// absolute-form target, a protocol-relative path, a backslash a
+/// browser would read as a separator — becomes `/`, so a saved path
+/// can never send a signed-in viewer to another origin, back into
+/// sign-in, or straight back out.
 pub(crate) fn return_path(uri: &axum::http::Uri, callback_path: &str) -> String {
+    if uri.scheme().is_some() || uri.authority().is_some() {
+        return "/".to_string();
+    }
     let Some(path_and_query) = uri.path_and_query() else {
         return "/".to_string();
     };
+    let text = path_and_query.as_str();
     let path = path_and_query.path();
-    if !path.starts_with('/') || path.starts_with("//") || path == callback_path {
+    if !text.starts_with('/')
+        || text.starts_with("//")
+        || text.bytes().any(|b| b == b'\\' || b.is_ascii_control())
+        || path == callback_path
+        || path == LOGOUT_PATH
+    {
         return "/".to_string();
     }
-    path_and_query.to_string()
+    text.to_string()
+}
+
+/// What a viewer is told when sign-in cannot start or finish: one
+/// fixed sentence. The gate's reason is the provider's text, which
+/// can hold anything; it goes to the log, never to the browser. No
+/// query text, code or token is logged with it.
+pub(crate) const SIGN_IN_FAILED: &str =
+    "Signing in did not work. Please go back to the page you wanted and try again.";
+
+/// Records why a sign-in failed, for the operator to find.
+fn log_failure(log: &Arc<dyn Log>, reason: &str) {
+    log.record(
+        Level::Error,
+        module_path!(),
+        format_args!("sign-in by redirect failed"),
+        &[Field::display("reason", &reason)],
+    );
 }
 
 /// Sends a viewer who must sign in on the redirect round trip, or
@@ -187,7 +262,7 @@ pub(crate) fn return_path(uri: &axum::http::Uri, callback_path: &str) -> String 
 pub(crate) async fn begin_redirect<S: Held>(
     site: &RedirectSite<S>,
     return_path: String,
-    headers: &HeaderMap,
+    _headers: &HeaderMap,
 ) -> Response {
     match site.gate.start_redirect().await {
         Redirect::To { location, pending } => {
@@ -204,23 +279,21 @@ pub(crate) async fn begin_redirect<S: Held>(
                             &site.sign_in,
                             &id,
                             site.sign_in.pending_lifetime,
-                            sign_in::secure(headers),
+                            site.sign_in.secure,
                         ),
                     ),
                 ],
             )
                 .into_response()
         }
-        Redirect::NotOffered => redirect_error(
-            &site.log,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "sign-in by redirect is not offered",
-        ),
-        Redirect::Failed(reason) => redirect_error(
-            &site.log,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &reason.to_string(),
-        ),
+        Redirect::NotOffered => {
+            log_failure(&site.log, "sign-in by redirect is not offered");
+            redirect_error(&site.log, StatusCode::INTERNAL_SERVER_ERROR, SIGN_IN_FAILED)
+        }
+        Redirect::Failed(reason) => {
+            log_failure(&site.log, &reason.to_string());
+            redirect_error(&site.log, StatusCode::INTERNAL_SERVER_ERROR, SIGN_IN_FAILED)
+        }
     }
 }
 
@@ -250,6 +323,27 @@ fn pending_cookie(sign_in: &RedirectSignIn, id: &str, lifetime: Duration, secure
     )
 }
 
+/// The redirect page's session cookie: host-only, `HttpOnly` and
+/// `SameSite=Lax`, so it survives the cross-site return from the
+/// provider, which `Strict` would not. `Lax` is safe here because no
+/// `GET` on this page changes anything and every `POST`, signing out
+/// included, checks its form token. `Secure` comes from the
+/// listener's configured address, never from a request.
+fn session_cookie(sign_in: &RedirectSignIn, id: &str, lifetime: Duration) -> String {
+    let secure = if sign_in.secure { " Secure;" } else { "" };
+    format!(
+        "{}={id}; Path=/; HttpOnly; SameSite=Lax;{secure} Max-Age={}",
+        sign_in.session_cookie,
+        lifetime.as_secs()
+    )
+}
+
+/// Clears the redirect page's session cookie.
+fn clear_session_cookie(name: &str, secure: bool) -> String {
+    let secure = if secure { " Secure;" } else { "" };
+    format!("{name}=; Path=/; HttpOnly; SameSite=Lax;{secure} Max-Age=0")
+}
+
 /// Clears the pending cookie.
 fn clear_pending_cookie(sign_in: &RedirectSignIn) -> String {
     format!(
@@ -276,7 +370,16 @@ pub(crate) async fn admit_redirect<S: Held>(
 ) -> Response {
     let headers = request.headers().clone();
     let session_id = sign_in::session_cookie_named(&headers, &site.sign_in.session_cookie);
+    // Admission on this page requires a live session of its own: a
+    // gate that would admit a request with none is never asked.
     let session = site.sessions.session(session_id.as_deref());
+    if !matches!(session, Session::Live(_)) {
+        if request.uri().path() == EVENTS_PATH {
+            return (StatusCode::UNAUTHORIZED, "sign in first").into_response();
+        }
+        let path = return_path(request.uri(), &site.sign_in.callback_path);
+        return begin_redirect(&site, path, &headers).await;
+    }
     match site.gate.admits(session).await {
         Admit::Yes(viewer) => {
             let in_swarm = site.api.in_swarm_operator(viewer.swarm.clone());
@@ -284,12 +387,15 @@ pub(crate) async fn admit_redirect<S: Held>(
                 api: in_swarm,
                 operator: viewer.operator.clone(),
             });
+            let required = RequiredLevel::new();
+            request.extensions_mut().insert(required.clone());
             let recheck = recheck_for(
                 site.gate.clone(),
                 site.sessions.clone(),
                 session_id.clone(),
                 viewer,
                 page_level(request.uri().path()),
+                required,
             );
             request.extensions_mut().insert(recheck.clone());
             let is_feed = request.uri().path() == EVENTS_PATH;
@@ -341,27 +447,39 @@ pub(crate) fn recheck_for<S: Held>(
     session_id: Option<String>,
     expected: Viewer,
     level: kkt_api_agent::Scope,
+    required: RequiredLevel,
 ) -> Recheck {
-    Recheck(Arc::new(move || {
-        let gate = gate.clone();
-        let sessions = sessions.clone();
-        let session_id = session_id.clone();
-        let expected = expected.clone();
-        Box::pin(async move {
-            let session = sessions.session(session_id.as_deref());
-            match gate.admits(session).await {
-                Admit::Yes(viewer) => {
-                    viewer.swarm == expected.swarm
-                        && viewer.operator.user() == expected.operator.user()
-                        && viewer
-                            .operator
-                            .may_at(kkt_api_agent::Permission::Read, level)
-                            .is_ok()
+    let watch_sessions = sessions.clone();
+    let watch_id = session_id.clone();
+    Recheck {
+        watch: Arc::new(move || watch_id.as_deref().map(|id| watch_sessions.session_end(id))),
+        check: Arc::new(move || {
+            let gate = gate.clone();
+            let sessions = sessions.clone();
+            let session_id = session_id.clone();
+            let expected = expected.clone();
+            let required = required.clone();
+            Box::pin(async move {
+                // A recheck, like admission, requires the session
+                // itself to be live, whatever the gate would say.
+                let session = sessions.session(session_id.as_deref());
+                if !matches!(session, Session::Live(_)) {
+                    return false;
                 }
-                Admit::No(_) | Admit::Refused(_) => false,
-            }
-        })
-    }))
+                match gate.admits(session).await {
+                    Admit::Yes(viewer) => {
+                        viewer.swarm == expected.swarm
+                            && viewer.operator.user() == expected.operator.user()
+                            && viewer
+                                .operator
+                                .may_at(kkt_api_agent::Permission::Read, level.max(required.get()))
+                                .is_ok()
+                    }
+                    Admit::No(_) | Admit::Refused(_) => false,
+                }
+            })
+        }),
+    }
 }
 
 /// The provider's return. Takes the pending state back exactly once,
@@ -398,12 +516,7 @@ pub(crate) async fn callback<S: Held>(
             let mut response =
                 (StatusCode::SEE_OTHER, [(header::LOCATION, return_path)]).into_response();
             for cookie in [
-                sign_in::cookie_with_name(
-                    &site.sign_in.session_cookie,
-                    &session_id,
-                    site.sessions.lifetime(),
-                    sign_in::secure(&headers),
-                ),
+                session_cookie(&site.sign_in, &session_id, site.sessions.lifetime()),
                 clear_pending_cookie(&site.sign_in),
             ] {
                 response.headers_mut().append(
@@ -414,8 +527,8 @@ pub(crate) async fn callback<S: Held>(
             response
         }
         SignIn::Refused(reason) => {
-            let mut response =
-                redirect_error(&site.log, StatusCode::UNAUTHORIZED, &reason.to_string());
+            log_failure(&site.log, &reason.to_string());
+            let mut response = redirect_error(&site.log, StatusCode::UNAUTHORIZED, SIGN_IN_FAILED);
             response.headers_mut().append(
                 header::SET_COOKIE,
                 clear_pending_cookie(&site.sign_in)
@@ -443,7 +556,10 @@ pub(crate) async fn logout_redirect(
             .into_response();
     }
     let session = sign_in::session_cookie_named(&headers, forms.session_cookie_name());
-    if forms.let_in(session.as_deref()).await {
+    // A live session ends, whatever the gate would say of it now: a
+    // viewer the gate no longer admits can still sign out, and doing
+    // so closes their feeds. The form token is still required.
+    if forms.session_live(session.as_deref()) {
         if let Err(refusal) = change {
             return refusal;
         }
@@ -457,12 +573,7 @@ pub(crate) async fn logout_redirect(
             (header::LOCATION, "/".to_string()),
             (
                 header::SET_COOKIE,
-                sign_in::cookie_with_name(
-                    forms.session_cookie_name(),
-                    "",
-                    Duration::ZERO,
-                    sign_in::secure(&headers),
-                ),
+                clear_session_cookie(forms.session_cookie_name(), forms.cookie_secure()),
             ),
         ],
     )

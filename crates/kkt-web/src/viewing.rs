@@ -13,6 +13,8 @@
 //! [`Pages`]: super::Pages
 
 use super::gate::{Admit, Gate, SignIn};
+#[cfg(feature = "multi_org")]
+use super::sessions::Session;
 use super::sessions::{Held, Sessions};
 use super::sign_in::{EVENTS_PATH, LOGIN_PATH, session_cookie};
 use axum::extract::{Request, State};
@@ -79,6 +81,19 @@ pub(crate) trait Forms: Send + Sync {
     /// The name of the cookie that carries a session ID for this page.
     fn session_cookie_name(&self) -> &str;
 
+    /// Whether this page's session cookie is marked `Secure` by
+    /// configuration. Only sign-in by redirect reads it (from its
+    /// listener's configured address); the key page works its own out
+    /// from each request, as it always has.
+    #[cfg(feature = "multi_org")]
+    fn cookie_secure(&self) -> bool;
+
+    /// Whether the session with this ID is live, whatever the gate
+    /// would say of it now. Signing out ends a live session even when
+    /// the gate no longer admits its holder.
+    #[cfg(feature = "multi_org")]
+    fn session_live(&self, session_id: Option<&str>) -> bool;
+
     /// Whether the viewer with this session (if any) was let in: admitted,
     /// or refused for who they are ([`Admit::Refused`]). Either way their
     /// session is live, and signing out ends it.
@@ -108,11 +123,24 @@ pub(crate) struct GateForms<S> {
     pub sessions: Arc<Sessions<S>>,
     /// The name of the cookie that carries a session ID.
     pub session_cookie: String,
+    /// Whether the session cookie is marked `Secure` by configuration.
+    #[cfg(feature = "multi_org")]
+    pub cookie_secure: bool,
 }
 
 impl<S: Held> Forms for GateForms<S> {
     fn session_cookie_name(&self) -> &str {
         &self.session_cookie
+    }
+
+    #[cfg(feature = "multi_org")]
+    fn cookie_secure(&self) -> bool {
+        self.cookie_secure
+    }
+
+    #[cfg(feature = "multi_org")]
+    fn session_live(&self, session_id: Option<&str>) -> bool {
+        matches!(self.sessions.session(session_id), Session::Live(_))
     }
 
     fn let_in<'a>(&'a self, session_id: Option<&'a str>) -> BoxFuture<'a, bool> {
