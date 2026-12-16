@@ -179,7 +179,7 @@ jobs:
           python3 .github/scripts/check-release.py x86_64-unknown-linux-gnu
       - name: Fetch Docker base images
         run: |
-          bash .github/scripts/prepare-docker-bases.sh linux/amd64 "$RUNNER_TEMP/docker-bases" > "$RUNNER_TEMP/docker-contexts"
+          bash .github/scripts/prepare-docker-bases.sh linux/amd64 > "$RUNNER_TEMP/docker-contexts"
       - name: Build and check the Docker image
         run: |
           args=()
