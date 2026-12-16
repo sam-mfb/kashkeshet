@@ -7,11 +7,19 @@
 //! records every level shares are kkt-records'.
 //!
 //! The feature `multi_org` adds what only a product with several orgs uses:
-//! making orgs, the swarms in them and users, and users' announcements.
+//! org and user management, atomic product writes, and access endings.
 
+#[cfg(feature = "multi_org")]
+mod atomic;
+#[cfg(feature = "multi_org")]
+mod endings;
 #[cfg(feature = "multi_org")]
 mod orgs;
 
+#[cfg(feature = "multi_org")]
+pub use atomic::*;
+#[cfg(feature = "multi_org")]
+pub use endings::*;
 #[cfg(feature = "multi_org")]
 pub use orgs::*;
 

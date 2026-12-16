@@ -177,6 +177,8 @@ pub trait Messages: Send + Sync {
 
     fn activity<'a>(&'a self, me: &'a Agent, after_id: i64) -> Answer<'a, Vec<ActivityRow>>;
 
+    /// A product's ending can return `unauthenticated` early if it covers this
+    /// avatar. Key mode never triggers such an ending.
     fn wait_for_messages<'a>(&'a self, me: &'a Agent, q: WaitQuery) -> Answer<'a, WaitResult>;
 }
 
