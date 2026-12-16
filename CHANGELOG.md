@@ -40,11 +40,15 @@ the section for `X.Y.Z`.
 - **Ties in last-seen order follow registration time, then handle.** This can
   change the order of avatars last seen in the same second, including when
   their registration times match or the clock went backward between registrations.
-- **An older running server keeps control of its database.** `kkt agent revoke`
-  and `kkt lanes import` refuse if they would have to upgrade a database that
-  the old server has open. Restart the server on the new version or stop it,
-  then run the command again. To end an avatar's access immediately, hide
-  it on the running server's web page.
+- **Local commands back up an older database before upgrading it.**
+  `kkt agent list`, `kkt agent revoke`, `kkt lanes export`, `kkt lanes import`,
+  and setup's local lane import take the same database-only backup as
+  `kkt serve`. They report the backup and upgrade on standard error and
+  respect `upgrade_backups_kept` in the serve configuration. If the old
+  server has the database open, they refuse and leave it unchanged.
+  Restart the server on the new version or stop it, then run the command
+  again. To revoke an avatar immediately, hide it on the running server's
+  web page. `kkt backup` and `kkt watch` never upgrade the database.
 - **A successful upgrade keeps its new backup.** It counts toward the backup
   limit and is kept even if the system clock puts its name before older
   backups. Older backups are pruned after a successful upgrade. For a
@@ -86,7 +90,9 @@ The new product-facing APIs use `multi_org`, off by default, where noted.
   methods. `Schema::latest_plans` describes the resulting schema.
 - **`kkt-db-sqlite`.** `SqlitePlace` gains `pending_plans`,
   `migrate_plans`, `open_plans`, `create_plans`, `open_snapshot_plans`,
-  and `snapshot_has_table`. Use `upgrade_staged` to upgrade on a copy,
+  and `snapshot_has_table`. `initialize_plans` creates tables for a new
+  database and refuses pending upgrades on an existing one. Use
+  `upgrade_staged` to upgrade on a copy,
   or `lock_for_upgrade` and the new `UpgradeLock` to make the backup and
   run the upgrade under one lock. Drop the lock before opening the database.
   Failures report the stage and whether the original changed through
@@ -101,10 +107,11 @@ The new product-facing APIs use `multi_org`, off by default, where noted.
   `remove_partial`, `remove_same`, and `unmark_all` and returns cleanup
   outcomes in `Tidied`. `Layout::before_upgrade_of` and
   `Layout::unfinished` carry the database's upgrade mark.
-- **`kkt-operator-commands`.** `Databases::open` now returns
-  `Result<kkt_rules::Db, OpenFailure>`, distinguishing an older database
-  that is in use from other failures. Exhaustive matches must handle
-  `lanes::DatabaseError::InUse` and `agent::AgentError::RevokeInUse`.
+- **`kkt-operator-commands`.** `Databases::open` takes the optional serve
+  config path and returns `OpeningDatabase`, a boxed future resolving to
+  `Result<kkt_rules::Db, OpenFailure>`. Await `lanes::local_operator` too.
+  Exhaustive matches must handle `lanes::DatabaseError::InUse` and
+  `agent::AgentError::RevokeInUse`.
 - **`kkt-rules`.** `start` now requires `ChangeLogRetention`. The kkt
   program sets it to 90 days. Open the rules' schema with `plan()` and the
   plan-aware database calls to reach core version 3. Message numbers are

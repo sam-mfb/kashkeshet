@@ -125,15 +125,23 @@ first, which upgrades it, then with this version.
 
 ### Local commands on a 1.1.0 database
 
-`kkt agent revoke` and `kkt lanes import` refuse to upgrade a database
-while the 1.1.0 server has it open. Restart the server on the new version
-or stop it, then run the command again. To end an avatar's access
-immediately, hide it on the running server's web page. Hiding also revokes
-the avatar's access.
+`kkt agent list`, `kkt agent revoke`, `kkt lanes export`, `kkt lanes import`,
+and the local lane import in `kkt setup --lanes` refuse to upgrade a
+database while a 1.1.0 server has it open. Restart the server on the new
+version or stop it, then run the command again. To revoke an avatar
+immediately, hide it on the running server's web page.
 
-With the server stopped, either command can upgrade the database on a copy
-before carrying out the requested change. Take a backup first if you want
-to return to 1.1.0. These commands leave backup creation to you.
+With the server stopped, these commands use the same database-only
+backup and staged upgrade as `kkt serve`. The backup goes in
+`upgrade-backups` beside the database. The commands print the backup
+path and upgrade progress on standard error. They stop before migrating
+if the serve config file is unreadable or the backup fails. They use
+`upgrade_backups_kept` from the selected config file. When there is no
+config file or retention setting, they keep five backups.
+
+If the database is already current, the local commands run as usual
+and leave any marks from an interrupted upgrade for `kkt serve`.
+`kkt backup` and `kkt watch` never upgrade the database.
 
 ## Restoring
 
