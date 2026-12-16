@@ -10,7 +10,7 @@ use kkt_admission::{Principal, ServerKey};
 use kkt_api_agent::{
     Agent, Audit, Code, Operator, OrgId, Permission, Permissions, RuleError, Scope, SwarmId, UserId,
 };
-use kkt_identity::{Identified, Identify, Identifying};
+use kkt_identity::{CredentialId, Identified, Identify, Identifying};
 use kkt_names::AdminName;
 
 /// Key mode: one swarm, `sw_main`; an agent is who its token says; anyone
@@ -78,6 +78,15 @@ impl KeyMode {
         match principal {
             Principal::Bearer(_) => Err(KeyMode::refuse_bearer()),
             Principal::Anyone | Principal::KeyHolder(_) => Ok(()),
+        }
+    }
+
+    /// Refuses every swarm but the one.
+    fn check_swarm(&self, swarm: &SwarmId) -> kkt_api_agent::Result<()> {
+        if *swarm == self.swarm {
+            Ok(())
+        } else {
+            Err(RuleError::new(Code::NotFound, "no such swarm"))
         }
     }
 
@@ -150,6 +159,44 @@ impl Identify for KeyMode {
                 swarm: self.swarm.clone(),
                 actor: self.operator_for(principal)?,
             })
+        })
+    }
+
+    /// `sw_main` is the only swarm; any other does not exist.
+    fn operator_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>> {
+        Box::pin(async move {
+            KeyMode::check_admitted(principal)?;
+            self.check_swarm(&swarm)?;
+            self.operator(principal).await
+        })
+    }
+
+    /// One answer covers every entry: there is one swarm, and a server's
+    /// keys do not change while it runs.
+    fn operators_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>> {
+        Box::pin(async move {
+            KeyMode::check_admitted(principal)?;
+            for swarm in swarms {
+                self.check_swarm(swarm)?;
+            }
+            let me = self.operator(principal).await?;
+            Ok(swarms.iter().map(|_| me.clone()).collect())
+        })
+    }
+
+    /// None: a key is the server's, not the caller's.
+    fn credential<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, Option<CredentialId>> {
+        Box::pin(async move {
+            KeyMode::check_admitted(principal)?;
+            Ok(None)
         })
     }
 }

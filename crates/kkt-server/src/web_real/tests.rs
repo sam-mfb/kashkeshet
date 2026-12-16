@@ -13,7 +13,7 @@ use kkt_api_operator::{ChannelChange, ChannelHidden, Left, Notice};
 use kkt_clock::Span;
 use kkt_clock::testing::FixedClock;
 use kkt_entropy::testing::SeqEntropy;
-use kkt_identity::{Identified, Identify, Identifying};
+use kkt_identity::{CredentialId, Identified, Identify, Identifying};
 use kkt_identity_keymode::KeyMode;
 use kkt_names as names;
 use kkt_rules::NewServerRun;
@@ -911,6 +911,29 @@ impl Identify for Elsewhere {
                 actor: KeyMode::admin_operator(None),
             })
         })
+    }
+
+    fn operator_in<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>> {
+        Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
+    }
+
+    fn operators_in<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>> {
+        Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
+    }
+
+    fn credential<'a>(
+        &'a self,
+        _principal: &'a Principal,
+    ) -> Identifying<'a, Option<CredentialId>> {
+        Box::pin(async { Err(RuleError::new(Code::Unauthenticated, "not here")) })
     }
 }
 
