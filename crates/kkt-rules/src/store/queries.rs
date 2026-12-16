@@ -215,9 +215,11 @@ fn members() -> Related {
     Related::new("memberships_v2", "channel_id", "id")
 }
 
-/// A channel row's messages.
-fn messages() -> Related {
-    Related::new("messages_v2", "channel_id", "id")
+/// Those messages of a channel row of `swarm` that meet `filter`. Naming
+/// the swarm, which is the channel's own, lets a database find the newest by
+/// its index.
+fn messages(swarm: &SwarmId, filter: Condition) -> Related {
+    Related::new("messages_v2", "channel_id", "id").filter(in_swarm(swarm).and(filter))
 }
 
 /// A channel's name or purpose contains `text`, ignoring ASCII case.
@@ -228,7 +230,7 @@ fn names_or_purpose(text: &str) -> Condition {
     ])
 }
 
-fn summary_fields(viewer: Option<i64>, after_id: Option<i64>) -> Vec<Field> {
+fn summary_fields(swarm: &SwarmId, viewer: Option<i64>, after_id: Option<i64>) -> Vec<Field> {
     let viewer_is_member = members().filter(by_id("agent_id", viewer));
     // Without `after_id` nothing is counted, and the count reads back as
     // `None`.
@@ -236,7 +238,7 @@ fn summary_fields(viewer: Option<i64>, after_id: Option<i64>) -> Vec<Field> {
         Some(after) => Condition::Gt(col("number"), after.into()),
         None => never(),
     };
-    let new_messages = Field::Count(messages().filter(newer));
+    let new_messages = Field::Count(messages(swarm, newer));
     vec![
         Field::Value(col("id")),
         Field::Value(col("name")),
@@ -542,7 +544,7 @@ impl Reader<'_> {
         hidden: bool,
     ) -> StoreResult<Option<ChannelSummary>> {
         let viewer = self.viewer_id(swarm, viewer)?;
-        let select = Select::new("channels_v2", summary_fields(viewer, after_id))
+        let select = Select::new("channels_v2", summary_fields(swarm, viewer, after_id))
             .filter(channel_key(swarm, id))
             .filter(eq("hidden", hidden));
         self.first(&select, |r| summary_from_row(r, after_id.is_some()))
@@ -1058,7 +1060,9 @@ impl Reader<'_> {
         .filter(opt(filter.until.as_deref(), |u| {
             Condition::Lt(col("created_at"), u.into())
         }))
-        .order(Sort::desc(col("number")))
+        // In a swarm, keys and numbers rise together, and a search index
+        // is read by key.
+        .order(Sort::desc(col("id")))
         .limit(limit(filter.limit));
         // Only this org's messages are looked through.
         let org = self.org_of(filter.scope.swarm())?;
@@ -1096,7 +1100,7 @@ impl Reader<'_> {
     /// time and sender. In no particular order.
     pub fn channel_use(&self, swarm: &SwarmId) -> StoreResult<Vec<ChannelUseRecord>> {
         let newest = |column| Field::Newest {
-            related: messages(),
+            related: messages(swarm, Condition::True),
             by: "number",
             column,
         };
@@ -1104,7 +1108,7 @@ impl Reader<'_> {
             "channels_v2",
             vec![
                 Field::Value(col("id")),
-                Field::Count(messages()),
+                Field::Count(messages(swarm, Condition::True)),
                 newest("created_at"),
                 newest("agent_id"),
             ],
