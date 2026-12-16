@@ -4,13 +4,13 @@
 //! /mcp-admin uses, in one swarm.
 //!
 //! A contract crate: traits and plain values. kkt-rules implements it. The
-//! records every level shares are kkt-api-agent's.
+//! records every level shares are kkt-records'.
 
-use kkt_api_agent::{
+use kkt_api_operator::OperatorApi;
+use kkt_records::{
     ActivityRow, AgentInfo, AgentView, Answer, ChannelInfo, ChannelNote, Members, MemoryEntry,
     MemoryList, Message, MessagePage, Operator, Page, ReadQuery, SwarmId, WaitResult,
 };
-use kkt_api_operator::OperatorApi;
 use serde::Serialize;
 use std::sync::Arc;
 

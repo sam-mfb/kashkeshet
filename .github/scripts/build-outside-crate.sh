@@ -41,8 +41,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# kkt-api-agent holds the records the shared operations take, SwarmId among
-# them.
+# kkt-api-agent also gives kkt-records' records, SwarmId among them.
 kkt-api-agent = { git = "$url", rev = "$rev" }
 kkt-rules = { git = "$url", rev = "$rev" }
 # kkt-server brings in the shared crates with build scripts
