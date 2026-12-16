@@ -48,6 +48,11 @@ fn org_reads(
         store.lane_version(org, LANE, 1)?,
         store.current_org_announcement(org)?,
     );
+    #[cfg(feature = "multi_org")]
+    out.push_str(&format!(
+        "announcements = {:?}\n",
+        store.org_announcements(org)?
+    ));
     for agent in ids.agents.iter().map(String::as_str).chain([ONLY_FAR]) {
         let taken = store.agent_name_taken(swarm, agent)?;
         out.push_str(&format!("{agent} taken = {taken}\n"));
