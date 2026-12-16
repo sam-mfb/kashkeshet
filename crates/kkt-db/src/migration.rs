@@ -2,8 +2,13 @@
 //!
 //! A store's tables come from a [`Set`]: a name and an ordered list of
 //! migrations, each a list of [`Step`]s. Every step adds something; none
-//! removes or rewrites, so a migration that has shipped stays true. A
-//! database records, for each set, how many of its migrations it has
+//! removes or rewrites, so a migration that has shipped stays true.
+//! A [`crate::CheckedMigration`] is the one way to remove anything. It
+//! replaces named tables with new ones, runs a read-only check for each
+//! replacement inside the same transaction, and drops only the tables
+//! whose replacement was checked. Any failure rolls the migration back.
+//!
+//! A database records, for each set, how many of its migrations it has
 //! applied, and applying one is one transaction with its record.
 //!
 //! A backend implements [`Evolve`]; its provided [`Evolve::migrate`]

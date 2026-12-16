@@ -6050,3 +6050,24 @@ async fn an_operator_bound_to_another_swarm_finds_nothing_and_changes_nothing() 
         .await
         .expect("its own swarm");
 }
+
+#[tokio::test]
+async fn only_an_operator_who_reaches_the_server_sees_the_run_in_the_overview() {
+    let (w, room, _) = world_to_operate().await;
+    for (operator, sees_run) in [
+        (reaching(Scope::Swarm, Some(SwarmId::main())), false),
+        (reaching(Scope::Org, Some(SwarmId::main())), false),
+        (reaching(Scope::Server, Some(SwarmId::main())), true),
+        (web_page(), true),
+    ] {
+        let overview = w
+            .rules
+            .overview(&operator, ACTIVITY_WINDOW, ACTIVITY_BUCKET)
+            .await
+            .expect("every one of them reads the swarm");
+        let who = operator.permissions.scope();
+        assert_eq!(overview.channels[0].info.id, room, "{who:?}");
+        assert_eq!(overview.agents.len(), 2, "{who:?}");
+        assert_eq!(overview.current_run.is_some(), sees_run, "{who:?}");
+    }
+}

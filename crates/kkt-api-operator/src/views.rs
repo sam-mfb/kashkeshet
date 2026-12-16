@@ -8,7 +8,8 @@ pub struct Overview {
     /// Most recently seen first.
     pub agents: Vec<AgentActivity>,
     /// This server run, if it is recorded (it always is for a running
-    /// server).
+    /// server) and the operator may read server runs: one whose scope is
+    /// its swarm or org gets `None`.
     pub current_run: Option<ServerRunInfo>,
     /// The server's time when this was read, so the page can tell how long
     /// ago things happened without trusting the viewer's clock.
