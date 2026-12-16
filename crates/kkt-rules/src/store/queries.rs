@@ -41,6 +41,14 @@ impl<'a> std::ops::Deref for Writer<'a> {
     }
 }
 
+#[cfg(feature = "multi_org")]
+impl Writer<'_> {
+    /// The same transaction, for a product's part of an atomic change.
+    pub(crate) fn connection(&self) -> &Connection<'_> {
+        self.0
+    }
+}
+
 /// How search excerpts are drawn: matches in `**`, `…` where the text is
 /// cut, a window of 12 words.
 const EXCERPT: Excerpt = Excerpt {
@@ -468,8 +476,20 @@ impl Reader<'_> {
         swarm: &SwarmId,
         handle: &str,
     ) -> StoreResult<Option<(i64, UserId)>> {
-        let select =
-            Select::columns("agents_v2", &["id", "owner"]).filter(self.avatar(swarm, handle)?);
+        self.avatar_owner_where(self.avatar(swarm, handle)?)
+    }
+
+    #[cfg(feature = "multi_org")]
+    pub(crate) fn visible_avatar_owner(
+        &self,
+        swarm: &SwarmId,
+        handle: &str,
+    ) -> StoreResult<Option<(i64, UserId)>> {
+        self.avatar_owner_where(self.avatar(swarm, handle)?.and(eq("hidden", false)))
+    }
+
+    fn avatar_owner_where(&self, filter: Condition) -> StoreResult<Option<(i64, UserId)>> {
+        let select = Select::columns("agents_v2", &["id", "owner"]).filter(filter);
         self.first(&select, |row| {
             Ok((row.get(0)?, UserId::new(row.get::<String>(1)?)))
         })

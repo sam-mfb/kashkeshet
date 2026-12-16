@@ -273,13 +273,31 @@ impl Rules {
 
         let grace = Span::from_std(self.settings().waiting_grace)
             .map_err(|e| RuleError::invalid(e.to_string()))?;
+        #[cfg(feature = "multi_org")]
+        let owner = if self.inner.product {
+            let handle = me.handle.clone();
+            Some(
+                self.db()
+                    .read(move |store, swarm| {
+                        store
+                            .visible_avatar_owner(swarm, &handle)?
+                            .map(|(_, owner)| owner)
+                            .ok_or_else(waiting::access_ended)
+                    })
+                    .await?,
+            )
+        } else {
+            None
+        };
         let guard = self.inner.waiting.start(
             &self.swarm,
             &me.handle,
             filter.clone(),
             self.inner.deps.clock.now(),
+            #[cfg(feature = "multi_org")]
+            owner,
         );
-        let result: Result<WaitResult> = async {
+        let wait = async {
             // Subscribe before the first look, so a message sent in between is not missed.
             let mut notices = self.subscribe();
             let clock = &self.inner.deps.clock;
@@ -317,12 +335,28 @@ impl Rules {
                     }
                 }
             }
+        };
+        #[cfg(feature = "multi_org")]
+        if self.inner.product {
+            let mut guard = guard;
+            let result = tokio::select! {
+                biased;
+                () = guard.ended() => return Err(waiting::access_ended()),
+                result = async { self.wait_with_lane(me, wait.await?).await } => result,
+            };
+            if result.is_ok() {
+                guard.finish(self.inner.deps.clock.now() + grace)?;
+            }
+            return result;
         }
-        .await;
+        let result: Result<WaitResult> = wait.await;
         if result.is_ok() {
-            guard.finish(self.inner.deps.clock.now() + grace);
+            guard.finish(self.inner.deps.clock.now() + grace)?;
         }
-        let mut result = result?;
+        self.wait_with_lane(me, result?).await
+    }
+
+    async fn wait_with_lane(&self, me: &Agent, mut result: WaitResult) -> Result<WaitResult> {
         // Looked up as the wait returns, so a version saved while it waited
         // is seen. A new version does not end the wait: only messages do.
         let handle = me.handle.clone();

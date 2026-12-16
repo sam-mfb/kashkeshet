@@ -66,11 +66,15 @@ mod administration;
 mod agent_api;
 mod agents;
 mod announcement;
+#[cfg(feature = "multi_org")]
+mod atomic;
 mod audit;
 mod auth;
 #[cfg(feature = "multi_org")]
 mod change_log;
 mod channels;
+#[cfg(feature = "multi_org")]
+mod endings;
 mod error;
 mod events;
 mod human;
@@ -102,6 +106,8 @@ pub use settings::{FLOOR, Problem, Settings};
 mod stale;
 mod startup;
 pub use startup::{NewServerRun, Startup, start};
+#[cfg(feature = "multi_org")]
+pub use startup::{ProductRules, start_for_product};
 
 mod waiting;
 mod wording;
