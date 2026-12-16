@@ -6,9 +6,9 @@
 use super::{temp_dir, v0_10_0, v1_1_0};
 use kkt_db::testing::{CheckedPlace, FastPlace, MemoryPlace};
 use kkt_db::{
-    Backend, BackendExt, CheckedMigration, ColumnType, Condition, Connection, DbError, Delete,
-    Field, Insert, Migration, Operand, Pair, Plan, Related, Schema, Select, Sort, Table, Value,
-    col, through,
+    Backend, BackendExt, CheckedMigration, Column, ColumnType, Condition, Connection,
+    ConstraintKind, DbError, Delete, Field, Insert, Migration, Operand, Pair, Plan, Related,
+    Schema, Select, Sort, Step, Table, Upgrade, Value, col, through,
 };
 use kkt_db_sqlite::{Options, SqlitePlace};
 use std::path::Path;
@@ -98,9 +98,10 @@ fn write(
     Ok(())
 }
 
-/// The fixture's database, at the core's version 2, in `place`.
-async fn fixture_in(place: &dyn CheckedPlace) -> Arc<dyn Backend> {
-    let dir = temp_dir("v1_1_0-by-org");
+/// The fixture's database, at the core's version 2, in `place`. `test` names
+/// the folder it is read from, so tests that run at once do not share one.
+async fn fixture_in(place: &dyn CheckedPlace, test: &str) -> Arc<dyn Backend> {
+    let dir = temp_dir(test);
     let path = v1_1_0::copy_fixture(dir.path(), "v1_1_0.sqlite");
     let file = SqlitePlace::new(&path, Options::DEFAULT)
         .open(&[kkt_rules::schema()])
@@ -306,7 +307,7 @@ async fn a_v1_1_0_database_moves_to_the_main_org_with_every_row() {
         Box::new(MemoryPlace::new()),
     ];
     for place in places {
-        let was = said(&*fixture_in(&*place).await).await;
+        let was = said(&*fixture_in(&*place, "v1_1_0-by-org").await).await;
         let applied = place.migrate_plans(&[kkt_rules::plan()]);
         let applied = applied.expect("version 3");
         assert_eq!((applied[0].from, applied[0].to), (2, 3));
@@ -414,4 +415,112 @@ fn a_file_whose_copy_goes_wrong_is_left_as_it_was() {
         std::fs::read(&path).expect("read the file") == before,
         "the file changed"
     );
+}
+
+/// The core as a later release may declare it: version 3, and then a
+/// version 4 that adds a column to a table version 3 made.
+fn a_later_core() -> Plan {
+    let mut plan = kkt_rules::plan();
+    plan.migrations
+        .push(Migration::Ordinary(vec![Step::AddColumn {
+            table: "agents_v2",
+            column: Column::text("later").default("not set"),
+        }]));
+    plan
+}
+
+/// A product's own tables, beside the core's and referring to one of them.
+fn a_products_own() -> Plan {
+    let stars = Table::new(
+        "stars",
+        vec![
+            Column::int("message_id").references("messages_v2", "id"),
+            Column::text("why"),
+        ],
+        vec!["message_id"],
+    );
+    Plan {
+        name: "product",
+        migrations: vec![Migration::Ordinary(vec![Step::AddTable(stars)])],
+    }
+}
+
+/// Upgrades a 1.1.0 database, which says `was`, with `migrate` to the later
+/// core and the product's tables, and checks both. It stops at version 3
+/// on the way if `stop` says so, as an install that ran 2.0 did.
+async fn a_later_upgrade_applies(
+    migrate: impl Fn(&[Plan]) -> Result<Vec<Upgrade>, DbError>,
+    open: impl Fn(&[Plan]) -> Result<Arc<dyn Backend>, DbError>,
+    was: Vec<Vec<Vec<Value>>>,
+    stop: bool,
+) {
+    let mut from = 2;
+    if stop {
+        migrate(&[kkt_rules::plan()]).expect("version 3");
+        from = 3;
+    }
+    let plans = [a_later_core(), a_products_own()];
+    let applied = migrate(&plans).expect("version 4");
+    let applied: Vec<_> = applied.iter().map(|u| (u.set, u.from, u.to)).collect();
+    assert_eq!(applied, [(plans[0].name, from, 4), ("product", 0, 1)]);
+    assert_eq!(migrate(&plans).expect("again"), []);
+
+    let db = open(&plans).expect("nothing is pending");
+    holds(&*db, was, V1_1_0).await;
+    for row in read(&*db, "agents_v2", vec![col("later")], vec![]).await {
+        assert_eq!(row, ["not set".into()]);
+    }
+    let star = |message: i64| {
+        let star = Insert::new("stars")
+            .value("message_id", message)
+            .value("why", "good");
+        BackendExt::write(&*db, move |c| c.insert(&star).map(drop))
+    };
+    let first = read(&*db, "messages_v2", vec![col("id")], vec![col("id")]).await;
+    let Value::Int(first) = first[0][0] else {
+        panic!("a message's key is an integer");
+    };
+    star(first).await.expect("a star on a message");
+    let none = star(1_000_000).await.expect_err("a star on no message");
+    assert!(
+        matches!(
+            none,
+            DbError::Constraint {
+                kind: ConstraintKind::Reference,
+                ..
+            }
+        ),
+        "{none}"
+    );
+}
+
+#[tokio::test]
+async fn a_later_version_and_a_products_tables_apply_after_version_3() {
+    for stop in [true, false] {
+        let places: [Box<dyn CheckedPlace>; 2] = [
+            Box::new(FastPlace::new().expect("a fast database")),
+            Box::new(MemoryPlace::new()),
+        ];
+        for place in places {
+            let was = said(&*fixture_in(&*place, "v1_1_0-later-in-memory").await).await;
+            a_later_upgrade_applies(
+                |p| place.migrate_plans(p),
+                |p| place.open_plans(p),
+                was,
+                stop,
+            )
+            .await;
+        }
+
+        let dir = temp_dir("v1_1_0-later");
+        let place = file(&v1_1_0::copy_fixture(dir.path(), "later.sqlite"));
+        let was = said(&*place.open(&[kkt_rules::schema()]).expect("version 2")).await;
+        a_later_upgrade_applies(
+            |p| place.migrate_plans(p),
+            |p| place.open_plans(p),
+            was,
+            stop,
+        )
+        .await;
+    }
 }

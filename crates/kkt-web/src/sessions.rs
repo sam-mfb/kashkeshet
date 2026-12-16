@@ -77,15 +77,18 @@ pub struct SessionEnd {
 }
 
 impl SessionEnd {
+    /// Whether the watched session has ended.
+    pub fn is_ended(&self) -> bool {
+        self.ended_so_far
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&self.wanted)
+    }
+
     /// Finishes once the watched session has ended.
     pub async fn ended(&mut self) {
         loop {
-            if self
-                .ended_so_far
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(&self.wanted)
-            {
+            if self.is_ended() {
                 return;
             }
             match self.watch.recv().await {

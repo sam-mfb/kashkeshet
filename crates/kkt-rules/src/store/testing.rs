@@ -11,11 +11,11 @@
 //! would tie a new row to the second must fail.
 //!
 //! Two reads look across swarms by design and are left out:
-//! [`Reader::agent_name_taken`] and [`Reader::channel_id_taken`], since
-//! handles and channel IDs are unique on the server. Message IDs are one
-//! sequence for the server, so the second swarm's messages leave gaps in
-//! the first's; the check seeds the first swarm completely before the
-//! second, so its IDs are the same in both rounds.
+//! [`Reader::agent_name_taken`], since handles are unique in an org, and
+//! [`Reader::channel_id_taken`], since channel IDs are unique on the server.
+//!
+//! [`orgs`] then does the same with a second org, which holds the same
+//! handles and lane names.
 //!
 //! For other crates' tests, [`memory`] gives the rules over kkt-db's
 //! in-memory database with the core's tables, after recording a test run;
@@ -28,7 +28,7 @@
 //! names them. The program's test that a database an older release left
 //! answers every read as that release did asks them all through one
 //! function, [`every_store_read`], and gets their answers as text;
-//! [`swarms_stay_apart_in`] runs the swarms check on any backend.
+//! [`swarms_stay_apart_in`] runs the swarms and orgs checks on any backend.
 
 use super::*;
 use crate::{DefaultWording, OperatorWording, Rules, Settings, Startup};
@@ -36,6 +36,8 @@ use kkt_clock::Clock;
 use kkt_db::testing::{FastPlace, FaultyBackend};
 use kkt_entropy::Entropy;
 use std::fmt::Debug;
+
+mod orgs;
 
 pub use super::reads::{Probes, every_store_read};
 
@@ -142,20 +144,24 @@ struct Seeded {
     messages: Vec<i64>,
 }
 
-/// Checks, in one write, that two swarms stay apart in `db`, a new database
-/// with the core's tables and nothing in them yet: every question and
-/// change the store makes, over whichever backend `db` is on. `Err` says
-/// what leaked or failed. For a test that runs the store on another backend
-/// than the stand-in, such as the program's on kkt-db-sqlite.
+/// Checks that two swarms of one org stay apart in `db`, a new database with
+/// the core's tables and nothing in them yet, and then that two orgs do:
+/// every question and change the store makes, over whichever backend `db` is
+/// on. `Err` says what leaked or failed. For a test that runs the store on
+/// another backend than the stand-in, such as the program's on
+/// kkt-db-sqlite.
 pub async fn swarms_stay_apart_in(db: &Db) -> Result<(), String> {
-    db.write(|w| Ok::<_, StoreError>(swarms_stay_apart(w)))
+    let (home, away, run_id) = db
+        .write(|w| Ok::<_, StoreError>(swarms_stay_apart(w)))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    orgs::orgs_stay_apart(db, home, away, run_id).await
 }
 
 /// Checks that two swarms stay apart in `store`, which must hold no
-/// avatars or channels yet. `Err` says what leaked.
-pub(crate) fn swarms_stay_apart(store: &Writer<'_>) -> Result<(), String> {
+/// avatars or channels yet, and returns both swarms' rows and the run they
+/// carry. `Err` says what leaked.
+fn swarms_stay_apart(store: &Writer<'_>) -> Result<(Seeded, Seeded, i64), String> {
     let fail = |e: StoreError| e.to_string();
     let run_id = store
         .insert_server_run(&NewServerRunRecord {
@@ -241,7 +247,7 @@ pub(crate) fn swarms_stay_apart(store: &Writer<'_>) -> Result<(), String> {
             "a change in one swarm reached another:\n  before: {was}\n  after:  {now}"
         ));
     }
-    Ok(())
+    Ok((home_rows, away_rows, run_id))
 }
 
 fn agent_names(tag: &str) -> Vec<String> {
@@ -263,7 +269,36 @@ fn channel_ids(tag: &str) -> Vec<String> {
 /// `<tag>-rev` (revoked); an open, a closed, a hidden and an ownerless
 /// channel, with notes, members and messages from avatars and the operator.
 fn seed(store: &Writer<'_>, swarm: &SwarmId, tag: &str, run_id: i64) -> StoreResult<Seeded> {
-    let agents = agent_names(tag);
+    let owned = Owned {
+        swarm,
+        owner: &UserId::main(),
+        handles: tag,
+    };
+    seed_for(store, owned, tag, run_id)
+}
+
+/// Where rows are seeded, who owns their avatars, and the tag in the
+/// avatars' handles.
+struct Owned<'a> {
+    swarm: &'a SwarmId,
+    owner: &'a UserId,
+    handles: &'a str,
+}
+
+/// As [`seed`], with the avatars' handles tagged apart from everything else.
+fn seed_for(
+    store: &Writer<'_>,
+    Owned {
+        swarm,
+        owner,
+        handles,
+    }: Owned<'_>,
+    tag: &str,
+    run_id: i64,
+) -> StoreResult<Seeded> {
+    let agents = agent_names(handles);
+    // A token is one avatar's on the whole server.
+    let whose = if handles == tag { "" } else { tag };
     let channels = channel_ids(tag);
     let [ann, bob, hid, rev] = [&agents[0], &agents[1], &agents[2], &agents[3]];
     let [open, closed, hidden, ownerless] =
@@ -271,11 +306,11 @@ fn seed(store: &Writer<'_>, swarm: &SwarmId, tag: &str, run_id: i64) -> StoreRes
     for name in &agents {
         store.insert_agent(
             swarm,
-            &UserId::main(),
+            owner,
             &NewAgentRecord {
                 name: name.clone(),
-                token_hash: Some(format!("token of {name}").into_bytes()),
-                recovery_hash: Some(format!("code of {name}").into_bytes()),
+                token_hash: Some(format!("{whose}token of {name}").into_bytes()),
+                recovery_hash: Some(format!("{whose}code of {name}").into_bytes()),
                 created_at: AT.into(),
                 last_seen: Some(AT.into()),
                 run_id,
