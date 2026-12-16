@@ -8,7 +8,7 @@
 //! the file only for a change that is meant to alter an answer, with
 //! `UPDATE_READS=1 cargo test --test migrations`, and review the diff.
 
-use super::{old_names, temp_dir};
+use super::{common, old_names, temp_dir};
 use kkt_rules::testing::{self, Memory, Probes};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -270,7 +270,9 @@ async fn reads_after_opening(test: &str) -> String {
     let dir = temp_dir(test);
     let path = dir.join("v0_10_0.db");
     make(&path);
-    let db = kashkeshet::machine::database::open(&path).expect("open the 0.10.0 database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open the 0.10.0 database");
     testing::every_store_read(&db, &probes())
         .await
         .expect("every read")
@@ -384,7 +386,11 @@ async fn a_v0_10_0_database_becomes_exactly_what_a_new_one_is() {
     let dir = temp_dir("v0_10_0-shape");
     let path = dir.join("v0_10_0.db");
     make(&path);
-    drop(kashkeshet::machine::database::open(&path).expect("open the 0.10.0 database"));
+    drop(
+        common::open_upgrading(&path)
+            .await
+            .expect("open the 0.10.0 database"),
+    );
     let adopted = shape(&path);
     let (empty, used) = new_shapes("v0_10_0-shape-new").await;
     assert_eq!(adopted, used);
@@ -435,7 +441,9 @@ async fn a_next_database_with_swarms_is_adopted_too() {
         Some(("22".to_string(), "core 3".to_string())),
         "adopting is an upgrade, which the backup before it must see"
     );
-    let db = kashkeshet::machine::database::open(&path).expect("open next's database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open next's database");
     let reads = testing::every_store_read(&db, &probes())
         .await
         .expect("every read");
@@ -511,7 +519,7 @@ async fn a_v0_10_0_database_upgrades_on_a_copy() {
     let opened = again("opened.db");
     let mut reads = Vec::new();
     for path in [&path, &opened] {
-        let db = kashkeshet::machine::database::open(path).expect("open");
+        let db = common::open_upgrading(path).await.expect("open");
         let answers = testing::every_store_read(&db, &probes())
             .await
             .expect("every read");
@@ -550,7 +558,9 @@ async fn ids_and_versions_keep_rising_after_adoption() {
         .expect("a counter past the largest row");
         (newest, version + 50)
     };
-    let db = kashkeshet::machine::database::open(&path).expect("open the 0.10.0 database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open the 0.10.0 database");
     let rules = rules_on(db).await;
     let amber = rules
         .authenticate(Some(TOKENS[0].1))
@@ -594,7 +604,7 @@ async fn adopting_a_million_messages() {
         .expect("a million messages");
     }
     let started = std::time::Instant::now();
-    drop(kashkeshet::machine::database::open(&path).expect("adopt"));
+    drop(common::open_upgrading(&path).await.expect("adopt"));
     println!("adopting a million messages took {:?}", started.elapsed());
 }
 
@@ -682,7 +692,9 @@ async fn a_v0_10_0_database_gains_one_swarm_holding_every_avatar_and_channel() {
         (t, rows)
     };
 
-    let db = kashkeshet::machine::database::open(&path).expect("open the 0.10.0 database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open the 0.10.0 database");
     drop(db);
 
     let conn = Connection::open(&path).expect("reopen");
@@ -833,7 +845,7 @@ async fn a_v0_10_0_database_with_something_unknown_is_refused_unchanged() {
             .execute_batch(extra)
             .expect("something kkt does not declare");
         let before = std::fs::read(&path).expect("read the file");
-        let err = match kashkeshet::machine::database::open(&path) {
+        let err = match common::open_upgrading(&path).await {
             Ok(_) => panic!("{test}: adopted"),
             Err(e) => e.to_string(),
         };

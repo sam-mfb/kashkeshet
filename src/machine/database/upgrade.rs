@@ -1,15 +1,13 @@
-//! Opening the server's database, with the upgrade an older one needs
-//! first: a backup beside it, the upgrade on a copy, and what becomes of
-//! the backups of starts that did not finish one. A service manager may
-//! start a failing server again and again, so a failed start leaves the
-//! disk as it found it, and no backup somebody may need is removed.
+//! Opening the local database, with a backup before any upgrade, an
+//! upgrade on a copy, and recovery of backups left by interrupted
+//! upgrades. Retrying a failed upgrade keeps any backup still needed.
 //!
 //! From looking for earlier backups until the last of them is tidied, the
 //! database is locked: a second start is refused before it makes or removes
 //! anything, and no mark comes off under a start that counts on it.
 
-use super::ServeError;
-use crate::machine::database::{self, Locked, PendingUpgrade};
+use super::{self as database, Locked, PendingError, PendingUpgrade};
+use crate::machine::settings::SettingsError;
 use kkt_backup::{self as backup, BackupError, Backups, Tidied, UnfinishedBackups};
 use kkt_backup_os::OsBackups;
 use kkt_clock::Clock;
@@ -19,21 +17,119 @@ use kkt_log::{Level, Log};
 use kkt_log_tracing::TracingLog;
 use kkt_provenance::Build;
 use kkt_rules::Db;
+use kkt_terminal::Terminal;
 use std::fmt::Arguments;
 use std::path::{Path, PathBuf};
 use tokio::task::JoinHandle;
 
-/// Opens the database file at `path`, creating it if needed. One with an
-/// older version's tables is backed up and upgraded first, and then those
-/// backups are pruned to the newest `keep`. Any failure to back up or
-/// upgrade stops the server.
-pub(super) async fn open(path: &Path, keep: usize, clock: &dyn Clock) -> Result<Db, ServeError> {
-    // Most starts need no upgrade, and so not the lock one takes.
-    let pending = database::pending_upgrade(path)?;
-    let folder = backup::upgrade_backup_folder(path)?;
-    match pending {
-        Some(found) => upgrade(path, &folder, found, keep, clock).await?,
-        None => settle_earlier(path, &folder),
+/// Where the upgrade reports progress.
+#[derive(Debug, Clone, Copy)]
+pub enum Report {
+    Server,
+    Command,
+}
+
+impl Report {
+    fn log(self, level: Level, said: Arguments<'_>) {
+        match self {
+            Self::Server => TracingLog.record(level, module_path!(), said, &[]),
+            Self::Command => Terminal.errors(format_args!("{said}\n")),
+        }
+    }
+
+    fn stopped(self) -> &'static str {
+        match self {
+            Self::Server => "the server did not start",
+            Self::Command => "the command stopped",
+        }
+    }
+}
+
+/// Why the database could not be opened with the required upgrade backup.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error(transparent)]
+    Database(#[from] database::OpenError),
+    #[error(transparent)]
+    Pending(#[from] PendingError),
+    #[error(transparent)]
+    Config(#[from] SettingsError),
+    #[error(transparent)]
+    BackupFolder(#[from] backup::FolderError),
+    #[error(
+        "the database needs upgrading (schema {from} to {to}), and kkt backs it up first, but \
+         the backup failed, so {} and the database is unchanged: {source}", report.stopped()
+    )]
+    BackupFirst {
+        report: Report,
+        from: String,
+        to: String,
+        #[source]
+        source: BackupError,
+    },
+    #[error("{}", upgrade_failed(*report, upgrade, source, backup.as_deref()))]
+    Upgrade {
+        report: Report,
+        upgrade: PendingUpgrade,
+        #[source]
+        source: Box<UpgradeError>,
+        backup: Option<PathBuf>,
+    },
+}
+
+impl OpenError {
+    pub fn in_use(&self) -> bool {
+        matches!(
+            self,
+            Self::Upgrade { source, .. }
+                if matches!(**source, UpgradeError::GuardHeld | UpgradeError::InUse(_))
+        )
+    }
+}
+
+fn upgrade_failed(
+    report: Report,
+    upgrade: &PendingUpgrade,
+    source: &UpgradeError,
+    backup: Option<&Path>,
+) -> String {
+    let mut said = format!(
+        "the database needs upgrading (schema {} to {}), and that failed, so {}: {source}",
+        upgrade.from,
+        upgrade.to,
+        report.stopped()
+    );
+    if source.unchanged() {
+        said.push_str("; the previous version of kkt still opens the database");
+    }
+    if let Some(backup) = backup {
+        said.push_str(&format!(
+            "; the backup made before the upgrade is {}",
+            backup.display()
+        ));
+    }
+    said
+}
+
+/// Opens the database, making an upgrade backup when needed. Commands read
+/// retention only before an upgrade and leave earlier marks alone otherwise.
+pub async fn open(
+    path: &Path,
+    keep: impl FnOnce() -> Result<usize, SettingsError>,
+    clock: &dyn Clock,
+    report: Report,
+) -> Result<Db, OpenError> {
+    match database::pending_upgrade(path)? {
+        Some(found) => {
+            let keep = keep()?;
+            let folder = backup::upgrade_backup_folder(path)?;
+            upgrade(path, &folder, found, keep, clock, report).await?;
+        }
+        None if matches!(report, Report::Server) => {
+            let folder = backup::upgrade_backup_folder(path)?;
+            settle_earlier(path, &folder, report);
+        }
+        None => {}
     }
     Ok(database::open(path)?)
 }
@@ -42,7 +138,7 @@ pub(super) async fn open(path: &Path, keep: usize, clock: &dyn Clock) -> Result<
 /// one that was killed between its upgrade and doing so. Another server may
 /// have the database open, or the disk may have no file locks; then they
 /// stay for a later start, which is no reason not to serve.
-fn settle_earlier(path: &Path, folder: &Path) {
+fn settle_earlier(path: &Path, folder: &Path, report: Report) {
     let database = match named(path) {
         Ok(database) => database,
         // No database yet, or one the open says more of.
@@ -51,13 +147,13 @@ fn settle_earlier(path: &Path, folder: &Path) {
     match BACKUPS.marked(folder, &database) {
         Ok(marked) if marked.is_empty() => {}
         Ok(_) => match database::lock_for_upgrade(path) {
-            Ok(_locked) => unmark_all(folder, &database),
-            Err(e) => log(
+            Ok(_locked) => unmark_all(folder, &database, report),
+            Err(e) => report.log(
                 Level::Debug,
                 format_args!("left the marks on the backups of an earlier upgrade: {e}"),
             ),
         },
-        Err(e) => log_untidied(&e),
+        Err(e) => log_untidied(&e, report),
     }
 }
 
@@ -69,11 +165,13 @@ async fn upgrade(
     found: PendingUpgrade,
     keep: usize,
     clock: &dyn Clock,
-) -> Result<(), ServeError> {
+    report: Report,
+) -> Result<(), OpenError> {
     let locked = match database::lock_for_upgrade(path) {
         Ok(locked) => locked,
         Err(source) => {
-            return Err(ServeError::Upgrade {
+            return Err(OpenError::Upgrade {
+                report,
                 upgrade: found,
                 source: Box::new(source),
                 backup: None,
@@ -82,34 +180,53 @@ async fn upgrade(
     };
     // Another start may have upgraded it in between.
     let pending = locked.pending_upgrade()?;
-    let refused = |source| ServeError::BackupFirst {
+    let refused = |source| OpenError::BackupFirst {
+        report,
         from: found.from.clone(),
         to: found.to.clone(),
         source,
     };
-    let database = named(path).map_err(refused)?;
     let Some(pending) = pending else {
-        unmark_all(folder, &database);
+        if matches!(report, Report::Server) {
+            let database = named(path).map_err(refused)?;
+            unmark_all(folder, &database, report);
+        }
         return Ok(());
     };
-    warn_if_space_is_short(path);
-    let own = back_up(path, folder, database.clone(), &locked, &pending, clock)?;
-    log(
+    let database = named(path).map_err(refused)?;
+    warn_if_space_is_short(path, report);
+    let own = back_up(
+        path,
+        folder,
+        database.clone(),
+        &locked,
+        &pending,
+        clock,
+        report,
+    )?;
+    let waiting = match report {
+        Report::Server => "the server does not answer until this ends",
+        Report::Command => "the command waits for this to finish",
+    };
+    report.log(
         Level::Info,
         format_args!(
-            "upgrading the database from schema {} to {}; the server does not answer until this ends, which can take a minute or more for a million messages",
+            "upgrading the database from schema {} to {}; {waiting}, which can take a minute or more for a million messages",
             pending.from, pending.to
         ),
     );
     if let Err(source) = locked.upgrade() {
-        return Err(failed(own, pending, source).await);
+        return Err(failed(own, pending, source, report).await);
     }
-    log(
+    report.log(
         Level::Info,
         format_args!("upgraded the database to {}", pending.to),
     );
-    prune(folder, keep);
-    unmark_all(folder, &database);
+    if matches!(report, Report::Command) {
+        wait_for_highest(own.recorded, report).await;
+    }
+    prune(folder, keep, report);
+    unmark_all(folder, &database, report);
     Ok(())
 }
 
@@ -133,16 +250,18 @@ fn back_up(
     locked: &Locked,
     pending: &PendingUpgrade,
     clock: &dyn Clock,
-) -> Result<Own, ServeError> {
-    let failed = |source| ServeError::BackupFirst {
+    report: Report,
+) -> Result<Own, OpenError> {
+    let failed = |source| OpenError::BackupFirst {
+        report,
         from: pending.from.clone(),
         to: pending.to.clone(),
         source,
     };
     // Before the new backup, so that what killed starts leave cannot add up.
     match BACKUPS.remove_partial(folder, &database) {
-        Ok(tidied) => log_tidied("removed the unfinished backup", tidied),
-        Err(e) => log(
+        Ok(tidied) => log_tidied("removed the unfinished backup", tidied, report),
+        Err(e) => report.log(
             Level::Warn,
             format_args!("could not look for unfinished backups: {e}"),
         ),
@@ -160,7 +279,7 @@ fn back_up(
     let written = OsBackups::new(|_: &Path, to: &Path| locked.copy_to(to))
         .write(folder, &layout)
         .map_err(failed)?;
-    log(
+    report.log(
         Level::Info,
         format_args!(
             "backed up the database to {} before upgrading it from schema {} to {}",
@@ -174,11 +293,15 @@ fn back_up(
     let replaced = match BACKUPS.remove_same(folder, &database, &written) {
         Ok(tidied) => {
             let any = !tidied.done.is_empty();
-            log_tidied("removed the backup of an unfinished upgrade", tidied);
+            log_tidied(
+                "removed the backup of an unfinished upgrade",
+                tidied,
+                report,
+            );
             any
         }
         Err(e) => {
-            log(
+            report.log(
                 Level::Warn,
                 format_args!("could not look for the backups of unfinished upgrades: {e}"),
             );
@@ -187,7 +310,7 @@ fn back_up(
     };
     Ok(Own {
         replaced,
-        recorded: record_highest(written.clone()),
+        recorded: record_highest(written.clone(), report),
         backup: written,
     })
 }
@@ -195,28 +318,31 @@ fn back_up(
 /// What a failed upgrade is told as. A database that is unchanged does not
 /// need this start's backup, which goes, unless it took the place of one
 /// that was there before this start. After any other failure it stays.
-async fn failed(own: Own, upgrade: PendingUpgrade, source: UpgradeError) -> ServeError {
+async fn failed(
+    own: Own,
+    upgrade: PendingUpgrade,
+    source: UpgradeError,
+    report: Report,
+) -> OpenError {
     let mut kept = Some(own.backup);
     if source.unchanged()
         && !own.replaced
         && let Some(backup) = &kept
     {
         // The task writes into the backup's folder.
-        if let Err(e) = own.recorded.await {
-            log(
-                Level::Warn,
-                format_args!("recording the highest message ID stopped: {e}"),
-            );
-        }
+        wait_for_highest(own.recorded, report).await;
         match BACKUPS.remove_marked(backup) {
             Ok(()) => kept = None,
-            Err(e) => log(
+            Err(e) => report.log(
                 Level::Warn,
                 format_args!("could not remove the backup of the failed upgrade: {e}"),
             ),
         }
+    } else if matches!(report, Report::Command) {
+        wait_for_highest(own.recorded, report).await;
     }
-    ServeError::Upgrade {
+    OpenError::Upgrade {
+        report,
         upgrade,
         source: Box::new(source),
         // A removal cut short leaves a partial backup, which is no use.
@@ -229,10 +355,10 @@ async fn failed(own: Own, upgrade: PendingUpgrade, source: UpgradeError) -> Serv
 /// those of earlier starts, and a marked one is never pruned: it may hold
 /// what the database no longer does, and a clock set back may make this
 /// start's own the oldest by name.
-fn prune(folder: &Path, keep: usize) {
+fn prune(folder: &Path, keep: usize, report: Report) {
     match BACKUPS.prune(folder, keep.saturating_sub(1)) {
-        Ok(removed) => log_removed("removed the old backup", &removed),
-        Err(e) => log(
+        Ok(removed) => log_removed("removed the old backup", &removed, report),
+        Err(e) => report.log(
             Level::Warn,
             format_args!("could not remove the old backups made before upgrades: {e}"),
         ),
@@ -241,16 +367,16 @@ fn prune(folder: &Path, keep: usize) {
 
 /// Once `database` is up to date, under its lock: its backups are like any
 /// others, so their marks come off.
-fn unmark_all(folder: &Path, database: &Path) {
+fn unmark_all(folder: &Path, database: &Path, report: Report) {
     match BACKUPS.unmark_all(folder, database) {
-        Ok(tidied) => tidied.failed.iter().for_each(log_untidied),
-        Err(e) => log_untidied(&e),
+        Ok(tidied) => tidied.failed.iter().for_each(|e| log_untidied(e, report)),
+        Err(e) => log_untidied(&e, report),
     }
 }
 
 /// Records the highest message ID in a finished backup. Only metadata: the
 /// upgrade goes on independently of this read, even if it fails.
-fn record_highest(written: PathBuf) -> JoinHandle<()> {
+fn record_highest(written: PathBuf, report: Report) -> JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
         let result = database::highest_message_id(&written.join(backup::DATABASE_FILE))
             .map_err(|e| e.to_string())
@@ -261,7 +387,7 @@ fn record_highest(written: PathBuf) -> JoinHandle<()> {
                 None => Ok(()),
             });
         if let Err(reason) = result {
-            log(
+            report.log(
                 Level::Warn,
                 format_args!(
                     "Highest message ID not recorded in {}: {reason}",
@@ -286,7 +412,7 @@ fn named(path: &Path) -> Result<PathBuf, BackupError> {
 
 /// Says so if the disk may not hold the backup and the upgraded copy, which
 /// together take about 2.4 times the database. A guess, so it stops nothing.
-fn warn_if_space_is_short(path: &Path) {
+fn warn_if_space_is_short(path: &Path, report: Report) {
     let mut log_file = path.as_os_str().to_owned();
     log_file.push("-wal");
     let held = Files.size(path).unwrap_or(0) + Files.size(Path::new(&log_file)).unwrap_or(0);
@@ -294,7 +420,7 @@ fn warn_if_space_is_short(path: &Path) {
         return;
     };
     if let Some(needed) = space_short(held, free) {
-        log(
+        report.log(
             Level::Warn,
             format_args!(
                 "the disk may be too small for this upgrade: it needs about {} MB free, and {} MB are",
@@ -312,28 +438,33 @@ fn space_short(held: u64, free: u64) -> Option<u64> {
     (free < needed).then_some(needed)
 }
 
-fn log_tidied(did: &str, tidied: Tidied) {
-    log_removed(did, &tidied.done);
+fn log_tidied(did: &str, tidied: Tidied, report: Report) {
+    log_removed(did, &tidied.done, report);
     for e in tidied.failed {
-        log_untidied(&e);
+        log_untidied(&e, report);
     }
 }
 
-fn log_removed(did: &str, backups: &[PathBuf]) {
+fn log_removed(did: &str, backups: &[PathBuf], report: Report) {
     for path in backups {
-        log(Level::Info, format_args!("{did} {}", path.display()));
+        report.log(Level::Info, format_args!("{did} {}", path.display()));
     }
 }
 
-fn log_untidied(e: &BackupError) {
-    log(
+fn log_untidied(e: &BackupError, report: Report) {
+    report.log(
         Level::Warn,
         format_args!("could not tidy a backup of an unfinished upgrade: {e}"),
     );
 }
 
-fn log(level: Level, said: Arguments<'_>) {
-    TracingLog.record(level, module_path!(), said, &[]);
+async fn wait_for_highest(recorded: JoinHandle<()>, report: Report) {
+    if let Err(e) = recorded.await {
+        report.log(
+            Level::Warn,
+            format_args!("recording the highest message ID stopped: {e}"),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -365,7 +496,9 @@ mod tests {
             replaced,
             recorded: tokio::task::spawn_blocking(|| ()),
         };
-        let said = failed(own, pending(), source).await.to_string();
+        let said = failed(own, pending(), source, Report::Server)
+            .await
+            .to_string();
         assert_eq!(
             said.contains(&backup.display().to_string()),
             backup.exists(),

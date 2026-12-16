@@ -27,7 +27,7 @@ fn existing_db(
 }
 
 #[cfg(test)]
-fn local_operator(
+async fn local_operator(
     env: &Env,
     platform: Platform,
     db: Option<PathBuf>,
@@ -35,6 +35,7 @@ fn local_operator(
 ) -> Result<(kkt_rules::DirectAccess, usize), String> {
     let native = crate::machine::native::NativeParts::new(env, platform);
     kkt_operator_commands::lanes::local_operator(&native.lane_parts(), db, config)
+        .await
         .map_err(|e| e.to_string())
 }
 
@@ -293,8 +294,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_lane_limit_is_the_config_files_else_the_default() {
+    #[tokio::test]
+    async fn the_lane_limit_is_the_config_files_else_the_default() {
         let home = scratch::Dir::new("lanes-limit");
         let env = test_env(Some(&home));
         let db = home.join("kkt.db");
@@ -303,11 +304,17 @@ mod tests {
             local_lane_limit(&env),
             Ok(kkt_rules::Settings::DEFAULT.max_lane_chars)
         );
-        let limit =
-            |env: &Env| local_operator(env, TEST_PLATFORM, Some(db.clone()), None).map(|(_, l)| l);
-        assert_eq!(limit(&env), Ok(kkt_rules::Settings::DEFAULT.max_lane_chars));
+        let limit = async || {
+            local_operator(&env, TEST_PLATFORM, Some(db.clone()), None)
+                .await
+                .map(|(_, l)| l)
+        };
+        assert_eq!(
+            limit().await,
+            Ok(kkt_rules::Settings::DEFAULT.max_lane_chars)
+        );
         write_default_config(&home, "max_lane_chars = 1234\nname_pack = \"missing\"");
         assert_eq!(local_lane_limit(&env), Ok(1234));
-        assert_eq!(limit(&env), Ok(1234));
+        assert_eq!(limit().await, Ok(1234));
     }
 }
