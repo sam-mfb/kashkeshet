@@ -1,7 +1,8 @@
 //! Opening a database: a new one gets the core's tables with their
 //! protections; one from 1.1.0 (`v1_1_0`) or from 0.10.0 or `next`
 //! (`v0_10_0`) keeps answering every pinned read; an older one is refused,
-//! unchanged.
+//! unchanged. `by_org` moves the 1.1.0 one to the core's version 3, which
+//! kkt does not use yet.
 //!
 //! A database from before 0.10.0 is not upgraded directly: its owner
 //! upgrades through 0.10 first. The database's own protections, that it
@@ -15,6 +16,8 @@ use kkt_scratch as scratch;
 
 use rusqlite::Connection;
 
+#[path = "migrations/by_org.rs"]
+mod by_org;
 #[path = "migrations/v0_10_0.rs"]
 mod v0_10_0;
 #[path = "migrations/v1_1_0.rs"]

@@ -1,0 +1,285 @@
+//! The core's version 3 ([`kkt_rules::plan`]) on the 1.1.0 fixture, on
+//! kkt-db's databases in memory: the fixture is read through kkt-db-sqlite
+//! and written again, row by row and key by key, into each.
+
+use super::{temp_dir, v1_1_0};
+use kkt_db::testing::{CheckedPlace, FastPlace, MemoryPlace};
+use kkt_db::{
+    Backend, BackendExt, ColumnType, Condition, Connection, DbError, Delete, Field, Insert,
+    Operand, Schema, Select, Sort, Table, Value, col, through,
+};
+use kkt_db_sqlite::{Options, SqlitePlace};
+use std::sync::Arc;
+
+/// Every value of every row of `table`, by primary key.
+async fn rows(db: &dyn Backend, table: Table) -> Vec<Vec<Value>> {
+    let columns: Vec<_> = table.columns.iter().map(|c| c.name).collect();
+    let order = table
+        .key()
+        .map_or(table.primary_key.clone(), |k| vec![k.name]);
+    let fields: Vec<_> = columns.into_iter().map(col).collect();
+    let order: Vec<_> = order.into_iter().map(col).collect();
+    read(db, table.name, fields, order).await
+}
+
+async fn read(
+    db: &dyn Backend,
+    table: &'static str,
+    fields: Vec<Operand>,
+    order: Vec<Operand>,
+) -> Vec<Vec<Value>> {
+    BackendExt::read(db, move |c| {
+        let mut select = Select::new(table, fields.into_iter().map(Field::Value).collect());
+        for operand in order {
+            select = select.order(Sort::asc(operand));
+        }
+        c.select(&select)
+    })
+    .await
+    .expect("a read")
+    .into_iter()
+    .map(|row| row.into_values())
+    .collect()
+}
+
+/// Writes `rows` into `table` with the keys they have. Each key that no row
+/// has, up to `counter`, is used up by a row that is then deleted.
+fn write(
+    c: &Connection,
+    table: &Table,
+    rows: &[Vec<Value>],
+    counter: Option<i64>,
+) -> Result<(), DbError> {
+    let insert = |row: &[Value]| {
+        let columns = table.columns.iter().zip(row);
+        let mut insert = Insert::new(table.name);
+        for (column, value) in columns.filter(|(column, _)| column.ty != ColumnType::Key) {
+            insert = insert.value(column.name, value.clone());
+        }
+        insert
+    };
+    let Some(key) = table.key().map(|key| key.name) else {
+        for row in rows {
+            // The main swarm is there already.
+            c.insert_unless_present(&insert(row))?;
+        }
+        return Ok(());
+    };
+    let place = |name| table.columns.iter().position(|c| c.name == name);
+    let use_up = |expected: i64| {
+        // In the channel with no messages, which the first row's avatar
+        // is not in, so this repeats no row.
+        let mut gone = rows[0].clone();
+        gone[place("channel_id").expect("only rows in channels were deleted")] =
+            v1_1_0::CH_EMPTY.into();
+        assert_eq!(c.insert(&insert(&gone))?, Some(expected));
+        let filter = Condition::Eq(col(key), expected.into());
+        assert_eq!(c.delete(&Delete::new(table.name, filter))?, 1);
+        Ok::<_, DbError>(())
+    };
+    let mut next = 1;
+    for row in rows {
+        let Value::Int(wanted) = row[place(key).expect("the key")] else {
+            panic!("{}: a key is an integer", table.name);
+        };
+        while next < wanted {
+            use_up(next)?;
+            next += 1;
+        }
+        assert_eq!(c.insert(&insert(row))?, Some(wanted));
+        next += 1;
+    }
+    for deleted in next..=counter.unwrap_or(0) {
+        use_up(deleted)?;
+    }
+    Ok(())
+}
+
+/// The fixture's database, at the core's version 2, in `place`.
+async fn fixture_in(place: &dyn CheckedPlace) -> Arc<dyn Backend> {
+    let dir = temp_dir("v1_1_0-by-org");
+    let path = v1_1_0::copy_fixture(dir.path(), "v1_1_0.sqlite");
+    let file = SqlitePlace::new(&path, Options::DEFAULT)
+        .open(&[kkt_rules::schema()])
+        .expect("the fixture");
+    let db = place.open(&[kkt_rules::schema()]).expect("version 2");
+    let schema = Schema::latest(&[kkt_rules::schema()]).expect("the tables");
+    for table in schema.tables().to_vec() {
+        let was = rows(&*file, table.clone()).await;
+        assert!(!was.is_empty(), "the fixture has no {}", table.name);
+        let counter = match table.name {
+            "messages" => Some(v1_1_0::MESSAGES_COUNTER),
+            "memberships" => Some(v1_1_0::MEMBERSHIPS_COUNTER),
+            _ => None,
+        };
+        let (written, wanted) = (table.clone(), was.clone());
+        BackendExt::write(&*db, move |c| write(c, &written, &wanted, counter))
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", table.name));
+        assert_eq!(rows(&*db, table.clone()).await, was, "{}", table.name);
+    }
+    db
+}
+
+/// Each old table's rows, as these operands, and the operands that must say
+/// the same in the new one: an avatar or a lane by its name, reached
+/// through its ID. The operator, who is no avatar, has no name there.
+fn the_same() -> Vec<(&'static str, &'static str, Vec<(Operand, Operand)>)> {
+    let kept = |names: &[&'static str]| names.iter().map(|&n| (col(n), col(n))).collect::<Vec<_>>();
+    let and = |mut kept: Vec<_>, more: Vec<_>| {
+        kept.extend(more);
+        kept
+    };
+    let agent = || (through("agent", "name"), through("agent_id", "name"));
+    vec![
+        (
+            "lanes",
+            "lanes_v2",
+            kept(&[
+                "name",
+                "created_at",
+                "run_id",
+                "retired_at",
+                "retired_by_admin",
+            ]),
+        ),
+        (
+            "lane_versions",
+            "lane_versions_v2",
+            and(
+                vec![(col("lane"), through("lane_id", "name"))],
+                kept(&[
+                    "version",
+                    "description",
+                    "text",
+                    "saved_by_admin",
+                    "source_commit",
+                ]),
+            ),
+        ),
+        (
+            "agents",
+            "agents_v2",
+            and(
+                kept(&[
+                    "name",
+                    "swarm",
+                    "token_hash",
+                    "recovery_hash",
+                    "revoked_at",
+                    "hidden",
+                ]),
+                vec![
+                    (col("lane"), through("lane_id", "name")),
+                    (col("lane_version"), col("lane_version")),
+                ],
+            ),
+        ),
+        (
+            "channels",
+            "channels_v2",
+            and(
+                kept(&[
+                    "id", "swarm", "name", "purpose", "is_open", "hidden", "note",
+                ]),
+                vec![
+                    (through("created_by", "name"), through("created_by", "name")),
+                    (
+                        through("note_edited_by", "name"),
+                        through("note_edited_by", "name"),
+                    ),
+                    (through("owner", "name"), through("owner", "name")),
+                ],
+            ),
+        ),
+        (
+            "memberships",
+            "memberships_v2",
+            and(kept(&["seq", "channel_id", "joined_at"]), vec![agent()]),
+        ),
+        (
+            "messages",
+            "messages_v2",
+            and(
+                kept(&["id", "channel_id", "body", "created_at", "run_id"]),
+                vec![
+                    agent(),
+                    (col("id"), col("number")),
+                    (through("channel_id", "swarm"), col("swarm")),
+                ],
+            ),
+        ),
+        (
+            "memory_entries",
+            "memory_entries_v2",
+            and(
+                vec![(col("agent"), through("agent_id", "name"))],
+                kept(&["name", "text", "saved_at", "run_id"]),
+            ),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_v1_1_0_database_moves_to_the_main_org_with_every_row() {
+    let places: [Box<dyn CheckedPlace>; 2] = [
+        Box::new(FastPlace::new().expect("a fast database")),
+        Box::new(MemoryPlace::new()),
+    ];
+    for place in places {
+        let db = fixture_in(&*place).await;
+        let mut was = Vec::new();
+        for (old, _, pairs) in the_same() {
+            let fields: Vec<_> = pairs.into_iter().map(|(old, _)| old).collect();
+            let order = fields[..2].to_vec();
+            was.push(read(&*db, old, fields, order).await);
+        }
+
+        let applied = place
+            .migrate_plans(&[kkt_rules::plan()])
+            .expect("version 3");
+        assert_eq!((applied[0].from, applied[0].to), (2, 3));
+        let db = place.open_plans(&[kkt_rules::plan()]).expect("version 3");
+
+        for ((_, new, pairs), was) in the_same().into_iter().zip(was) {
+            let fields: Vec<_> = pairs.into_iter().map(|(_, new)| new).collect();
+            let order = fields[..2].to_vec();
+            assert_eq!(read(&*db, new, fields, order).await, was, "{new}");
+        }
+        for (table, fields, expected) in [
+            ("agents_v2", ["org", "owner"], ["org_main", "user_main"]),
+            ("channels_v2", ["org", "swarm"], ["org_main", "sw_main"]),
+            ("messages_v2", ["org", "swarm"], ["org_main", "sw_main"]),
+        ] {
+            for row in read(&*db, table, fields.map(col).to_vec(), vec![]).await {
+                assert_eq!(row, expected.map(Value::from), "{table}");
+            }
+        }
+
+        // The next message and membership go on past the deleted ones.
+        let next = v1_1_0::MESSAGES_COUNTER + 1;
+        let numbers = read(
+            &*db,
+            "message_numbers",
+            vec![col("swarm"), col("next")],
+            vec![],
+        );
+        assert_eq!(numbers.await, [["sw_main".into(), Value::Int(next)]]);
+        let given = BackendExt::write(&*db, move |c| {
+            let message = Insert::new("messages_v2")
+                .value("org", "org_main")
+                .value("swarm", "sw_main")
+                .value("number", next)
+                .value("channel_id", v1_1_0::CH_EMPTY)
+                .value("body", "next")
+                .value("created_at", "t");
+            let member = Insert::new("memberships_v2")
+                .value("channel_id", v1_1_0::CH_EMPTY)
+                .value("agent_id", 1)
+                .value("joined_at", "t");
+            Ok::<_, DbError>((c.insert(&message)?, c.insert(&member)?))
+        });
+        let expected = (Some(next), Some(v1_1_0::MEMBERSHIPS_COUNTER + 1));
+        assert_eq!(given.await.expect("the next of each"), expected);
+    }
+}
