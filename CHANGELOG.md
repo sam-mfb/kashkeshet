@@ -12,6 +12,9 @@ the section for `X.Y.Z`.
 
 ## 2.0.0
 
+### Fixes
+- **Signing out closes the web page's live feed at once.** In 1.1.0, an open `/events` feed went on delivering notices after its session was signed out. Signing out now ends that session's open feeds at once, idle or not, and nothing more is delivered on them.
+
 ### For crates that depend on kkt's crates by git
 
 - **`kkt-db`** adds `Connection::search_in` for a checked migration's
