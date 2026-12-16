@@ -37,9 +37,10 @@ pub(crate) fn apply(
             0
         };
         let schema = replacement.copy_schema(pair, counter);
-        let connection = SqliteConnection::new(conn, &schema, true);
-        (pair.copy)(&connection.connection(&schema))?;
+        let connection = SqliteConnection::for_copy(conn, &schema);
+        let copied = (pair.copy)(&connection.connection(&schema));
         connection.check_write()?;
+        copied?;
         counters.push(counter);
     }
     for (pair, &counter) in migration.pairs.iter().zip(&counters) {

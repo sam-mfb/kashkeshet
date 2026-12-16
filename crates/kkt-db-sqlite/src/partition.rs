@@ -52,6 +52,43 @@ pub(crate) fn indexes(conn: &Connection, table: &str) -> rusqlite::Result<Vec<St
         .collect()
 }
 
+fn missing_table(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(_, Some(message)) if message.contains("no such table")
+    )
+}
+
+/// Indexes a newly inserted row `rowid` in `index`, creating the
+/// partition's FTS5 table only when the cached insert reports it
+/// absent (never created, or removed by an earlier rollback). Callers
+/// use this only when `rowid` was just inserted and cannot already have
+/// an entry in `index`; updates and replacements go through [`set`].
+pub(crate) fn insert_new(
+    conn: &Connection,
+    index: &str,
+    rowid: i64,
+    words: Option<&Words>,
+) -> rusqlite::Result<()> {
+    let words = words
+        .map(|words| words.as_slice().join(" "))
+        .unwrap_or_default();
+    let sql = format!("INSERT INTO {} (rowid, words) VALUES (?1, ?2)", q(index));
+    let try_insert = || {
+        conn.prepare_cached(&sql)
+            .and_then(|mut statement| statement.execute(rusqlite::params![rowid, &words]))
+    };
+    match try_insert() {
+        Ok(_) => Ok(()),
+        Err(error) if missing_table(&error) => {
+            conn.execute(&ddl::fts_index(index), [])?;
+            try_insert()?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn set(
     conn: &Connection,
     index: &str,
@@ -140,6 +177,30 @@ pub(crate) fn backfill(
 
 pub(crate) fn verify(conn: &Connection, table: &str, partition: &str) -> Result<(), DbError> {
     let failed = |error| db_error(error, table);
+    let incorrect = || {
+        DbError::Backend(format!(
+            "the partitioned index of {table} disagrees with its rows"
+        ))
+    };
+
+    let mut index_statements: Vec<(String, rusqlite::Statement<'_>)> = indexes(conn, table)
+        .map_err(failed)?
+        .into_iter()
+        .map(|index| {
+            let statement = conn
+                .prepare(&format!("SELECT rowid FROM {} ORDER BY rowid", q(&index)))
+                .map_err(failed)?;
+            Ok((index, statement))
+        })
+        .collect::<Result<_, DbError>>()?;
+    let mut cursors: BTreeMap<&str, rusqlite::Rows<'_>> = index_statements
+        .iter_mut()
+        .map(|(index, statement)| {
+            let rows = statement.query([]).map_err(failed)?;
+            Ok((index.as_str(), rows))
+        })
+        .collect::<Result<_, DbError>>()?;
+
     let mut statement = conn
         .prepare(&format!(
             "SELECT rowid, {} FROM {} ORDER BY rowid",
@@ -147,40 +208,27 @@ pub(crate) fn verify(conn: &Connection, table: &str, partition: &str) -> Result<
             q(table)
         ))
         .map_err(failed)?;
-    let mut expected = BTreeMap::<String, Vec<i64>>::new();
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(failed)?;
-    for row in rows {
-        let (rowid, partition) = row.map_err(failed)?;
-        expected
-            .entry(name(table, &partition))
-            .or_default()
-            .push(rowid);
-    }
-
-    let incorrect = || {
-        DbError::Backend(format!(
-            "the partitioned index of {table} disagrees with its rows"
-        ))
-    };
-    for index in indexes(conn, table).map_err(failed)? {
-        let mut statement = conn
-            .prepare(&format!("SELECT rowid FROM {} ORDER BY rowid", q(&index)))
-            .map_err(failed)?;
-        let indexed = statement
-            .query_map([], |row| row.get(0))
-            .map_err(failed)?
-            .collect::<rusqlite::Result<Vec<i64>>>()
-            .map_err(failed)?;
-        if indexed != expected.remove(&index).unwrap_or_default() {
+    let mut rows = statement.query([]).map_err(failed)?;
+    while let Some(row) = rows.next().map_err(failed)? {
+        let rowid: i64 = row.get(0).map_err(failed)?;
+        let value: String = row.get(1).map_err(failed)?;
+        let index = name(table, &value);
+        let Some(cursor) = cursors.get_mut(index.as_str()) else {
+            return Err(incorrect());
+        };
+        let Some(indexed) = cursor.next().map_err(failed)? else {
+            return Err(incorrect());
+        };
+        let indexed_rowid: i64 = indexed.get(0).map_err(failed)?;
+        if indexed_rowid != rowid {
             return Err(incorrect());
         }
     }
-    if !expected.is_empty() {
-        return Err(incorrect());
+
+    for cursor in cursors.values_mut() {
+        if cursor.next().map_err(failed)?.is_some() {
+            return Err(incorrect());
+        }
     }
     Ok(())
 }

@@ -316,6 +316,9 @@ impl Evolver<'_> {
             let adoption = plan_adoption(conn, legacy)?;
             let versions = recorded_versions(conn, plans, adoption)?;
             let (upgrades, migrations) = kkt_db::plan_migrations(&versions)?;
+            if adoption.is_none() && migrations.is_empty() {
+                return Ok(upgrades);
+            }
             if let Some((legacy, version)) = adoption {
                 adopt_plan(conn, plans, legacy, version)?;
             }
