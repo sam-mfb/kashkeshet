@@ -17,11 +17,13 @@
 //!
 //! The database is in memory, with its temporary tables there too.
 
+use super::{CheckedPlace, Faults};
 use crate::search::{Found, Indexer, Reindex, Terms, Words};
 use crate::{
-    Assign, Backend, BackendConnection, ColumnType, Condition, Constraint, ConstraintKind, Count,
-    DbError, Delete, Done, Evolve, Field, Group, Insert, Operand, OrderBy, Related, Row, Schema,
-    Select, Sort, Step, Table, Update, Value, Work,
+    Assign, Backend, BackendConnection, CheckedMigration, CheckedStep, ColumnType, Condition,
+    Constraint, ConstraintKind, Count, DbError, Delete, Done, Evolve, EvolveChecked, Field, Group,
+    Insert, Operand, OrderBy, Plan, Related, Row, Schema, Select, Sort, Step, Table, Update,
+    Upgrade, Value, Work,
 };
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use std::cell::RefCell;
@@ -35,6 +37,7 @@ const KEYS: &str = "_fast_keys";
 /// what was written there.
 #[derive(Clone)]
 pub struct FastPlace {
+    drop_faults: Faults,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -63,6 +66,7 @@ impl FastPlace {
         ))
         .map_err(failed)?;
         Ok(FastPlace {
+            drop_faults: Faults::default(),
             inner: Arc::new(Mutex::new(Inner {
                 conn,
                 schema: Schema::default(),
@@ -75,6 +79,14 @@ impl FastPlace {
     /// Brings the database here up to date with `sets` and opens it.
     pub fn open(&self, sets: &[crate::Set]) -> Result<Arc<dyn Backend>, DbError> {
         self.migrate(sets)?;
+        Ok(Arc::new(FastBackend {
+            inner: self.inner.clone(),
+        }))
+    }
+
+    /// Brings the database up to date with plans and opens it.
+    pub fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        self.migrate_plans(plans)?;
         Ok(Arc::new(FastBackend {
             inner: self.inner.clone(),
         }))
@@ -110,51 +122,160 @@ impl Evolve for FastPlace {
                 "the database's tables are not what the migrations say they were".into(),
             ));
         }
-        let inner = &mut *guard;
-        inner.conn.execute_batch("BEGIN").map_err(failed)?;
-        let mut schema = inner.schema.clone();
-        let words_before = inner.words.borrow().clone();
-        let applied = (|| {
-            for step in steps {
-                let mut next = schema.clone();
-                step.apply_to(&mut next)?;
-                make(&inner.conn, step)?;
-                schema = next;
-                if let Step::AddSearch { table, column } = step {
-                    backfill(&inner.conn, &inner.words, table, column)?;
-                }
-                if let Step::Fill { run, .. } = step {
-                    let connection = FastConnection {
-                        conn: &inner.conn,
-                        schema: &schema,
-                        words: &inner.words,
-                        write: true,
-                    };
-                    run(&connection.connection(&schema))?;
-                }
-                check(&inner.conn, &schema, Scope::All)?;
-            }
-            if &schema != after {
+        guard.migrate(set, version, after, |conn, words, schema| {
+            apply_steps(conn, words, schema, steps)?;
+            if !schema.same_definition(after) {
                 return Err(DbError::Backend(
                     "the migration's steps do not add up to its schema".into(),
                 ));
             }
             Ok(())
-        })();
-        match applied {
-            Ok(()) => {
-                inner.conn.execute_batch("COMMIT").map_err(failed)?;
-                inner.schema = schema;
-                inner.versions.insert(set, version);
-                Ok(())
-            }
-            Err(e) => {
-                inner.conn.execute_batch("ROLLBACK").map_err(failed)?;
-                *inner.words.borrow_mut() = words_before;
-                Err(e)
-            }
-        }
+        })
     }
+}
+
+impl Inner {
+    fn migrate(
+        &mut self,
+        set: &'static str,
+        version: u32,
+        after: &Schema,
+        run: impl FnOnce(&rusqlite::Connection, &RefCell<Index>, &mut Schema) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let tx = self.conn.transaction().map_err(failed)?;
+        let mut schema = self.schema.clone();
+        let words = RefCell::new(self.words.borrow().clone());
+        run(&tx, &words, &mut schema)?;
+        tx.commit().map_err(failed)?;
+        self.schema = after.clone();
+        self.words = words;
+        self.versions.insert(set, version);
+        Ok(())
+    }
+}
+
+fn apply_steps(
+    conn: &rusqlite::Connection,
+    words: &RefCell<Index>,
+    schema: &mut Schema,
+    steps: &[Step],
+) -> Result<(), DbError> {
+    for step in steps {
+        step.apply_to(schema)?;
+        make(conn, step)?;
+        if let Step::AddSearch { table, column } = step {
+            backfill(conn, words, table, column)?;
+        }
+        if let Step::Fill { run, .. } = step {
+            let connection = FastConnection {
+                conn,
+                schema,
+                words,
+                write: true,
+            };
+            run(&connection.connection(schema))?;
+        }
+        check(conn, schema, Scope::All)?;
+    }
+    Ok(())
+}
+
+impl EvolveChecked for FastPlace {
+    fn apply_checked(
+        &self,
+        set: &'static str,
+        version: u32,
+        before: &Schema,
+        after: &Schema,
+        migration: &CheckedMigration,
+    ) -> Result<(), DbError> {
+        let replacement = migration.prepare(before)?;
+        if !replacement.after().same_definition(after) {
+            return Err(DbError::Schema(
+                "the declared replacement disagrees with the final schema".into(),
+            ));
+        }
+        let mut inner = lock(&self.inner)?;
+        if &inner.schema != before
+            || inner.versions.get(set).copied().unwrap_or(0).checked_add(1) != Some(version)
+        {
+            return Err(DbError::Schema(
+                "the checked migration no longer matches the database".into(),
+            ));
+        }
+        inner.migrate(set, version, after, |conn, words, schema| {
+            apply_steps(conn, words, schema, &migration.steps)?;
+            let schema = replacement.during();
+            check(conn, schema, Scope::All)?;
+
+            let mut counters = Vec::new();
+            for pair in &migration.pairs {
+                let counter = if pair.carry_key {
+                    last_key(conn, pair.old)?
+                } else {
+                    0
+                };
+                let copy_schema = replacement.copy_schema(pair, counter);
+                let copy = FastConnection {
+                    conn,
+                    schema: &copy_schema,
+                    words,
+                    write: true,
+                };
+                (pair.copy)(&copy.connection(&copy_schema))?;
+                counters.push(counter);
+            }
+            for (pair, &counter) in migration.pairs.iter().zip(&counters) {
+                if pair.carry_key {
+                    conn.execute(
+                        &format!(r#"UPDATE "{KEYS}" SET last = MAX(last, ?2) WHERE name = ?1"#),
+                        rusqlite::params![pair.new, counter],
+                    )
+                    .map_err(failed)?;
+                    if last_key(conn, pair.new)? != counter || last_key(conn, pair.old)? != counter
+                    {
+                        return Err(super::counter_not_carried(pair));
+                    }
+                }
+            }
+            let check = FastConnection {
+                conn,
+                schema,
+                words,
+                write: false,
+            };
+            let read = check.connection(schema);
+            for (pair, counter) in migration.pairs.iter().zip(counters) {
+                replacement.check(pair, &read, counter)?;
+            }
+            for table in replacement.drops() {
+                self.drop_faults.dropping(table)?;
+                conn.execute_batch(&format!("DROP TABLE {}", quote(table)))
+                    .map_err(failed)?;
+                conn.execute(&format!(r#"DELETE FROM "{KEYS}" WHERE name = ?1"#), [table])
+                    .map_err(failed)?;
+                words.borrow_mut().remove(table);
+            }
+            Ok(())
+        })
+    }
+
+    fn pending_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        super::pending_plans(self, plans)
+    }
+
+    fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        super::migrate_plans(self, plans)
+    }
+}
+
+fn last_key(conn: &rusqlite::Connection, table: &str) -> Result<i64, DbError> {
+    conn.query_row(
+        &format!(r#"SELECT last FROM "{KEYS}" WHERE name = ?1"#),
+        [table],
+        |r| r.get(0),
+    )
+    .map_err(failed)
 }
 
 /// Indexes the words of every row already in `table`, as
@@ -332,6 +453,17 @@ fn decode(value: ValueRef<'_>, ty: ColumnType) -> Result<Value, DbError> {
             return Err(DbError::Backend("a stored value is a real number".into()));
         }
     })
+}
+
+impl CheckedPlace for FastPlace {
+    fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        FastPlace::open_plans(self, plans)
+    }
+
+    fn fail_next_drop(&self, table: &'static str) -> DbError {
+        self.drop_faults.schedule(table);
+        super::drop_failure(table)
+    }
 }
 
 struct FastBackend {
@@ -879,7 +1011,13 @@ impl FastConnection<'_> {
         existing: Existing,
         index: &Reindex,
     ) -> Result<(bool, Option<i64>), DbError> {
-        self.schema.check_insert(insert)?;
+        let explicit_key = match existing {
+            Existing::Refuse => self.schema.check_new_row(insert)?,
+            _ => {
+                self.schema.check_insert(insert)?;
+                None
+            }
+        };
         let table = self.table(insert.table)?;
         // The row's words: what `index` gives it. An insert never sets the
         // searchable column only where it was null.
@@ -961,20 +1099,36 @@ impl FastConnection<'_> {
             }
             let key = match table.key() {
                 Some(key) => {
-                    let last: i64 = self
-                        .conn
-                        .query_row(
-                            &format!(
-                                "UPDATE \"{KEYS}\" SET last = last + 1 WHERE name = ?1 RETURNING last"
-                            ),
+                    let assigned = if let Some(assigned) = explicit_key {
+                        let duplicates = self.conn.query_row(
+                            &format!("SELECT EXISTS (SELECT 1 FROM {} WHERE {} = ?1)", quote(table.name), quote(key.name)),
+                            [assigned],
+                            |r| r.get(0),
+                        ).map_err(failed)?;
+                        if duplicates {
+                            let (column, kind) = if table.primary_key == [key.name] {
+                                (None, ConstraintKind::PrimaryKey)
+                            } else {
+                                (Some(key.name), ConstraintKind::Unique)
+                            };
+                            return Err(refused(table, column, kind));
+                        }
+                        self.conn.execute(
+                            &format!(r#"UPDATE "{KEYS}" SET last = MAX(last, ?2) WHERE name = ?1"#),
+                            rusqlite::params![table.name, assigned],
+                        ).map_err(failed)?;
+                        assigned
+                    } else {
+                        self.conn.query_row(
+                            &format!(r#"UPDATE "{KEYS}" SET last = last + 1 WHERE name = ?1 RETURNING last"#),
                             [table.name],
                             |r| r.get(0),
-                        )
-                        .map_err(failed)?;
+                        ).map_err(failed)?
+                    };
                     if let Some(i) = at(key.name) {
-                        row[i] = Value::Int(last);
+                        row[i] = Value::Int(assigned);
                     }
-                    Some(last)
+                    Some(assigned)
                 }
                 None => None,
             };
@@ -1219,6 +1373,7 @@ fn check(conn: &rusqlite::Connection, schema: &Schema, scope: Scope<'_>) -> Resu
             }
         }
         if !whole {
+            check_matching(conn, schema, table, changed)?;
             continue;
         }
         let rows = match rows {
@@ -1248,6 +1403,72 @@ fn check(conn: &rusqlite::Connection, schema: &Schema, scope: Scope<'_>) -> Resu
             )? {
                 return Err(refused(table, Some(column.name), ConstraintKind::Unique));
             }
+        }
+        for step in schema.checked_steps(table.name) {
+            if let CheckedStep::AddUnique { columns, .. } = step {
+                let same: Vec<_> = columns
+                    .iter()
+                    .map(|c| format!("a.{0} = b.{0}", quote(c)))
+                    .collect();
+                if repeats(conn, table.name, &same.join(" AND "), "1", rows)? {
+                    return Err(refused(table, None, ConstraintKind::Unique));
+                }
+            }
+        }
+        check_matching(conn, schema, table, changed)?;
+    }
+    Ok(())
+}
+
+fn check_matching(
+    conn: &rusqlite::Connection,
+    schema: &Schema,
+    table: &Table,
+    changed: Option<&str>,
+) -> Result<(), DbError> {
+    for step in schema.checked_steps(table.name) {
+        let CheckedStep::AddMatching {
+            reference, columns, ..
+        } = step
+        else {
+            continue;
+        };
+        let target = table
+            .require(reference)?
+            .references
+            .as_ref()
+            .ok_or_else(|| {
+                DbError::Schema(format!("{}.{reference} is not a reference", table.name))
+            })?;
+        if changed.is_some_and(|changed| changed != table.name && changed != target.table) {
+            continue;
+        }
+        let local = quote(reference);
+        let agree: Vec<_> = columns
+            .iter()
+            .map(|(local, remote)| format!("t.{} IS r.{}", quote(local), quote(remote)))
+            .collect();
+        let except = if target.except.is_some() {
+            format!(" AND t.{local} IS NOT ?")
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "SELECT EXISTS (SELECT 1 FROM {} t WHERE t.{local} IS NOT NULL{except} AND NOT EXISTS (SELECT 1 FROM {} r WHERE r.{} = t.{local} AND {}))",
+            quote(table.name),
+            quote(target.table),
+            quote(target.column),
+            agree.join(" AND "),
+        );
+        let broken: bool = conn
+            .query_row(
+                &text,
+                rusqlite::params_from_iter(target.except.iter().map(param)),
+                |r| r.get(0),
+            )
+            .map_err(failed)?;
+        if broken {
+            return Err(refused(table, Some(reference), ConstraintKind::Reference));
         }
     }
     Ok(())
