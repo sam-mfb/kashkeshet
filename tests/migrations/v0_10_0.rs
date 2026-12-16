@@ -8,7 +8,7 @@
 //! the file only for a change that is meant to alter an answer, with
 //! `UPDATE_READS=1 cargo test --test migrations`, and review the diff.
 
-use super::temp_dir;
+use super::{old_names, temp_dir};
 use kkt_rules::testing::{self, Memory, Probes};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -345,12 +345,35 @@ fn shape(path: &Path) -> Shape {
     (objects, versions, version)
 }
 
-/// The shape of a database this version makes new.
-fn new_shape(test: &str) -> Shape {
+/// The shape of a database this version makes new: with no messages, and
+/// once it holds one, as an upgraded one does.
+async fn new_shapes(test: &str) -> (Shape, Shape) {
     let dir = temp_dir(test);
     let path = dir.join("new.db");
     drop(kashkeshet::machine::database::open(&path).expect("a new database"));
-    shape(&path)
+    let empty = shape(&path);
+    let db = kashkeshet::machine::database::open(&path).expect("open it again");
+    let rules = rules_on(db).await;
+    let token = rules.register().await.expect("an avatar").token;
+    let me = rules.authenticate(Some(&token)).await.expect("its token");
+    let channel = rules
+        .create_channel(
+            &me,
+            kkt_api_agent::NewChannel {
+                name: "new".into(),
+                open: true,
+                purpose: None,
+                members: Vec::new(),
+            },
+        )
+        .await
+        .expect("a channel");
+    rules
+        .send(&me, channel.id, "the first message".into())
+        .await
+        .expect("a message");
+    drop(rules);
+    (empty, shape(&path))
 }
 
 /// The baseline: an upgraded 0.10.0 database and a new one end up the
@@ -363,12 +386,30 @@ async fn a_v0_10_0_database_becomes_exactly_what_a_new_one_is() {
     make(&path);
     drop(kashkeshet::machine::database::open(&path).expect("open the 0.10.0 database"));
     let adopted = shape(&path);
-    assert_eq!(adopted, new_shape("v0_10_0-shape-new"));
+    let (empty, used) = new_shapes("v0_10_0-shape-new").await;
+    assert_eq!(adopted, used);
+    // An org's search table is made with its first message, so a database
+    // with none lacks that table and the four FTS5 keeps beside it, and
+    // nothing else.
+    let search: Vec<String> = ["", "_config", "_data", "_docsize", "_idx"]
+        .map(|part| format!("table kkt_fts_messages_v2_p6f72675f6d61696e{part}"))
+        .into();
+    let (lacking, rest): (Vec<_>, Vec<_>) = adopted
+        .0
+        .iter()
+        .cloned()
+        .partition(|object| !empty.0.contains(object));
+    let lacking: Vec<_> = lacking
+        .iter()
+        .filter_map(|object| object.split_once(" on ").map(|(name, _)| name))
+        .collect();
+    assert_eq!(lacking, search);
+    assert_eq!((rest, &adopted.1, adopted.2), (empty.0, &empty.1, empty.2));
     assert!(
         adopted.0.iter().any(|o| o.starts_with("trigger ")),
         "{adopted:?}"
     );
-    assert_eq!(adopted.1, ["core 2"]);
+    assert_eq!(adopted.1, ["core 3"]);
 }
 
 /// A database made by `next` since swarms (schema 22) is adopted too, and
@@ -391,7 +432,7 @@ async fn a_next_database_with_swarms_is_adopted_too() {
     let pending = kashkeshet::machine::database::pending_upgrade(&path).expect("pending");
     assert_eq!(
         pending.map(|p| (p.from, p.to)),
-        Some(("22".to_string(), "core 2".to_string())),
+        Some(("22".to_string(), "core 3".to_string())),
         "adopting is an upgrade, which the backup before it must see"
     );
     let db = kashkeshet::machine::database::open(&path).expect("open next's database");
@@ -401,7 +442,7 @@ async fn a_next_database_with_swarms_is_adopted_too() {
     drop(db);
     let pinned = std::fs::read_to_string(reads_path()).expect("read the pinned reads");
     assert!(reads == pinned, "{}", where_they_differ(&reads, &pinned));
-    assert_eq!(shape(&path), new_shape("next-22-new"));
+    assert_eq!(shape(&path), new_shapes("next-22-new").await.1);
 }
 
 /// Message IDs only go up, across adopting too; and a key whose counter
@@ -571,9 +612,10 @@ async fn a_v0_10_0_database_gains_one_swarm_holding_every_avatar_and_channel() {
     assert_eq!(version, kkt_db_sqlite::MANAGED);
     assert_eq!(
         strings(&conn, "SELECT name || ' ' || version FROM kkt_db_versions"),
-        ["core 2"]
+        ["core 3"]
     );
     // Every row of every table is kept, column for column.
+    old_names(&conn);
     assert_eq!(dump(&conn, &before_tables), before);
     assert_eq!(
         strings(
@@ -602,12 +644,12 @@ async fn a_v0_10_0_database_gains_one_swarm_holding_every_avatar_and_channel() {
     .expect("a second swarm");
     for (sql, refusal) in [
         (
-            "UPDATE agents SET swarm = 'sw_other' WHERE name = 'amber-falcon'",
-            "kkt-db: Fixed agents.swarm",
+            "UPDATE agents_v2 SET swarm = 'sw_other' WHERE name = 'amber-falcon'",
+            "kkt-db: Fixed agents_v2.swarm",
         ),
         (
-            "UPDATE channels SET swarm = 'sw_other' WHERE id = 'ch_general'",
-            "kkt-db: Fixed channels.swarm",
+            "UPDATE channels_v2 SET swarm = 'sw_other' WHERE id = 'ch_general'",
+            "kkt-db: Fixed channels_v2.swarm",
         ),
         (
             "DELETE FROM swarms WHERE id = 'sw_other'",
@@ -622,19 +664,23 @@ async fn a_v0_10_0_database_gains_one_swarm_holding_every_avatar_and_channel() {
         assert!(err.contains(refusal), "{sql}: {err}");
     }
     // Setting the swarm it already has is no move.
-    conn.execute("UPDATE agents SET swarm = 'sw_main'", [])
+    conn.execute("UPDATE agents_v2 SET swarm = 'sw_main'", [])
         .expect("an unchanged swarm");
     // An avatar and a channel need a swarm that exists.
-    for sql in [
-        "INSERT INTO agents (name, token_hash, created_at, swarm) VALUES ('lost-one', x'99', 't', 'sw_none')",
-        "INSERT INTO channels (id, name, is_open, created_by, created_at, swarm)
-             VALUES ('ch_lost', 'lost', 1, 'operator', 't', 'sw_none')",
+    for (sql, refusal) in [
+        (
+            "INSERT INTO agents_v2 (id, org, swarm, owner, name, token_hash, created_at)
+                 VALUES (99, 'org_main', 'sw_none', 'user_main', 'lost-one', x'99', 't')",
+            "kkt-db: Reference agents_v2.swarm",
+        ),
+        (
+            "INSERT INTO channels_v2 (id, org, swarm, name, is_open, created_by, created_at)
+                 VALUES ('ch_lost', 'org_main', 'sw_none', 'lost', 1, NULL, 't')",
+            "kkt-db: Reference channels_v2.swarm",
+        ),
     ] {
         let err = conn.execute(sql, []).expect_err(sql).to_string();
-        assert!(
-            err.contains("FOREIGN KEY constraint failed"),
-            "{sql}: {err}"
-        );
+        assert!(err.contains(refusal), "{sql}: {err}");
     }
 }
 
@@ -664,6 +710,7 @@ async fn a_new_database_has_the_one_swarm_and_new_rows_join_it() {
     drop(rules);
     drop(db);
     let conn = Connection::open(&path).expect("reopen");
+    old_names(&conn);
     assert_eq!(strings(&conn, "SELECT id FROM swarms"), ["sw_main"]);
     assert_eq!(
         strings(

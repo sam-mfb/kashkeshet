@@ -26,8 +26,8 @@ pub(super) const MAIN_ORG: &str = "org_main";
 pub(super) const MAIN_USER: &str = "user_main";
 
 /// `id_counters`' rows.
-const AGENT_IDS: &str = "agent";
-const LANE_IDS: &str = "lane";
+pub(super) const AGENT_IDS: &str = "agent";
+pub(super) const LANE_IDS: &str = "lane";
 
 /// When the main org and user were made, and in which run.
 const MADE: (&str, i64) = ("1970-01-01T00:00:00Z", 0);

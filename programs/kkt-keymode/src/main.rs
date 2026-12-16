@@ -373,8 +373,11 @@ fn settings(args: &Args) -> Result<Settings, String> {
 /// The database at `path`, made if it does not exist, at the core's latest
 /// schema.
 fn open(path: &Path) -> Result<Db, String> {
-    SqlitePlace::new(path, Options::DEFAULT)
-        .open(&[kkt_rules::schema()])
+    let place = SqlitePlace::new(path, Options::DEFAULT);
+    let plans = [kkt_rules::plan()];
+    place
+        .migrate_plans(&plans)
+        .and_then(|_| place.open_plans(&plans))
         .map(Db::new)
         .map_err(|e| format!("could not open {}: {e}", path.display()))
 }

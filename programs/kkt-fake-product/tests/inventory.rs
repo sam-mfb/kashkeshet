@@ -39,7 +39,7 @@ use kkt_clock_system::SystemClock;
 use kkt_fake_product::{Bearers, Product, main, other};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// One agent, as `register` gave it.
@@ -121,6 +121,17 @@ fn avatar(answer: &Answer) -> Avatar {
             .expect("a recovery code")
             .into(),
     }
+}
+
+/// The messages a `read` answered with: each one's number and body.
+fn bodies(read: &Answer) -> BTreeMap<i64, Value> {
+    assert!(!read.is_error, "{}", read.text);
+    read.json()["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| (m["id"].as_i64().expect("an ID"), m["body"].clone()))
+        .collect()
 }
 
 /// Calls an agent tool that must succeed, and returns its JSON.
@@ -403,9 +414,31 @@ async fn agent_reads(client: &Client, reader: &Seeded, foreign: &Seeded) -> Stri
     }
 
     // Asked for by name, the other swarm's things do not exist.
-    for id in &foreign.messages {
-        r.missing("get_message", json!({ "message_id": id }), &[])
-            .await;
+    // Each swarm numbers its messages from 1, so a number of the other's
+    // may be one of the reader's too. Then it gets its own message, as its
+    // channel shows it; any other number does not exist, and nor does one
+    // past both swarms' last.
+    let mut own = BTreeMap::new();
+    for channel in &reader.channels[..2] {
+        let read = json!({ "channel_id": channel, "after_id": 0, "limit": 100 });
+        own.extend(bodies(&r.both("read", read, &[]).await));
+    }
+    let shared = foreign.messages.iter().filter(|id| own.contains_key(id));
+    assert!(shared.count() > 0, "no number is in both swarms");
+    for id in foreign.messages.iter().chain(&[1_000_000]) {
+        let arguments = json!({ "message_id": id });
+        match own.get(id) {
+            Some(body) => {
+                let answer = r.both("get_message", arguments, &[]).await;
+                assert!(!answer.is_error, "get_message {id}: {}", answer.text);
+                assert_eq!(
+                    &answer.json()["body"],
+                    body,
+                    "message {id} is not the reader's"
+                );
+            }
+            None => r.missing("get_message", arguments, &[]).await,
+        }
     }
     for channel in &foreign.channels {
         let asked = [channel.as_str()];
@@ -568,8 +601,24 @@ async fn admin_reads(client: &Client, reader: &Seeded, foreign: &Seeded) -> Stri
     for id in &reader.messages {
         check("get_message", json!({ "message_id": id }), &[], true).await;
     }
-    for id in &foreign.messages {
-        check("get_message", json!({ "message_id": id }), &[], false).await;
+    // As for an agent: a number of the other swarm's gets the reader's own
+    // message, or none. An admin sees every channel, so a hidden one too.
+    let mut own = BTreeMap::new();
+    for channel in &reader.channels {
+        let read = json!({
+            "channel_id": channel, "after_id": 0, "limit": 100, "format": "json",
+        });
+        own.extend(bodies(&client.admin(bearer, "read", read).await));
+    }
+    for id in foreign.messages.iter().chain(&[1_000_000]) {
+        let arguments = json!({ "message_id": id });
+        check("get_message", arguments.clone(), &[], own.contains_key(id)).await;
+        if let Some(body) = own.get(id) {
+            let mut arguments = arguments;
+            arguments["format"] = json!("json");
+            let answer = client.admin(bearer, "get_message", arguments).await;
+            assert_eq!(&answer.json()["body"], body, "message {id} is not its own");
+        }
     }
     for channel in &foreign.channels {
         for tool in ["get_channel", "read", "get_note", "list_members"] {

@@ -111,8 +111,8 @@ impl DirectAccess {
     pub async fn current_lanes(&self, operator: &Operator) -> Result<Vec<Lane>> {
         self.may(operator, Permission::Read, Scope::Org)?;
         self.db
-            .read(|s, _| {
-                Ok(s.lanes()?
+            .read(|s, swarm| {
+                Ok(s.lanes(&s.org_of(swarm)?)?
                     .into_iter()
                     .filter(|l| l.retired.is_none())
                     .map(Lane::from)
@@ -163,7 +163,8 @@ impl DirectAccess {
         let skipped_files: BTreeSet<String> = import.skipped_files.into_iter().collect();
         let at = clock::to_text(self.clock.now());
         self.db
-            .write(move |s, _| {
+            .write(move |s, swarm| {
+                let org = s.org_of(swarm)?;
                 // Found only once something is to change.
                 let mut run_id = None;
                 let mut run = |s: &Writer<'_>| -> Result<i64> {
@@ -182,10 +183,9 @@ impl DirectAccess {
                 let mut done = Vec::new();
                 for save in lanes {
                     let name = save.name.clone();
-                    let found = s.lane(&name)?;
                     let wrote = write_lane(
                         s,
-                        found,
+                        &org,
                         save,
                         &at,
                         &mut run,
@@ -201,7 +201,7 @@ impl DirectAccess {
                     done.push(ImportedLane { name, outcome });
                 }
                 if retire_missing {
-                    for lane in s.lanes()? {
+                    for lane in s.lanes(&org)? {
                         if lane.retired.is_some() || names.contains(&lane.name) {
                             continue;
                         }
@@ -214,6 +214,7 @@ impl DirectAccess {
                         }
                         let run_id = run(s)?;
                         s.retire_lane(
+                            &org,
                             &lane.name,
                             &LaneRetiredRecord {
                                 at: at.clone(),

@@ -44,8 +44,11 @@ pub struct PendingUpgrade {
 /// Opens the database file at `path`, creating it if needed, and brings its
 /// tables up to date.
 pub fn open(path: &Path) -> Result<Db, OpenError> {
-    place(path)
-        .open(&[kkt_rules::schema()])
+    let place = place(path);
+    let plans = [kkt_rules::plan()];
+    place
+        .migrate_plans(&plans)
+        .and_then(|_| place.open_plans(&plans))
         .map(Db::new)
         .map_err(|source| OpenError {
             path: path.to_path_buf(),
@@ -59,16 +62,17 @@ pub fn open(path: &Path) -> Result<Db, OpenError> {
 /// Changes nothing.
 pub fn pending_upgrade(path: &Path) -> Result<Option<PendingUpgrade>, PendingError> {
     let place = place(path);
+    let plans = [kkt_rules::plan()];
     let unreadable = |source| PendingError {
         path: path.to_path_buf(),
         source,
     };
-    let upgrades = place.pending(&[kkt_rules::schema()]).map_err(unreadable)?;
+    let upgrades = place.pending_plans(&plans).map_err(unreadable)?;
     let core = |u: &Upgrade| format!("{} {}", u.set, u.to);
     if let Some(old) = place.adoption().map_err(unreadable)? {
         let to = match upgrades.first() {
             Some(u) => core(u),
-            None => format!("{} {}", kkt_rules::CORE, kkt_rules::schema().latest()),
+            None => format!("{} {}", kkt_rules::CORE, plans[0].migrations.len()),
         };
         return Ok(Some(PendingUpgrade {
             from: old.to_string(),
@@ -85,19 +89,29 @@ pub fn pending_upgrade(path: &Path) -> Result<Option<PendingUpgrade>, PendingErr
 }
 
 /// The highest message ID in the database at `path`, for a backup's
-/// about file. Reads only the finished copy, even if its schema is older.
-/// The query needs the messages table and its ID column. It never migrates
-/// the file, creates journal files or waits for a writer.
+/// about file. Reads only the finished copy, from the table messages are in
+/// at the version the copy is at. It never migrates the file, creates journal files or waits for a writer.
 /// `Ok(None)` when there are no messages. The read runs on this
 /// runtime's blocking pool, as the database's own reads do, so it is
 /// called from inside the runtime, on the finished copy a backup made.
 pub fn highest_message_id(path: &Path) -> Result<Option<i64>, HighestError> {
-    let backend = place(path)
-        .open_snapshot(&[kkt_rules::schema()])
-        .map_err(|source| HighestError::Open {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    let place = place(path);
+    let plans = [kkt_rules::plan()];
+    let unopened = |source| HighestError::Open {
+        path: path.to_path_buf(),
+        source,
+    };
+    let before_orgs = place
+        .snapshot_upgrades(&plans)
+        .map_err(unopened)?
+        .iter()
+        .any(|u| u.set == kkt_rules::CORE && u.from < kkt_rules::BY_ORG);
+    let backend = if before_orgs {
+        place.open_snapshot(&[kkt_rules::schema()])
+    } else {
+        place.open_snapshot_plans(&plans)
+    }
+    .map_err(unopened)?;
     let db = kkt_rules::Db::new(backend);
     let access = kkt_rules::DirectAccess::new(
         db,
@@ -114,7 +128,13 @@ pub fn highest_message_id(path: &Path) -> Result<Option<i64>, HighestError> {
         kkt_api_agent::Audit::CommandLine,
     );
     tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(access.highest_message_id(&operator))
+        tokio::runtime::Handle::current().block_on(async {
+            if before_orgs {
+                access.highest_message_id_before_orgs(&operator).await
+            } else {
+                access.highest_message_id(&operator).await
+            }
+        })
     })
     .map_err(|source| HighestError::Read {
         path: path.to_path_buf(),

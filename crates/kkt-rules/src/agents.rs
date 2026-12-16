@@ -98,7 +98,7 @@ impl Rules {
             .write(move |store, swarm| {
                 let lane = lane
                     .map(|name| {
-                        super::lanes::takeable_lane(store, &name, "Nothing was registered.")
+                        super::lanes::takeable_lane(store, swarm, &name, "Nothing was registered.")
                     })
                     .transpose()?;
                 // A cap too large for the database's count type is no cap.
@@ -113,9 +113,9 @@ impl Rules {
                     ));
                 }
                 let handle = match wanted {
-                    Wanted::Drawn(base) => free_handle(store, &base)?,
+                    Wanted::Drawn(base) => free_handle(store, swarm, &base)?,
                     Wanted::Proposed(handle) => {
-                        if store.agent_name_taken(&handle)? {
+                        if store.agent_name_taken(swarm, &handle)? {
                             return Err(RuleError::new(
                                 Code::HandleTaken,
                                 format!(
@@ -127,7 +127,7 @@ impl Rules {
                         handle
                     }
                 };
-                store.insert_agent(swarm, &NewAgentRecord {
+                store.insert_agent(swarm, &UserId::main(), &NewAgentRecord {
                     name: handle.clone(),
                     token_hash: hash,
                     recovery_hash: Some(recovery_hash),
@@ -326,13 +326,13 @@ enum Wanted {
 }
 
 /// `base` if no agent has it, else the first free numbered form of it.
-fn free_handle(store: &Reader<'_>, base: &str) -> Result<String> {
-    if !store.agent_name_taken(base)? {
+fn free_handle(store: &Reader<'_>, swarm: &SwarmId, base: &str) -> Result<String> {
+    if !store.agent_name_taken(swarm, base)? {
         return Ok(base.to_string());
     }
     for attempt in 1..=MAX_HANDLE_ATTEMPTS {
         let candidate = names::numbered_handle(base, attempt);
-        if !store.agent_name_taken(&candidate)? {
+        if !store.agent_name_taken(swarm, &candidate)? {
             return Ok(candidate);
         }
     }
