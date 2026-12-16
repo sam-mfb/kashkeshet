@@ -1322,6 +1322,7 @@ dependencies = [
  "kkt-db",
  "kkt-scratch",
  "kkt-search",
+ "libc",
  "rusqlite",
  "thiserror",
  "tokio",

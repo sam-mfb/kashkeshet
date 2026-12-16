@@ -180,7 +180,8 @@ fn replacements() -> Vec<Step> {
                 Column::text("owner").references("users", "id"),
                 // The handle, such as `amber-falcon`.
                 Column::text("name"),
-                Column::bytes("token_hash").unique(),
+                // Null for an avatar with no token: no token finds it.
+                Column::bytes("token_hash").unique().nullable(),
                 Column::text("created_at"),
                 Column::text("last_seen").nullable(),
                 run("run_id").nullable(),

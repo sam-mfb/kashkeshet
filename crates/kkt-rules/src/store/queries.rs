@@ -1515,7 +1515,7 @@ impl Writer<'_> {
                 .value("org", org.as_str())
                 .value("owner", owner.as_str())
                 .value("name", agent.name.as_str())
-                .value("token_hash", agent.token_hash.as_slice())
+                .value("token_hash", agent.token_hash.as_deref())
                 .value("recovery_hash", agent.recovery_hash.as_deref())
                 .value("created_at", agent.created_at.as_str())
                 .value("last_seen", agent.last_seen.as_deref())
