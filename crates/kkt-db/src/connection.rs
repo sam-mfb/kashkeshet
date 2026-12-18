@@ -33,6 +33,15 @@ pub trait BackendConnection {
     /// searchable table ([`Schema::check_search_select`]).
     fn search(&self, select: &Select, terms: &Terms) -> Result<Vec<Found>, DbError>;
 
+    /// Matches only the selected partition, reading only its postings.
+    /// A backend without partitioned search returns a schema error.
+    fn search_partition(
+        &self,
+        select: &Select,
+        partition: &Value,
+        terms: &Terms,
+    ) -> Result<Vec<Found>, DbError>;
+
     /// Adds the row, indexed as `index` says. Returns its increasing key
     /// if the table has one.
     fn insert(&self, insert: &Insert, index: &Reindex) -> Result<Option<i64>, DbError>;
@@ -48,7 +57,10 @@ pub trait BackendConnection {
     fn save(&self, insert: &Insert, index: &Reindex) -> Result<(), DbError>;
 
     /// Changes the rows that meet the filter, reindexing them as `index`
-    /// says. Returns how many rows met the filter.
+    /// says. Refuses an update that sets the row ID of a table with a
+    /// partitioned search index before anything is written, with a
+    /// [`DbError::Schema`] error naming the table ([`Schema::check_update`]).
+    /// Returns how many rows met the filter.
     fn update(&self, update: &Update, index: &Reindex) -> Result<u64, DbError>;
 
     /// Removes the rows, and their index entries. Returns how many it
@@ -108,10 +120,32 @@ impl<'a> Connection<'a> {
     /// and matching, with their excerpts.
     pub fn search(&self, search: &Search) -> Result<Vec<Hit>, DbError> {
         self.schema.check_search(search)?;
+        self.hits(search, |terms| self.backend.search(&search.select, terms))
+    }
+
+    /// Searches a single partition. The table needs a partitioned index
+    /// and the partition value must be text.
+    pub fn search_in(&self, search: &Search, partition: &Value) -> Result<Vec<Hit>, DbError> {
+        let column = self
+            .schema
+            .check_partition_search_select(&search.select, partition)?;
+        self.schema.check_excerpt(search)?;
+        let select = search
+            .select
+            .clone()
+            .filter(crate::Condition::Eq(crate::col(column), partition.clone()));
+        self.hits(search, |terms| {
+            self.backend.search_partition(&select, partition, terms)
+        })
+    }
+
+    fn hits(
+        &self,
+        search: &Search,
+        find: impl FnOnce(&Terms) -> Result<Vec<Found>, DbError>,
+    ) -> Result<Vec<Hit>, DbError> {
         let terms = Terms::of(&search.terms);
-        Ok(self
-            .backend
-            .search(&search.select, &terms)?
+        Ok(find(&terms)?
             .into_iter()
             .map(|found| Hit {
                 excerpt: excerpt_of(&found.text, &terms, &search.excerpt),
@@ -120,7 +154,17 @@ impl<'a> Connection<'a> {
             .collect())
     }
 
+    /// The high-water mark of the old table in this replacement callback.
+    /// Refused outside a pair that carries its increasing key counter.
+    pub fn last_key(&self) -> Result<i64, DbError> {
+        self.schema
+            .old_counter()
+            .ok_or_else(crate::checked::no_last_key)
+    }
+
     /// Adds the row. Returns its increasing key if the table has one.
+    /// During a copy that carries a key counter, the replacement's key may
+    /// be given explicitly, up to the old table's high-water mark.
     pub fn insert(&self, insert: &Insert) -> Result<Option<i64>, DbError> {
         self.backend.insert(insert, &self.added(insert))
     }
@@ -138,7 +182,10 @@ impl<'a> Connection<'a> {
         self.backend.save(insert, &self.added(insert))
     }
 
-    /// Returns how many rows met the update's filter.
+    /// Changes the rows that meet the update's filter and returns how many
+    /// met it. Refuses an update that sets the row ID of a table with a
+    /// partitioned search index before anything is written, with a
+    /// [`DbError::Schema`] error naming the table.
     pub fn update(&self, update: &Update) -> Result<u64, DbError> {
         let index = match self.searched(update.table) {
             Some(column) => match update.set.iter().find(|(c, _)| *c == column) {

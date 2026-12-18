@@ -3,7 +3,7 @@
 //! which every page puts in its forms. A handler that takes [`Change`] gets
 //! both checks; there is no other way to read a changing form.
 
-use super::sign_in::{same_origin, session_cookie};
+use super::sign_in::{same_origin, session_cookie_named};
 use super::viewing::Forms;
 use axum::Form;
 use axum::extract::{FromRef, FromRequest, Request};
@@ -39,7 +39,7 @@ where
         if !same_origin(request.headers()) {
             return Err(refused("the form was sent from another site"));
         }
-        let session = session_cookie(request.headers());
+        let session = session_cookie_named(request.headers(), gate.session_cookie_name());
         let Form(sent) = Form::<Sent<T>>::from_request(request, state)
             .await
             .map_err(IntoResponse::into_response)?;

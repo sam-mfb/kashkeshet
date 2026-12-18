@@ -120,7 +120,7 @@ impl<'a, D> NativeParts<'a, D> {
             lane_servers,
             lanes: &crate::commands::lanes::LaneDisk,
             lane_commit: &crate::commands::lanes::LaneGit,
-            database: &NativeDatabases,
+            database: &self.serve,
             clock: Arc::new(kkt_clock_system::SystemClock),
             output: &NativeOutput,
         }
@@ -131,7 +131,7 @@ impl<'a, D> NativeParts<'a, D> {
     pub fn lane_parts(&self) -> kkt_operator_commands::LaneParts<'_> {
         kkt_operator_commands::LaneParts {
             serve: &self.serve,
-            database: &NativeDatabases,
+            database: &self.serve,
             clock: Arc::new(kkt_clock_system::SystemClock),
             lanes: &crate::commands::lanes::LaneDisk,
             lane_commit: &crate::commands::lanes::LaneGit,
@@ -757,12 +757,28 @@ impl kkt_install_commands::Databases for NativeDatabases {
         super::database::highest_message_id(path).map_err(install_part)
     }
 }
-impl kkt_operator_commands::Databases for NativeDatabases {
+impl kkt_operator_commands::Databases for ServeReads<'_> {
     fn exists(&self, path: &Path) -> bool {
         kkt_db_sqlite::SqlitePlace::exists(path)
     }
-    fn open(&self, path: &Path) -> Result<kkt_rules::Db, kkt_operator_commands::PartError> {
-        super::database::open(path).map_err(operator_part)
+    fn open<'a>(
+        &'a self,
+        path: &'a Path,
+        config: Option<&'a Path>,
+    ) -> kkt_operator_commands::OpeningDatabase<'a> {
+        Box::pin(async move {
+            use super::database::upgrade::{self, Report};
+            let keep = || settings::upgrade_backups_kept(self.env, config.map(Path::to_path_buf));
+            upgrade::open(path, keep, &kkt_clock_system::SystemClock, Report::Command)
+                .await
+                .map_err(|e| {
+                    if e.in_use() {
+                        kkt_operator_commands::OpenFailure::InUse(operator_part(e))
+                    } else {
+                        kkt_operator_commands::OpenFailure::Other(operator_part(e))
+                    }
+                })
+        })
     }
 }
 

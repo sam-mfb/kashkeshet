@@ -227,7 +227,7 @@ impl LaneServer for LocalLanes<'_> {
     fn export<'a>(&'a self, dest: &'a Path) -> LaneFuture<'a, ()> {
         Box::pin(async move {
             let parts = &self.parts;
-            let (access, _) = local_operator(parts, self.db.clone(), self.config.clone())?;
+            let (access, _) = local_operator(parts, self.db.clone(), self.config.clone()).await?;
             let lanes = access.current_lanes(&command_line_operator()).await?;
             let files: Vec<lane_files::LaneFile> = lanes
                 .iter()
@@ -284,8 +284,22 @@ pub enum DatabaseError {
     Path(crate::PartError),
     #[error("no database at {}; pass --db with the server's database file", path.display())]
     Missing { path: PathBuf },
+    /// What a person can do about it is the same for every command.
+    #[error(
+        "{0}; restart the server on this version of kkt, or stop it, then run this command again"
+    )]
+    InUse(#[source] crate::PartError),
     #[error(transparent)]
     Open(crate::PartError),
+}
+
+impl From<crate::OpenFailure> for DatabaseError {
+    fn from(failure: crate::OpenFailure) -> DatabaseError {
+        match failure {
+            crate::OpenFailure::InUse(e) => DatabaseError::InUse(e),
+            crate::OpenFailure::Other(e) => DatabaseError::Open(e),
+        }
+    }
 }
 
 /// The database file `kkt serve` would use given the config file's `db`,
@@ -308,15 +322,22 @@ pub fn existing_db(
 /// The operator's commands on the local database `kkt serve` would use,
 /// unless `db` names another, and the server's `max_lane_chars` from the
 /// config file.
-pub fn local_operator(
+pub async fn local_operator(
     parts: &LaneParts<'_>,
     db: Option<PathBuf>,
     config: Option<PathBuf>,
 ) -> Result<(DirectAccess, usize), LaneError> {
-    let from_file = parts.serve.config(config).map_err(LaneError::Config)?;
+    let from_file = parts
+        .serve
+        .config(config.clone())
+        .map_err(LaneError::Config)?;
     let max_lane_chars = from_file.max_lane_chars;
     let path = existing_db(parts, db, from_file.db)?;
-    let db = parts.database.open(&path).map_err(DatabaseError::Open)?;
+    let db = parts
+        .database
+        .open(&path, config.as_deref())
+        .await
+        .map_err(DatabaseError::from)?;
     // Key mode: the one swarm. Lanes belong to the server, not to a swarm.
     Ok((
         DirectAccess::new(db, kkt_api_agent::SwarmId::main(), parts.clock.clone()),
@@ -329,11 +350,16 @@ pub fn local_operator(
 /// already, recorded as the command line.
 pub(crate) fn command_line_operator() -> kkt_api_agent::Operator {
     kkt_api_agent::Operator::new(
-        kkt_api_agent::Permissions::of(&[
-            kkt_api_agent::Permission::Read,
-            kkt_api_agent::Permission::Change,
-            kkt_api_agent::Permission::IssueRecoveryCodes,
-        ]),
+        kkt_api_agent::Permissions::of(
+            &[
+                kkt_api_agent::Permission::Read,
+                kkt_api_agent::Permission::Change,
+                kkt_api_agent::Permission::IssueRecoveryCodes,
+            ],
+            kkt_api_agent::Scope::Server,
+            kkt_api_agent::UserId::main(),
+            None,
+        ),
         kkt_api_agent::Audit::CommandLine,
     )
 }
@@ -349,7 +375,7 @@ async fn local_import_lanes(
     retire_missing: bool,
     source: Option<LaneSource>,
 ) -> Result<String, LaneError> {
-    let (access, max_lane_chars) = local_operator(parts, db, config)?;
+    let (access, max_lane_chars) = local_operator(parts, db, config).await?;
     let skipped_files = read.skipped_names();
     let source = source.unwrap_or_else(|| LaneSource {
         folder: read.folder.display().to_string(),

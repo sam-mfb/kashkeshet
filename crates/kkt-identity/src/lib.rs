@@ -11,12 +11,13 @@
 //! Each surface reads the principal off its own requests and passes it in.
 
 use kkt_admission::Principal;
-use kkt_api_agent::{Agent, Api, Operator, SwarmId};
+use kkt_api_agent::Api;
+use kkt_records::{Agent, Operator, OrgId, SwarmId, UserId};
 use std::future::Future;
 use std::pin::Pin;
 
 /// A future an [`Identify`] implementation returns.
-pub type Identifying<'a, T> = Pin<Box<dyn Future<Output = kkt_api_agent::Result<T>> + Send + 'a>>;
+pub type Identifying<'a, T> = Pin<Box<dyn Future<Output = kkt_records::Result<T>> + Send + 'a>>;
 
 /// What a caller was identified as: the swarm it acts in, and who acts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,13 +27,15 @@ pub struct Identified<A> {
 }
 
 /// How each caller becomes (swarm, actor), or a refusal. A refusal is a
-/// [`kkt_api_agent::RuleError`]; each surface gives it to the caller in its own way.
+/// [`kkt_records::RuleError`]; each surface gives it to the caller in its own way.
 pub trait Identify: Send + Sync {
     /// An agent tool call carrying `token`, from a caller admitted as
     /// `principal`: the avatar it acts as, and in which swarm. `tokens`
     /// looks the token up, in whichever swarm the implementation chooses.
     /// The swarm returned must be the one the avatar was found in: the call
-    /// acts there.
+    /// acts there. The caller's own credential is checked before `token` is
+    /// looked up, so one that is no longer good is refused whatever `token`
+    /// is.
     fn avatar<'a>(
         &'a self,
         tokens: &'a dyn Tokens,
@@ -45,11 +48,63 @@ pub trait Identify: Send + Sync {
     /// be done.
     fn newcomer<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, SwarmId>;
 
+    /// The org of a caller admitted as `principal` with no avatar token,
+    /// such as one listing the lanes it might take, or a refusal.
+    ///
+    /// This is also how a surface for agents asks whether the credential
+    /// alone is good. A refusal as `unauthenticated` with no
+    /// [`Refusal`](kkt_records::Refusal) says that it is not good for an
+    /// agent: it has ended, is unknown, or is an operator's. No other fault
+    /// is refused so.
+    fn org<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, OrgId>;
+
+    /// `register`, from a caller admitted as `principal`: the user who will
+    /// own the new avatar, or a refusal. A user of the org of the swarm
+    /// [`Identify::newcomer`] names.
+    fn newcomer_owner<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, UserId>;
+
     /// The operator a caller admitted as `principal` acts as, and in which
     /// swarm, or why it is not an operator. Asked by the admin endpoint for
     /// each call, and by the web page for each request.
+    ///
+    /// This is also how a surface for operators asks whether the credential
+    /// alone is good. A refusal as `unauthenticated` with no
+    /// [`Refusal`](kkt_records::Refusal) says that it is not good for an
+    /// operator: it has ended, is unknown, or is an agent's. A live user
+    /// with no role is refused as
+    /// [`LacksPermission`](kkt_records::Refusal::LacksPermission).
     fn operator<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, Identified<Operator>>;
+
+    /// The operator a caller admitted as `principal` acts as in `swarm`, a
+    /// swarm it named, bound to that swarm where the implementation has
+    /// several; or a refusal: `not_found` for a swarm it may not act in, as
+    /// if it did not exist.
+    fn operator_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>>;
+
+    /// The operator a caller admitted as `principal` acts as in each of
+    /// `swarms`, in their order, or a refusal if it may not act in one of
+    /// them. All are answered from one consistent read of who may act
+    /// where, so the answers hold together at one point.
+    fn operators_in<'a>(
+        &'a self,
+        principal: &'a Principal,
+        swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>>;
+
+    /// The credential a caller admitted as `principal` came with, or `None`
+    /// where callers have none of their own. The same principal always
+    /// names the same credential.
+    fn credential<'a>(&'a self, principal: &'a Principal) -> Identifying<'a, Option<CredentialId>>;
 }
+
+/// The credential a call came with, in the words of the [`Identify`] that
+/// gave it. The shared crates pass it on and never read it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CredentialId(pub String);
 
 /// What [`Identify::avatar`] looks an agent's token up with.
 pub trait Tokens: Send + Sync {
@@ -76,11 +131,12 @@ impl Tokens for ApiTokens<'_> {
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use super::*;
-    use kkt_api_agent::{Code, RuleError};
+    use kkt_records::{Code, RuleError};
 
     /// A stand-in [`Identify`] for tests: the avatar, swarm and operator
     /// each call is given, set up front. Every caller acts in the one
-    /// swarm; an agent call is the avatar given, whatever its token; a call
+    /// swarm, in `org_main`, with no credential, and registers avatars for `user_main`; an agent
+    /// call is the avatar given, whatever its token; a call
     /// for an avatar or operator that was not given is refused as
     /// unauthenticated.
     pub struct FixedIdentify {
@@ -116,6 +172,14 @@ pub mod testing {
             Box::pin(async move { Ok(self.swarm.clone()) })
         }
 
+        fn org<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, OrgId> {
+            Box::pin(async { Ok(OrgId::main()) })
+        }
+
+        fn newcomer_owner<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, UserId> {
+            Box::pin(async { Ok(UserId::main()) })
+        }
+
         fn operator<'a>(
             &'a self,
             _principal: &'a Principal,
@@ -127,6 +191,40 @@ pub mod testing {
                     actor,
                 })
             })
+        }
+
+        fn operator_in<'a>(
+            &'a self,
+            principal: &'a Principal,
+            swarm: SwarmId,
+        ) -> Identifying<'a, Identified<Operator>> {
+            Box::pin(async move {
+                if swarm != self.swarm {
+                    return Err(RuleError::new(Code::NotFound, "no such swarm"));
+                }
+                self.operator(principal).await
+            })
+        }
+
+        fn operators_in<'a>(
+            &'a self,
+            principal: &'a Principal,
+            swarms: &'a [SwarmId],
+        ) -> Identifying<'a, Vec<Identified<Operator>>> {
+            Box::pin(async move {
+                if swarms.iter().any(|swarm| *swarm != self.swarm) {
+                    return Err(RuleError::new(Code::NotFound, "no such swarm"));
+                }
+                let me = self.operator(principal).await?;
+                Ok(swarms.iter().map(|_| me.clone()).collect())
+            })
+        }
+
+        fn credential<'a>(
+            &'a self,
+            _principal: &'a Principal,
+        ) -> Identifying<'a, Option<CredentialId>> {
+            Box::pin(async { Ok(None) })
         }
     }
 }

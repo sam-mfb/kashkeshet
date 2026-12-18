@@ -1,12 +1,6 @@
 use super::*;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// What an operation gives back: a future of its result. Boxed, so the
-/// traits work through `dyn`.
-pub type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 /// The limits the operations enforce, as [`Api::limits`] reports them:
 /// page sizes, body and text lengths, the announcement's, lanes' and lane
@@ -53,6 +47,15 @@ pub trait Api: Agents + Channels + Messages + Memory + Lanes + Send + Sync {
     fn limits(&self) -> Limits;
 
     fn current_server_announcement(&self) -> Answer<'_, Option<ServerAnnouncement>>;
+
+    /// The announcements beyond the server's for a reply: for the avatar
+    /// `handle`, by its stored owner; or, with no handle, for a newcomer
+    /// owned by `owner`.
+    fn reply_announcements<'a>(
+        &'a self,
+        handle: Option<&'a str>,
+        owner: &'a UserId,
+    ) -> Answer<'a, ReplyAnnouncements>;
 }
 
 /// Who an agent is and how it joins: authenticating a token, registering
@@ -68,6 +71,20 @@ pub trait Agents: Send + Sync {
         lane: Option<String>,
     ) -> Answer<'_, Registration>;
 
+    /// As `register_with_client`, with the new avatar owned by `owner`, a
+    /// user of this swarm's org, which the caller always names. An owner of
+    /// another org, or none there is, is refused as `not_found` and nothing
+    /// is registered.
+    fn register_owned(
+        &self,
+        owner: UserId,
+        client: Option<ClientInfo>,
+        proposed: Option<String>,
+        lane: Option<String>,
+    ) -> Answer<'_, Registration>;
+
+    /// The avatar keeps the owner it was registered with, whoever reclaims
+    /// it.
     fn reclaim_with_client(
         &self,
         handle: String,
@@ -160,6 +177,8 @@ pub trait Messages: Send + Sync {
 
     fn activity<'a>(&'a self, me: &'a Agent, after_id: i64) -> Answer<'a, Vec<ActivityRow>>;
 
+    /// A product's ending can return `unauthenticated` early if it covers this
+    /// avatar. Key mode never triggers such an ending.
     fn wait_for_messages<'a>(&'a self, me: &'a Agent, q: WaitQuery) -> Answer<'a, WaitResult>;
 }
 
@@ -188,4 +207,13 @@ pub trait Lanes: Send + Sync {
     fn take_lane<'a>(&'a self, me: &'a Agent, lane: Option<String>) -> Answer<'a, LaneTaking>;
 
     fn takeable_lanes_page(&self, limit: usize, cursor: Option<String>) -> Answer<'_, Page<Lane>>;
+
+    /// The lanes an avatar of `org` may take, for a caller with no avatar
+    /// token; `not_found` for an org there is none of.
+    fn takeable_lanes_in(
+        &self,
+        org: OrgId,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Answer<'_, Page<Lane>>;
 }

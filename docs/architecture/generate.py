@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Regenerates the architecture map's data, `map-data.js`, from the code.
+"""Builds the crate graph that check-programs.py checks, from the code.
 
-Run from anywhere in the repository: `python3 docs/architecture/generate.py`.
-With `--check`, it writes nothing, and fails if `map-data.js` differs from
-what it would write in anything but the commit it names (CI runs this).
+Run from anywhere in the repository:
+`python3 docs/architecture/generate.py --out FILE`. It writes the graph to
+FILE as JavaScript (`window.KKT_GRAPH`, `window.KKT_CONCERNS` and
+`window.KKT_ASSEMBLY`), the form check-programs.py reads. It also stops if
+concerns.json or assembly.json no longer fits the code. The map people look
+at is the sst map, `kkt-map.toml` (see the README).
 It needs cargo and the pinned toolchain, and builds rustdoc's JSON with
 `RUSTC_BOOTSTRAP=1` (rustdoc's JSON output is not yet stable), into a
 target folder of its own under `target/`.
 
-Where each part of the map comes from:
+Where each part of the graph comes from:
 
 - The crates and the arrows between them: `cargo metadata`. An arrow is a
   dependency of one workspace package on another, of kind normal, dev or
@@ -33,23 +36,19 @@ Where each part of the map comes from:
 - Contracts, slots and the role of each arrow (implements, adapts, uses,
   wires; adapts where the implementer is a composition crate):
   rustdoc's JSON again. Trait impls come from a second build with private
-  items, so an impl by a private type counts; the page names such a type
-  only as "a type of its own". Slots are public parameters and fields
+  items, so an impl by a private type counts. Slots are public parameters and fields
   typed as a workspace trait, or as a type that holds one; and, kept
   apart as `foreign`, public parameters and fields typed as a trait from
-  outside the workspace, which wiring may fill. See the README.
+  outside the workspace, which wiring may fill (assembly.json).
 - Each crate's concern, its layer and its kind:
   written by hand in `concerns.json`, from CLAUDE.md and the crates' own
-  docs. `kinds.py` checks each kind against what the map shows of the
-  crate, and the mismatches are reported on the page, not corrected.
+  docs. `kinds.py` checks each kind against what the graph shows of the
+  crate, and the mismatches are recorded, not corrected.
 - Where the code breaks the rules that rest on the kinds (only programs and
   compositions depend on an effect; a crate implements another crate's
   trait only if that crate is a contract; no crate is mixed):
   `kinds.rule_breaks`, on the code and the kinds in `concerns.json`.
-  Reported on the page beside the kind checks.
-- Which crates are drawn together, a head crate with its partners stacked
-  under it: `groups.groups`, from the trait impls and the layers in
-  `concerns.json`. No group is written by hand.
+  Recorded beside the kind checks.
 - How each program assembles the server: written by hand in
   `assembly.json`, whose every item is checked against the public items.
 """
@@ -66,7 +65,6 @@ ROOT = HERE.parent.parent
 # kinds.py sits beside this script; `python3 -I` leaves this folder off the
 # path, so it is put there by name.
 sys.path.insert(0, str(HERE))
-import groups  # noqa: E402
 import kinds  # noqa: E402
 TARGET = ROOT / "target" / "architecture-map"
 ITEM_KINDS = {
@@ -682,6 +680,9 @@ def match_items(used, items):
 
 
 def main():
+    args = sys.argv[1:]
+    if "--out" not in args or args.index("--out") + 1 >= len(args):
+        sys.exit("usage: python3 docs/architecture/generate.py --out FILE")
     meta = metadata()
     concerns = json.loads((HERE / "concerns.json").read_text())
     packages = {p["name"]: p for p in meta["packages"]}
@@ -877,33 +878,21 @@ def main():
     breaks = kinds.rule_breaks(crates, edges, kind_of, {n: c["layer"] for n, c in concerns["crates"].items()})
     for b in breaks:
         print(f"rule: {b}", file=sys.stderr)
-    drawn_together = groups.groups(crates, {n: c["layer"] for n, c in concerns["crates"].items()}, kind_of)
 
     commit = run(["git", "rev-parse", "--short", "HEAD"]).strip()
-    out = HERE / "map-data.js"
-    # --out PATH writes the map elsewhere, leaving map-data.js as it is
-    # (check-programs.py builds its own map this way).
-    args = sys.argv[1:]
-    if "--out" in args:
-        out = Path(args[args.index("--out") + 1]).resolve()
-        out.parent.mkdir(parents=True, exist_ok=True)
-    text = render(commit, crates, edges, concerns, assembly, mismatches, breaks, drawn_together)
-    if "--check" in sys.argv[1:]:
-        current = out.read_text() if out.exists() else ""
-        if without_commit(current) != without_commit(text):
-            sys.exit("docs/architecture/map-data.js is out of date: run "
-                     "python3 docs/architecture/generate.py and commit the result")
-        print("docs/architecture/map-data.js is current", file=sys.stderr)
-        return
+    # check-programs.py builds its graph this way, into target/tmp.
+    out = Path(args[args.index("--out") + 1]).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    text = render(commit, crates, edges, concerns, assembly, mismatches, breaks)
     out.write_text(text)
     shown = out.relative_to(ROOT) if out.is_relative_to(ROOT) else out
     print(f"wrote {shown}: {len(crates)} crates, {len(edges)} arrows, "
           f"{sum(len(c['items']) for c in crates)} public items, at {commit}", file=sys.stderr)
 
 
-def render(commit, crates, edges, concerns, assembly, kind_mismatches, rule_breaks, drawn_together):
+def render(commit, crates, edges, concerns, assembly, kind_mismatches, rule_breaks):
     graph = {"commit": commit, "crates": crates, "edges": edges, "kind_mismatches": kind_mismatches,
-             "rule_breaks": rule_breaks, "groups": drawn_together}
+             "rule_breaks": rule_breaks}
     return (
         "// Generated by docs/architecture/generate.py from cargo metadata, rustdoc's\n"
         "// JSON and the crates' sources; the concerns come from concerns.json and the\n"
@@ -1495,11 +1484,6 @@ def check_assembly(assembly, items_of, packages, slots_of, foreign_impls, candid
                 problems.append(f"{listed}: {k[0]} to {k[1]}'s {k[2]} ({k[3]}) is wired; remove it from {listed}")
     if problems:
         sys.exit("assembly.json is out of date:\n  " + "\n  ".join(problems))
-
-
-def without_commit(text):
-    """`text` with the commit it was generated at taken out."""
-    return re.sub(r'^ "commit": "[^"]*",$', ' "commit": "",', text, count=1, flags=re.M)
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ use super::memory::{memory_json, with_memory};
 use super::{Format, Formatter};
 use kkt_api_agent::{
     AgentInfo, AgentLane, HeldLane, Page, Reclaimed, RecordedClient, Registration,
-    ServerAnnouncement,
+    ReplyAnnouncements, ServerAnnouncement,
 };
 use serde_json::{Value, json};
 
@@ -15,7 +15,19 @@ use serde_json::{Value, json};
 const TOKEN_PURPOSE: &str = "Your kkt token: issued by this kkt server at `register` or `reclaim`, used only in calls to this server, and how it knows who is calling.";
 
 impl Formatter {
+    /// A registration, with no announcement beyond the server's.
     pub fn registration(&self, f: Format, r: &Registration) -> String {
+        self.registration_with(f, r, &ReplyAnnouncements::default())
+    }
+
+    /// A registration, with `more`, the announcements beyond the server's,
+    /// each shown whole, and only when there is one.
+    pub fn registration_with(
+        &self,
+        f: Format,
+        r: &Registration,
+        more: &ReplyAnnouncements,
+    ) -> String {
         match f {
             Format::Text => {
                 let text = format!(
@@ -28,41 +40,52 @@ impl Formatter {
                     r.handle, r.token, r.recovery_code, self.server_version,
                 );
                 with_held_lane(
-                    self.with_server_announcement(&text, r.server_announcement.as_ref()),
+                    with_more(
+                        self.with_server_announcement(&text, r.server_announcement.as_ref()),
+                        more,
+                    ),
                     r.lane.as_ref(),
                 )
             }
-            Format::Json => {
-                json!({ "handle": r.handle, "token": r.token, "recovery_code": r.recovery_code, "server_version": self.server_version, "server_announcement": r.server_announcement, "lane": held_lane_json(r.lane.as_ref()) })
-                    .to_string()
-            }
+            Format::Json => json_with_more(
+                json!({ "handle": r.handle, "token": r.token, "recovery_code": r.recovery_code, "server_version": self.server_version, "server_announcement": r.server_announcement, "lane": held_lane_json(r.lane.as_ref()) }),
+                more,
+            ),
         }
     }
 
-    /// The new token, the server announcement, the lane the avatar holds,
-    /// and the names of its memory entries.
+    /// As [`Formatter::reclaimed_with`], with no announcement beyond the
+    /// server's.
     pub fn reclaimed(&self, f: Format, r: &Reclaimed) -> String {
+        self.reclaimed_with(f, r, &ReplyAnnouncements::default())
+    }
+
+    /// The new token, the server announcement and `more`, those beyond it,
+    /// the lane the avatar holds, and the names of its memory entries.
+    pub fn reclaimed_with(&self, f: Format, r: &Reclaimed, more: &ReplyAnnouncements) -> String {
         match f {
             Format::Text => with_memory(
                 with_held_lane(
-                    self.with_server_announcement(
+                    with_more(self.with_server_announcement(
                         &format!(
                             "handle: {}\ntoken: {}\nThe old token is invalid. Pass this token as `token` on authenticated calls. {TOKEN_PURPOSE}",
                             r.handle, r.token
                         ),
                         r.server_announcement.as_ref(),
-                    ),
+                    ), more),
                     r.lane.as_ref(),
                 ),
                 &r.memory,
             ),
             Format::Json => {
-                let (memory, entries, more) = memory_json(&r.memory);
-                json!({ "handle": r.handle, "token": r.token, "server_announcement": r.server_announcement, "lane": held_lane_json(r.lane.as_ref()), "memory": memory, "memory_entries": entries, "memory_cursor": more }).to_string()
+                let (memory, entries, cursor) = memory_json(&r.memory);
+                json_with_more(json!({ "handle": r.handle, "token": r.token, "server_announcement": r.server_announcement, "lane": held_lane_json(r.lane.as_ref()), "memory": memory, "memory_entries": entries, "memory_cursor": cursor }), more)
             }
         }
     }
 
+    /// As [`Formatter::whoami_with`], with no announcement beyond the
+    /// server's.
     pub fn whoami(
         &self,
         f: Format,
@@ -70,17 +93,40 @@ impl Formatter {
         announcement: Option<&ServerAnnouncement>,
         lane: Option<&HeldLane>,
     ) -> String {
+        self.whoami_with(
+            f,
+            handle,
+            announcement,
+            lane,
+            &ReplyAnnouncements::default(),
+        )
+    }
+
+    /// Who the caller is, the server announcement and `more`, those beyond
+    /// it, and the lane it holds.
+    pub fn whoami_with(
+        &self,
+        f: Format,
+        handle: &str,
+        announcement: Option<&ServerAnnouncement>,
+        lane: Option<&HeldLane>,
+        more: &ReplyAnnouncements,
+    ) -> String {
         match f {
             Format::Text => with_held_lane(
-                self.with_server_announcement(
-                    &format!("handle: {handle}\nserver_version: {}", self.server_version),
-                    announcement,
+                with_more(
+                    self.with_server_announcement(
+                        &format!("handle: {handle}\nserver_version: {}", self.server_version),
+                        announcement,
+                    ),
+                    more,
                 ),
                 lane,
             ),
-            Format::Json => {
-                json!({ "handle": handle, "server_version": self.server_version, "server_announcement": announcement, "lane": held_lane_json(lane) }).to_string()
-            }
+            Format::Json => json_with_more(
+                json!({ "handle": handle, "server_version": self.server_version, "server_announcement": announcement, "lane": held_lane_json(lane) }),
+                more,
+            ),
         }
     }
 
@@ -202,6 +248,35 @@ impl Formatter {
         let tail = page.next_cursor.as_ref().map(|c| format!("cursor={c}"));
         self.list(f, None, "agents", &rows, tail)
     }
+}
+
+/// `base`, with each of `more` after it, marked as its own.
+fn with_more(mut base: String, more: &ReplyAnnouncements) -> String {
+    if let Some(org) = &more.org {
+        base.push_str(&format!(
+            "\n\nOrg announcement (version {}):\n{}",
+            org.version, org.text
+        ));
+    }
+    if let Some(user) = &more.user {
+        base.push_str(&format!(
+            "\n\nAnnouncement for your avatar's owner (version {}):\n{}",
+            user.version, user.text
+        ));
+    }
+    base
+}
+
+/// `reply` as JSON, with a field for each of `more` there is, and none for
+/// one there is not.
+fn json_with_more(mut reply: Value, more: &ReplyAnnouncements) -> String {
+    if let Some(org) = &more.org {
+        reply["org_announcement"] = json!(org);
+    }
+    if let Some(user) = &more.user {
+        reply["user_announcement"] = json!(user);
+    }
+    reply.to_string()
 }
 
 /// " (via admin-sentinel)" for a server announcement that admin agent

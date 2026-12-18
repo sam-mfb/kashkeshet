@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [next, main, refactor]
+    branches: [next, main, refactor, v2]
   push:
-    branches: [next, main, refactor]
+    branches: [next, main, refactor, v2]
 
 permissions:
   contents: read
@@ -116,11 +116,36 @@ jobs:
       # Here the system temporary folder is one they may not write to, so a
       # test that writes there fails. Doc tests run on their own below:
       # rustdoc itself needs a temporary folder to compile them.
+      # The tests of access lists (ACLs) skip themselves on a disk that
+      # keeps none; both runners' disks do, so here they must run.
       - name: Tests, with the system temporary folder closed to them
+        env:
+          KKT_TEST_ACL_REQUIRED: "1"
         run: |
           mkdir -p target/no-tmp
           chmod 555 target/no-tmp
           TMPDIR="$PWD/target/no-tmp" cargo test --workspace --locked --lib --bins --tests
+
+      # The sign-in-by-redirect browser test, required on Linux: the
+      # workspace run above does not turn multi_org on, so this runs it
+      # on its own, with a real Chromium. A missing browser or a
+      # missing test fails the step; the test never skips here. Its
+      # scratch stays under target/, like every test's.
+      - name: Browser sign-in test
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            echo "this step requires a Chromium on the runner" >&2
+            exit 1
+          fi
+          export KKT_TEST_CHROMIUM="$(command -v google-chrome || command -v chromium)"
+          KKT_TEST_BROWSER_REQUIRED=1 cargo test -p kkt-web --locked \
+            --features multi_org --lib \
+            tests::redirect::the_browser_round_trip_across_two_sites \
+            -- --exact --nocapture 2>&1 | tee target/browser-sign-in-test.log
+          grep -q "1 passed" target/browser-sign-in-test.log
 
       # The HTTP-only end-to-end tests again, against each program run as a
       # process of its own: `kkt serve` and the second program, kkt-keymode,
@@ -137,6 +162,35 @@ jobs:
 
       - name: Doc tests
         run: cargo test --workspace --locked --doc
+
+  release-builds:
+    name: Check native and Docker release builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustc --version
+      - name: Install dist
+        shell: bash
+        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.33.1/cargo-dist-installer.sh | sh
+      - name: Build and check the Linux archive
+        shell: bash
+        run: |
+          bash .github/scripts/build-release-artifacts.sh --artifacts=local --target=x86_64-unknown-linux-gnu --print=linkage --output-format=json > "$RUNNER_TEMP/dist-manifest.json"
+          python3 .github/scripts/check-release.py x86_64-unknown-linux-gnu
+      - name: Fetch Docker base images
+        run: |
+          bash .github/scripts/prepare-docker-bases.sh linux/amd64 > "$RUNNER_TEMP/docker-contexts"
+      - name: Build and check the Docker image
+        run: |
+          args=()
+          while IFS= read -r context; do
+            args+=(--build-context "$context")
+          done < "$RUNNER_TEMP/docker-contexts"
+          docker build "${args[@]}" --tag kkt-release-check .
 
   # kkt-pro will depend on the shared crates by git. A crate outside the
   # workspace, depending that way on kkt-api-agent, kkt-rules, kkt-server and
@@ -162,11 +216,7 @@ jobs:
           REV: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bash .github/scripts/build-outside-crate.sh "$REPOSITORY" "$REV" "$RUNNER_TEMP/outside-kkt"
 
-  # Only for a pull request into main, such as a release's: there the crate
-  # map in docs/architecture must be current. Pull requests into next and
-  # pushes do not run it, so a change to public items there does not wait
-  # on the map; regenerate it on next before the release.
-  # The programs do no machine work themselves. Builds the crate map from
+  # The programs do no machine work themselves. Builds the crate graph from
   # the code into target/tmp and fails on machine work in a composition
   # crate's own code that the temporary-breaks table of
   # docs/architecture/refactor-plan.md does not list. Runs on every pull request and push the
@@ -187,57 +237,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      # Every test of the map's scripts: the check below, generate.py's and kinds.py's.
-      - name: Test the check and the map's scripts
+      # Every test of the check's scripts: the check below, generate.py's and kinds.py's.
+      - name: Test the check and its scripts
         run: python3 -m unittest discover -s docs/architecture -p 'test_*.py' -v
 
-      - name: Build the crate map from the code; check the programs, the kinds and the rules
+      - name: Build the crate graph from the code; check the programs, the kinds and the rules
         run: python3 docs/architecture/check-programs.py
-
-  crate-map-page:
-    name: The crate map's page passes its headless test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      # Playwright and its Chromium, at the version the lock file pins, as
-      # the script installs them.
-      - name: Cache Playwright and its Chromium
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            target/tmp/page-test
-            ~/.cache/ms-playwright
-          key: page-test-${{ runner.os }}-${{ hashFiles('docs/architecture/page-test/package-lock.json', 'docs/architecture/run-page-test.sh') }}
-
-      # Draws the committed map-data.js in a headless Chromium, in both
-      # themes, and checks the page: routes, labels, panels and layout.
-      - name: Run the page test
-        run: docs/architecture/run-page-test.sh --with-system-deps
-
-  crate-map:
-    name: The crate map in docs/architecture is current
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Check out source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - name: Install pinned Rust toolchain
-        run: rustc --version
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      # Rebuilds the map's data from cargo metadata, rustdoc's JSON and the
-      # sources, and fails if docs/architecture/map-data.js differs in
-      # anything but the commit it names.
-      - name: Regenerate the crate map and compare
-        run: python3 docs/architecture/generate.py --check

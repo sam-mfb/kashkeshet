@@ -66,8 +66,15 @@ mod administration;
 mod agent_api;
 mod agents;
 mod announcement;
+#[cfg(feature = "multi_org")]
+mod atomic;
+mod audit;
 mod auth;
+#[cfg(feature = "multi_org")]
+mod change_log;
 mod channels;
+#[cfg(feature = "multi_org")]
+mod endings;
 mod error;
 mod events;
 mod human;
@@ -83,20 +90,32 @@ mod direct_access;
 mod messages;
 mod operator;
 mod operator_api;
+#[cfg(feature = "multi_org")]
+mod org_announcements;
+#[cfg(feature = "multi_org")]
+mod orgs;
+#[cfg(feature = "multi_org")]
+mod users;
 
 pub use operator::OperatorWording;
 mod rate;
+mod retention;
+pub use retention::ChangeLogRetention;
 mod settings;
 pub use settings::{FLOOR, Problem, Settings};
 mod stale;
 mod startup;
 pub use startup::{NewServerRun, Startup, start};
+#[cfg(feature = "multi_org")]
+pub use startup::{ProductRules, start_for_product};
 
 mod waiting;
 mod wording;
 use waiting::Waiting;
 pub use wording::DefaultWording;
 
+#[cfg(all(test, feature = "multi_org"))]
+mod elsewhere_tests;
 #[cfg(any(test, feature = "testing"))]
 mod scenarios;
 #[cfg(test)]
@@ -111,7 +130,7 @@ mod store;
 use rate::{RegisterLimiter, SendLimiter};
 #[cfg(any(test, feature = "testing"))]
 pub use store::testing;
-pub use store::{CORE, Db, StoreError, StoreResult, legacy, schema};
+pub use store::{CORE, Db, MESSAGES_BY_ORG, StoreError, StoreResult, legacy, plan, schema};
 // The store's records, questions and changes are the rules' own: other
 // crates' tests reach them only through `testing`.
 pub(crate) use store::{
@@ -123,7 +142,6 @@ pub(crate) use store::{
 };
 
 use access::{Decision, Need, Viewer, Who};
-use agents::may_change;
 use events::{
     AgentHidden, ChannelHidden, ChannelMembers, Events, Joined, Left, NewAgent,
     NewChannel as NewChannelEvent, Subscription, SwarmEvents,
@@ -175,6 +193,8 @@ pub struct Rules {
 /// sends are counted per agent, a handle in a swarm.
 struct Inner {
     deps: Deps,
+    retention: Option<ChangeLogRetention>,
+    product: bool,
     /// The server's one bus, which every swarm's notices go through, built
     /// from `deps.settings` and `deps.shutdown`.
     events: Events,
@@ -191,6 +211,10 @@ impl Rules {
     /// Rules over `deps`, acting in `deps.swarm`, with their own record of
     /// waiting agents and their own rate limiters, made from `deps.settings`.
     pub fn new(deps: Deps) -> Rules {
+        Self::build(deps, None, false)
+    }
+
+    fn build(deps: Deps, retention: Option<ChangeLogRetention>, product: bool) -> Rules {
         let sends = SendLimiter::new(deps.settings.sends_per_minute);
         let registrations = RegisterLimiter::new(deps.settings.registrations_per_minute);
         let swarm = deps.swarm.clone();
@@ -200,6 +224,8 @@ impl Rules {
         .until_stopped(deps.shutdown.clone());
         let inner = Arc::new(Inner {
             deps,
+            retention,
+            product,
             events,
             waiting: Waiting::default(),
             sends,

@@ -55,6 +55,42 @@ impl Api for Rules {
     fn current_server_announcement(&self) -> Answer<'_, Option<ServerAnnouncement>> {
         Box::pin(Rules::current_server_announcement(self))
     }
+
+    fn reply_announcements<'a>(
+        &'a self,
+        handle: Option<&'a str>,
+        owner: &'a UserId,
+    ) -> Answer<'a, ReplyAnnouncements> {
+        Box::pin(async move {
+            let handle = handle.map(str::to_owned);
+            let owner = owner.clone();
+            self.db()
+                .read(move |store, swarm| {
+                    let org = store.org_of(swarm)?;
+                    let owner = match handle {
+                        Some(handle) => {
+                            store
+                                .avatar_owner(swarm, &handle)?
+                                .ok_or_else(|| RuleError::agent_not_found(&handle))?
+                                .1
+                        }
+                        None => owner,
+                    };
+                    if store.user_org(&owner)?.as_ref() != Some(&org) {
+                        return Err(RuleError::new(Code::NotFound, "no such user"));
+                    }
+                    Ok(ReplyAnnouncements {
+                        org: store
+                            .current_org_announcement(&org)?
+                            .filter(|a| !a.text.is_empty()),
+                        user: store
+                            .current_user_announcement(&owner)?
+                            .filter(|a| !a.text.is_empty()),
+                    })
+                })
+                .await
+        })
+    }
 }
 
 impl Agents for Rules {
@@ -69,6 +105,16 @@ impl Agents for Rules {
         lane: Option<String>,
     ) -> Answer<'_, Registration> {
         Box::pin(Rules::register_with_client(self, client, proposed, lane))
+    }
+
+    fn register_owned(
+        &self,
+        owner: UserId,
+        client: Option<ClientInfo>,
+        proposed: Option<String>,
+        lane: Option<String>,
+    ) -> Answer<'_, Registration> {
+        Box::pin(Rules::register_owned(self, owner, client, proposed, lane))
     }
 
     fn reclaim_with_client(
@@ -282,6 +328,20 @@ impl kkt_api_agent::Lanes for Rules {
 
     fn take_lane<'a>(&'a self, me: &'a Agent, lane: Option<String>) -> Answer<'a, LaneTaking> {
         Box::pin(Rules::take_lane(self, me, lane))
+    }
+
+    fn takeable_lanes_in(
+        &self,
+        org: OrgId,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Answer<'_, Page<Lane>> {
+        Box::pin(Rules::takeable_lanes_in(
+            self,
+            org,
+            self.page_size(limit),
+            cursor,
+        ))
     }
 
     fn takeable_lanes_page(&self, limit: usize, cursor: Option<String>) -> Answer<'_, Page<Lane>> {

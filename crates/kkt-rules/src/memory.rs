@@ -8,6 +8,7 @@
 //! with its name, so two sessions saving different entries keep both.
 
 use super::*;
+use crate::audit::{ChangeAt, ChangeBy};
 use kkt_names::MAX_MEMORY_NAME_CHARS;
 
 impl Rules {
@@ -34,10 +35,11 @@ impl Rules {
         }
         let max_chars = self.settings().max_memory_chars;
         let handle = me.handle.clone();
+        let audit = self.change_audit();
         let entry = MemoryEntryRecord {
             name,
             text,
-            saved_at: self.now_text(),
+            saved_at: audit.at.to_text(),
             run_id: Some(self.inner.deps.run_id),
         };
         self.db()
@@ -61,6 +63,13 @@ impl Rules {
                     ));
                 }
                 store.save_memory_entry(swarm, &handle, &entry)?;
+                audit.record(
+                    store,
+                    ChangeBy::Avatar(&handle),
+                    ChangeAt::Swarm(swarm),
+                    "remember",
+                    &handle,
+                )?;
                 Ok(MemorySaved {
                     entry: MemorySummary::from(&entry),
                     replaced,
@@ -104,10 +113,17 @@ impl Rules {
         names::check_memory_name(&name, MAX_MEMORY_NAME_CHARS)
             .map_err(|e| RuleError::invalid(e.to_string()))?;
         let handle = me.handle.clone();
+        let audit = self.change_audit();
         self.db()
             .write(move |store, swarm| {
                 if store.delete_memory_entry(swarm, &handle, &name)? {
-                    Ok(())
+                    audit.record(
+                        store,
+                        ChangeBy::Avatar(&handle),
+                        ChangeAt::Swarm(swarm),
+                        "forget",
+                        &handle,
+                    )
                 } else {
                     Err(memory_not_found(&name))
                 }
@@ -125,7 +141,7 @@ impl Rules {
         limit: usize,
         cursor: Option<String>,
     ) -> Result<MemoryList> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let max_chars = self.settings().max_memory_chars;
         self.db()
             .read(move |store, swarm| {
@@ -145,7 +161,7 @@ impl Rules {
         handle: String,
         name: String,
     ) -> Result<MemoryEntry> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         names::check_memory_name(&name, MAX_MEMORY_NAME_CHARS)
             .map_err(|e| RuleError::invalid(e.to_string()))?;
         self.db()

@@ -372,8 +372,17 @@ impl<'s> Statement<'s> {
 
     /// A search's select: its fields, then the searchable column, over the
     /// rows whose words match `query` (an FTS5 query of quoted words).
-    pub(crate) fn search(mut self, select: &Select, query: String) -> Result<Sql, DbError> {
+    pub(crate) fn search(self, select: &Select, query: String) -> Result<Sql, DbError> {
         self.schema.check_search_select(select)?;
+        self.search_index(select, &search_table(select.table), query)
+    }
+
+    pub(crate) fn search_index(
+        mut self,
+        select: &Select,
+        index: &str,
+        query: String,
+    ) -> Result<Sql, DbError> {
         let table = self.schema.require(select.table)?;
         let Some(column) = table.search else {
             return Err(DbError::Schema(format!(
@@ -391,7 +400,7 @@ impl<'s> Statement<'s> {
         }
         fields.push(format!("{alias}.{}", q(column)));
         types.push(ColumnType::Text);
-        let index = q(&search_table(table.name));
+        let index = q(index);
         let p = self.text_param(query);
         let matching =
             format!("{alias}.rowid IN (SELECT rowid FROM {index} WHERE {index} MATCH {p})");
@@ -457,7 +466,12 @@ impl<'s> Statement<'s> {
         insert: &Insert,
         on_conflict: OnConflict,
     ) -> Result<Sql, DbError> {
-        self.schema.check_insert(insert)?;
+        match on_conflict {
+            OnConflict::Fail => {
+                self.schema.check_new_row(insert)?;
+            }
+            _ => self.schema.check_insert(insert)?,
+        }
         let table = self.schema.require(insert.table)?;
         let mut text = if insert.values.is_empty() {
             format!("INSERT INTO {} DEFAULT VALUES", q(table.name))
@@ -507,10 +521,16 @@ impl<'s> Statement<'s> {
         let table = self.schema.require(table)?;
         let alias = q(table.name);
         let condition = self.condition(table, &alias, filter)?;
+        let mut fields = String::from("rowid");
+        let mut types = vec![ColumnType::Int];
+        if let Some(partition) = self.schema.search_partition(table.name) {
+            fields.push_str(&format!(", {}", q(partition)));
+            types.push(ColumnType::Text);
+        }
         Ok(Sql {
-            text: format!("SELECT rowid FROM {alias} WHERE {condition}"),
+            text: format!("SELECT {fields} FROM {alias} WHERE {condition}"),
             params: self.params,
-            types: vec![ColumnType::Int],
+            types,
         })
     }
 

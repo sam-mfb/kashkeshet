@@ -1,4 +1,5 @@
 use super::*;
+use crate::audit::{ChangeAt, ChangeBy};
 use kkt_names::{CHANNEL_RANDOM_LEN, MAX_CHANNEL_ID_ATTEMPTS};
 
 impl Rules {
@@ -77,7 +78,8 @@ impl Rules {
         let name = clean_name(&new.name, settings.max_channel_name_chars)?;
         let purpose = clean_purpose(new.purpose.as_deref(), settings.max_purpose_chars)?;
         let me = me.handle.clone();
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let entropy = self.inner.deps.entropy.clone();
         let run_id = self.inner.deps.run_id;
         let created = self
@@ -110,6 +112,13 @@ impl Rules {
                 for m in &members {
                     store.add_member(swarm, &id, m, &now)?;
                 }
+                audit.record(
+                    store,
+                    ChangeBy::Avatar(&me),
+                    ChangeAt::Swarm(swarm),
+                    "create_channel",
+                    &id,
+                )?;
                 channel_info(store, swarm, &id, Some(&me), None, settings.member_preview)
             })
             .await?;
@@ -131,7 +140,7 @@ impl Rules {
         actor: Actor,
         new: NewChannel,
     ) -> Result<ChannelInfo> {
-        may_change(&actor)?;
+        self.may_change(&actor, Scope::Swarm)?;
         let who = self.operator_words(&actor)?;
         let settings = self.settings().clone();
         let name = clean_name(&new.name, settings.max_channel_name_chars)?;
@@ -142,7 +151,8 @@ impl Rules {
             ));
         }
         let rules = self.clone();
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let (created, notice) = self
             .db()
             .write(move |store, swarm| {
@@ -180,6 +190,13 @@ impl Rules {
                     &channel,
                     format!("{who} created the channel."),
                 )?;
+                audit.record(
+                    store,
+                    ChangeBy::from(&actor),
+                    ChangeAt::Swarm(swarm),
+                    "create_channel",
+                    &id,
+                )?;
                 Ok((
                     channel_info(store, swarm, &id, None, None, settings.member_preview)?,
                     notice,
@@ -200,7 +217,8 @@ impl Rules {
     /// Joins an open channel. Joining a channel you are already in does nothing.
     pub async fn join_channel(&self, me: &Agent, channel_id: String) -> Result<ChannelInfo> {
         let me = me.handle.clone();
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let preview = self.settings().member_preview;
         let who = me.clone();
         let (info, joined) = self
@@ -210,6 +228,13 @@ impl Rules {
                 if !member {
                     // `visible_channel` only lets a non-member through for an open channel.
                     store.add_member(swarm, &channel.id, &me, &now)?;
+                    audit.record(
+                        store,
+                        ChangeBy::Avatar(&me),
+                        ChangeAt::Swarm(swarm),
+                        "join_channel",
+                        &channel.id,
+                    )?;
                 }
                 let info = channel_info(store, swarm, &channel.id, Some(&me), None, preview)?;
                 Ok::<_, RuleError>((info, !member))
@@ -229,11 +254,19 @@ impl Rules {
     pub async fn leave_channel(&self, me: &Agent, channel_id: String) -> Result<()> {
         let me = me.handle.clone();
         let who = me.clone();
+        let audit = self.change_audit();
         let (channel, member_count) = self
             .db()
             .write(move |store, swarm| {
                 let channel = member_channel(store, swarm, &me, &channel_id)?;
                 store.remove_member(swarm, &channel.id, &me)?;
+                audit.record(
+                    store,
+                    ChangeBy::Avatar(&me),
+                    ChangeAt::Swarm(swarm),
+                    "leave_channel",
+                    &channel.id,
+                )?;
                 let count = store.member_count(swarm, &channel.id)?;
                 Ok::<_, RuleError>((channel, count))
             })
@@ -258,7 +291,8 @@ impl Rules {
         agents: Vec<String>,
     ) -> Result<Members> {
         let me = me.handle.clone();
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let limit = self.settings().default_limit;
         let (page, channel, added, member_count) = self
             .db()
@@ -277,6 +311,15 @@ impl Rules {
                         added.push(a.to_string());
                     }
                     store.add_member(swarm, &channel.id, a, &now)?;
+                }
+                if !added.is_empty() {
+                    audit.record(
+                        store,
+                        ChangeBy::Avatar(&me),
+                        ChangeAt::Swarm(swarm),
+                        "add_to_channel",
+                        &channel.id,
+                    )?;
                 }
                 let page = members_page(store, swarm, &me, &channel.id, limit, None)?;
                 let count = store.member_count(swarm, &channel.id)?;
@@ -308,6 +351,7 @@ impl Rules {
         let owner = me.clone();
         let limit = self.settings().default_limit;
         let rules = self.clone();
+        let audit = self.change_audit();
         let (page, channel, removed, notice) = self
             .db()
             .write(move |store, swarm| {
@@ -325,6 +369,13 @@ impl Rules {
                     store.remove_member(swarm, &channel.id, agent)?;
                     let body = format!("{me} removed {agent} from the channel.");
                     let notice = rules.post_notice(store, swarm, &channel, &me, body)?;
+                    audit.record(
+                        store,
+                        ChangeBy::Avatar(&me),
+                        ChangeAt::Swarm(swarm),
+                        "remove_from_channel",
+                        &channel.id,
+                    )?;
                     (Some(agent.to_string()), Some(notice))
                 } else {
                     (None, None)
@@ -360,6 +411,7 @@ impl Rules {
         let me = me.handle.clone();
         let preview = self.settings().member_preview;
         let rules = self.clone();
+        let audit = self.change_audit();
         let (info, notice) = self
             .db()
             .write(move |store, swarm| {
@@ -378,6 +430,13 @@ impl Rules {
                     None
                 } else {
                     store.set_owner(swarm, &channel.id, Some(agent))?;
+                    audit.record(
+                        store,
+                        ChangeBy::Avatar(&me),
+                        ChangeAt::Swarm(swarm),
+                        "transfer_owner",
+                        &channel.id,
+                    )?;
                     let body = format!("{me} made {agent} the owner of the channel.");
                     Some(rules.post_notice(store, swarm, &channel, &me, body)?)
                 };
@@ -398,11 +457,19 @@ impl Rules {
         let me = me.handle.clone();
         let owner = me.clone();
         let rules = self.clone();
+        let audit = self.change_audit();
         let (channel, notice) = self
             .db()
             .write(move |store, swarm| {
                 let channel = owned_channel(store, swarm, &me, &channel_id)?;
                 let notice = rules.hide(store, swarm, &channel, &me, &me)?;
+                audit.record(
+                    store,
+                    ChangeBy::Avatar(&me),
+                    ChangeAt::Swarm(swarm),
+                    "hide_channel",
+                    &channel.id,
+                )?;
                 Ok::<_, RuleError>((channel, notice))
             })
             .await?;
@@ -430,7 +497,8 @@ impl Rules {
     /// Replaces the note and its attribution in one transaction. Empty text clears it.
     pub async fn set_note(&self, me: &Agent, channel_id: String, text: String) -> Result<()> {
         let me = me.handle.clone();
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let max = self.settings().max_note_chars;
         let run_id = self.inner.deps.run_id;
         self.db()
@@ -446,12 +514,18 @@ impl Rules {
                     &channel_id,
                     &NoteEditRecord {
                         text,
-                        editor: me,
+                        editor: me.clone(),
                         at: now,
                         run_id,
                     },
                 )?;
-                Ok(())
+                audit.record(
+                    store,
+                    ChangeBy::Avatar(&me),
+                    ChangeAt::Swarm(swarm),
+                    "set_note",
+                    &channel_id,
+                )
             })
             .await
     }
@@ -466,15 +540,23 @@ impl Rules {
         purpose: String,
     ) -> Result<ChannelInfo> {
         let actor = actor.into();
-        may_change(&actor)?;
+        self.may_change(&actor, Scope::Swarm)?;
         let settings = self.settings().clone();
         let purpose = clean_purpose(Some(&purpose), settings.max_purpose_chars)?;
         let rules = self.clone();
+        let audit = self.change_audit();
         let (info, notice) = self
             .db()
             .write(move |store, swarm| {
                 let channel = changeable_channel(store, swarm, &actor, &channel_id)?;
                 store.set_purpose(swarm, &channel.id, purpose.as_deref())?;
+                audit.record(
+                    store,
+                    ChangeBy::from(&actor),
+                    ChangeAt::Swarm(swarm),
+                    "set_purpose",
+                    &channel.id,
+                )?;
                 let (viewer, notice) = match &actor {
                     Actor::Avatar(agent) => (Some(agent.handle.as_str()), None),
                     Actor::Operator(_) => {

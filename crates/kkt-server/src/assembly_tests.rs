@@ -7,12 +7,12 @@ use crate::{AppConfig, Parts, build};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use kkt_admission::{AdminAdmission, Admission, Principal};
-use kkt_api_agent::SwarmId;
 use kkt_api_agent::{Agent, Operator, RuleError};
+use kkt_api_agent::{OrgId, SwarmId, UserId};
 use kkt_clock::testing::FixedClock;
 use kkt_entropy::testing::SeqEntropy;
 use kkt_hosts::AllowedHosts;
-use kkt_identity::{Identified, Identify, Identifying};
+use kkt_identity::{CredentialId, Identified, Identify, Identifying};
 use kkt_shutdown::Shutdown;
 use kkt_web::testing::start_time;
 use serde_json::{Value, json};
@@ -38,7 +38,38 @@ impl Identify for RefusesEveryone {
         Box::pin(async { Err(RuleError::invalid(REFUSED)) })
     }
 
+    fn org<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, OrgId> {
+        Box::pin(async { Err(RuleError::invalid(REFUSED)) })
+    }
+
+    fn newcomer_owner<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, UserId> {
+        Box::pin(async { Err(RuleError::invalid(REFUSED)) })
+    }
+
     fn operator<'a>(&'a self, _principal: &'a Principal) -> Identifying<'a, Identified<Operator>> {
+        Box::pin(async { Err(RuleError::invalid(REFUSED)) })
+    }
+
+    fn operator_in<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _swarm: SwarmId,
+    ) -> Identifying<'a, Identified<Operator>> {
+        Box::pin(async { Err(RuleError::invalid(REFUSED)) })
+    }
+
+    fn operators_in<'a>(
+        &'a self,
+        _principal: &'a Principal,
+        _swarms: &'a [SwarmId],
+    ) -> Identifying<'a, Vec<Identified<Operator>>> {
+        Box::pin(async { Err(RuleError::invalid(REFUSED)) })
+    }
+
+    fn credential<'a>(
+        &'a self,
+        _principal: &'a Principal,
+    ) -> Identifying<'a, Option<CredentialId>> {
         Box::pin(async { Err(RuleError::invalid(REFUSED)) })
     }
 }

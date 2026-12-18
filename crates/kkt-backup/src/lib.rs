@@ -5,7 +5,8 @@
 //! which server a backup acts on ([`backup_of`], from where the caller
 //! says this machine's server is), which key files a local backup holds
 //! ([`backup_keys`]), and where backups go ([`upgrade_backup_folder`],
-//! [`service_backup_folder`]).
+//! [`service_backup_folder`]). [`UnfinishedBackups`] decides
+//! what becomes of the backups of upgrades that did not finish.
 
 mod error;
 mod folders;
@@ -14,12 +15,14 @@ mod settings;
 mod source;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod unfinished;
 
 pub use error::{BackupError, BackupOfError, FileAction, FolderError, InspectError};
 pub use folders::{service_backup_folder, upgrade_backup_folder};
 pub use keys::{AccessKeyFrom, BackupKeys, FileThere, backup_keys};
 pub use settings::{Problem, Settings};
 pub use source::{BackupOf, ServerHere, backup_of};
+pub use unfinished::{Tidied, UnfinishedBackups};
 
 use kkt_clock::Time;
 use std::path::{Path, PathBuf};
@@ -32,8 +35,8 @@ pub fn highest_line(highest: i64) -> String {
 
 /// Where backups are written and pruned.
 pub trait Backups {
-    /// Writes `layout` into `folder`, making the folder if needed: the
-    /// database first, then the other copies, then the about file, under
+    /// Writes `layout` into `folder`, making the folder if needed: its mark,
+    /// if it has one, then the database, then the other copies, then the about file, under
     /// the layout's partial name, renamed to its name only when complete.
     /// Refuses if a backup of that name is already there; a failed write
     /// leaves no partial folder. Returns the backup written.
@@ -44,9 +47,15 @@ pub trait Backups {
     fn record_highest(&self, backup: &Path, highest: i64) -> Result<(), BackupError>;
     /// Finished backup directories in name order. A missing folder is empty.
     fn finished(&self, folder: &Path) -> Result<Vec<PathBuf>, BackupError>;
+    /// Whether the finished backup at `backup` still has the mark of an
+    /// upgrade that has not succeeded ([`UNFINISHED_FILE`]), so that it may
+    /// yet be removed. One that is not there is an error.
+    fn awaits_upgrade(&self, backup: &Path) -> Result<bool, BackupError>;
     /// Removes the backups in `folder` that [`old_names`] picks to go,
-    /// keeping the newest `keep`. A missing folder has no backups. Returns
-    /// the backups removed, oldest first.
+    /// keeping the newest `keep`. One that [awaits its
+    /// upgrade](Backups::awaits_upgrade) is neither counted nor removed. A
+    /// missing folder has no backups. Returns the backups removed, oldest
+    /// first.
     fn prune(&self, folder: &Path, keep: usize) -> Result<Vec<PathBuf>, BackupError>;
 }
 
@@ -59,6 +68,9 @@ const ADMIN_KEY_FILE: &str = "admin-key";
 const ADMIN_NAME_FILE: &str = "admin-key.name";
 /// The about file's name within a backup folder.
 pub const ABOUT_FILE: &str = "about.txt";
+/// The name of the mark within the backup of an upgrade that has not
+/// succeeded. It holds the database's path and nothing else.
+pub const UNFINISHED_FILE: &str = "upgrade-unfinished";
 const PREFIX: &str = "kkt-";
 const PARTIAL: &str = ".partial";
 const FOLDER_MODE: u32 = 0o700;
@@ -90,6 +102,16 @@ fn is_backup(name: &str) -> bool {
     !version.is_empty() && !name.ends_with(PARTIAL) && Time::is_compact_millis_text(time)
 }
 
+/// Whether `name` is the partial name of a backup.
+fn is_partial(name: &str) -> bool {
+    name.strip_suffix(PARTIAL).is_some_and(is_backup)
+}
+
+/// The partial name of the finished backup named `name`.
+pub fn partial_name(name: &str) -> String {
+    format!("{name}{PARTIAL}")
+}
+
 /// One source file and its name and privacy within a backup.
 pub struct FileCopy<'a> {
     pub source: &'a Path,
@@ -105,9 +127,22 @@ pub struct Layout<'a> {
     database: &'a Path,
     copies: Vec<FileCopy<'a>>,
     about: String,
+    unfinished: Option<PathBuf>,
 }
 
 impl<'a> Layout<'a> {
+    /// The same backup, marked as made before an upgrade of `database`, its
+    /// canonical path, that has not succeeded yet.
+    pub fn before_upgrade_of(self, database: PathBuf) -> Layout<'a> {
+        Layout {
+            unfinished: Some(database),
+            ..self
+        }
+    }
+    /// What the mark ([`UNFINISHED_FILE`]) holds, if the backup has one.
+    pub fn unfinished(&self) -> Option<&Path> {
+        self.unfinished.as_deref()
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -155,11 +190,12 @@ pub fn layout<'a>(at: Time, version: &str, contents: &Contents<'a>) -> Layout<'a
     })
     .collect();
     Layout {
-        partial_name: format!("{name}{PARTIAL}"),
+        partial_name: partial_name(&name),
         name,
         database: contents.database,
         copies,
         about: about(at, version, contents),
+        unfinished: None,
     }
 }
 
@@ -201,6 +237,13 @@ pub fn old_names(mut names: Vec<String>, keep: usize) -> Vec<String> {
     names.retain(|name| is_backup(name));
     names.sort();
     names.truncate(names.len().saturating_sub(keep));
+    names
+}
+
+/// The names of partial backups, oldest first. Other names are ignored.
+pub fn partial_names(mut names: Vec<String>) -> Vec<String> {
+    names.retain(|name| is_partial(name));
+    names.sort();
     names
 }
 

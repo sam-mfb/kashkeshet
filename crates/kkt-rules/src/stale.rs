@@ -5,6 +5,7 @@
 
 use super::administration::{HIDDEN, Removal, hidden_body};
 use super::*;
+use crate::audit::{ChangeAt, ChangeBy};
 use std::time::Duration;
 
 impl Rules {
@@ -17,7 +18,7 @@ impl Rules {
         operator: &Operator,
         idle: Duration,
     ) -> Result<Vec<StaleAgent>> {
-        operator.may(Permission::Read)?;
+        self.may(operator, Permission::Read, Scope::Swarm)?;
         let cutoff = self.stale_cutoff(idle)?;
         let rules = self.clone();
         self.db()
@@ -44,11 +45,12 @@ impl Rules {
         idle: Duration,
         chosen: Vec<String>,
     ) -> Result<StaleHidden> {
-        may_change(&actor)?;
+        self.may_change(&actor, Scope::Swarm)?;
         let who = self.operator_words(&actor)?;
         let cutoff = self.stale_cutoff(idle)?;
         let rules = self.clone();
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let (outcome, removals) = self
             .db()
             .write(move |store, swarm| {
@@ -87,6 +89,13 @@ impl Rules {
                                     now: &now,
                                 },
                             )?);
+                            audit.record(
+                                store,
+                                ChangeBy::from(&actor),
+                                ChangeAt::Swarm(swarm),
+                                "hide_stale_agents",
+                                &handle,
+                            )?;
                             outcome.hidden.push(handle);
                         }
                     }

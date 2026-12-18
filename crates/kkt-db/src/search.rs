@@ -17,8 +17,8 @@ pub struct Excerpt {
     pub words: usize,
 }
 
-/// Rows of a table with a search index ([`crate::Step::AddSearch`]) that
-/// match every term, with an excerpt of the searchable column for each.
+/// Rows matching every term in a table indexed by [`crate::Step::AddSearch`]
+/// or [`crate::CheckedStep::AddSearch`], with an excerpt of each row's text.
 /// The [`Select`] gives the table, the fields, and the filter, order and
 /// limit, which apply as they do to a select.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +106,8 @@ pub enum Reindex {
 
 /// Turns stored text into [`Words`], for a backend building the index over
 /// rows already in a table: when [`crate::Step::AddSearch`] makes a column
-/// searchable, and when a backend adopts a database from before kkt-db.
+/// searchable, when a checked migration adds a partitioned index, and when
+/// a backend adopts a database from before kkt-db.
 /// There, and only there, a backend reads the searchable text itself; this
 /// is how it gets that text's words.
 #[derive(Clone, Copy, Debug, Default)]

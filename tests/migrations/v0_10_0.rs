@@ -8,7 +8,7 @@
 //! the file only for a change that is meant to alter an answer, with
 //! `UPDATE_READS=1 cargo test --test migrations`, and review the diff.
 
-use super::temp_dir;
+use super::{common, old_names, temp_dir};
 use kkt_rules::testing::{self, Memory, Probes};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -95,7 +95,7 @@ fn hash(secret: &str) -> String {
 /// pinned to an older version, the announcement's versions, messages from
 /// before runs were recorded and from the operator, and message IDs with
 /// gaps, as deleted rows and failed inserts leave them.
-fn make(path: &Path) {
+pub(super) fn make(path: &Path) {
     let conn = Connection::open(path).expect("open the 0.10.0 database");
     conn.pragma_update(None, "foreign_keys", "OFF")
         .expect("foreign keys off, as the upgrader runs migrations");
@@ -223,6 +223,10 @@ fn probes() -> Probes {
     Probes {
         agents: AGENTS.iter().map(|a| a.to_string()).collect(),
         channels: CHANNELS.iter().map(|c| c.to_string()).collect(),
+        general_channel: "ch_general".into(),
+        closed_channel: "ch_closed".into(),
+        hidden_channel: "ch_hidden".into(),
+        search_window: ("2026-10-01T00:00:00Z".into(), "2026-11-01T00:00:00Z".into()),
         message_ids: MESSAGE_IDS.to_vec(),
         tokens: owned(&TOKENS),
         recovery: owned(&RECOVERY),
@@ -244,9 +248,14 @@ async fn rules_on(db: kkt_rules::Db) -> kkt_rules::Rules {
 
 /// The operator, who may change anything.
 fn operator() -> kkt_api_agent::Actor {
-    use kkt_api_agent::{Audit, Operator, Permission, Permissions};
+    use kkt_api_agent::{Audit, Operator, Permission, Permissions, Scope, UserId};
     kkt_api_agent::Actor::Operator(Operator::new(
-        Permissions::of(&[Permission::Read, Permission::Change]),
+        Permissions::of(
+            &[Permission::Read, Permission::Change],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
         Audit::WebPage,
     ))
 }
@@ -261,7 +270,9 @@ async fn reads_after_opening(test: &str) -> String {
     let dir = temp_dir(test);
     let path = dir.join("v0_10_0.db");
     make(&path);
-    let db = kashkeshet::machine::database::open(&path).expect("open the 0.10.0 database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open the 0.10.0 database");
     testing::every_store_read(&db, &probes())
         .await
         .expect("every read")
@@ -336,12 +347,35 @@ fn shape(path: &Path) -> Shape {
     (objects, versions, version)
 }
 
-/// The shape of a database this version makes new.
-fn new_shape(test: &str) -> Shape {
+/// The shape of a database this version makes new: with no messages, and
+/// once it holds one, as an upgraded one does.
+async fn new_shapes(test: &str) -> (Shape, Shape) {
     let dir = temp_dir(test);
     let path = dir.join("new.db");
     drop(kashkeshet::machine::database::open(&path).expect("a new database"));
-    shape(&path)
+    let empty = shape(&path);
+    let db = kashkeshet::machine::database::open(&path).expect("open it again");
+    let rules = rules_on(db).await;
+    let token = rules.register().await.expect("an avatar").token;
+    let me = rules.authenticate(Some(&token)).await.expect("its token");
+    let channel = rules
+        .create_channel(
+            &me,
+            kkt_api_agent::NewChannel {
+                name: "new".into(),
+                open: true,
+                purpose: None,
+                members: Vec::new(),
+            },
+        )
+        .await
+        .expect("a channel");
+    rules
+        .send(&me, channel.id, "the first message".into())
+        .await
+        .expect("a message");
+    drop(rules);
+    (empty, shape(&path))
 }
 
 /// The baseline: an upgraded 0.10.0 database and a new one end up the
@@ -352,14 +386,36 @@ async fn a_v0_10_0_database_becomes_exactly_what_a_new_one_is() {
     let dir = temp_dir("v0_10_0-shape");
     let path = dir.join("v0_10_0.db");
     make(&path);
-    drop(kashkeshet::machine::database::open(&path).expect("open the 0.10.0 database"));
+    drop(
+        common::open_upgrading(&path)
+            .await
+            .expect("open the 0.10.0 database"),
+    );
     let adopted = shape(&path);
-    assert_eq!(adopted, new_shape("v0_10_0-shape-new"));
+    let (empty, used) = new_shapes("v0_10_0-shape-new").await;
+    assert_eq!(adopted, used);
+    // An org's search table is made with its first message, so a database
+    // with none lacks that table and the four FTS5 keeps beside it, and
+    // nothing else.
+    let search: Vec<String> = ["", "_config", "_data", "_docsize", "_idx"]
+        .map(|part| format!("table kkt_fts_messages_v2_p6f72675f6d61696e{part}"))
+        .into();
+    let (lacking, rest): (Vec<_>, Vec<_>) = adopted
+        .0
+        .iter()
+        .cloned()
+        .partition(|object| !empty.0.contains(object));
+    let lacking: Vec<_> = lacking
+        .iter()
+        .filter_map(|object| object.split_once(" on ").map(|(name, _)| name))
+        .collect();
+    assert_eq!(lacking, search);
+    assert_eq!((rest, &adopted.1, adopted.2), (empty.0, &empty.1, empty.2));
     assert!(
         adopted.0.iter().any(|o| o.starts_with("trigger ")),
         "{adopted:?}"
     );
-    assert_eq!(adopted.1, ["core 2"]);
+    assert_eq!(adopted.1, ["core 3"]);
 }
 
 /// A database made by `next` since swarms (schema 22) is adopted too, and
@@ -382,17 +438,99 @@ async fn a_next_database_with_swarms_is_adopted_too() {
     let pending = kashkeshet::machine::database::pending_upgrade(&path).expect("pending");
     assert_eq!(
         pending.map(|p| (p.from, p.to)),
-        Some(("22".to_string(), "core 2".to_string())),
+        Some(("22".to_string(), "core 3".to_string())),
         "adopting is an upgrade, which the backup before it must see"
     );
-    let db = kashkeshet::machine::database::open(&path).expect("open next's database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open next's database");
     let reads = testing::every_store_read(&db, &probes())
         .await
         .expect("every read");
     drop(db);
     let pinned = std::fs::read_to_string(reads_path()).expect("read the pinned reads");
     assert!(reads == pinned, "{}", where_they_differ(&reads, &pinned));
-    assert_eq!(shape(&path), new_shape("next-22-new"));
+    assert_eq!(shape(&path), new_shapes("next-22-new").await.1);
+}
+
+/// Upgraded on a copy, the 0.10.0 database ends as it does when it is
+/// opened, with what was committed only in its log; and an upgrade that
+/// fails after the copy was adopted leaves the 0.10.0 database as SQLite
+/// alone leaves it when a program opens and closes it: nothing is adopted
+/// or migrated in place.
+#[tokio::test]
+async fn a_v0_10_0_database_upgrades_on_a_copy() {
+    use kkt_db_sqlite::{Options, SqlitePlace, UpgradeError};
+    let dir = temp_dir("v0_10_0-staged");
+    let (made, path) = (dir.join("made.db"), dir.join("v0_10_0.db"));
+    make(&made);
+    let files = |of: &Path| ["", "-wal"].map(|s| PathBuf::from(format!("{}{s}", of.display())));
+    {
+        // Copied while its program has it open, so the last commit is only
+        // in the log, as it is when a server is killed.
+        let conn = Connection::open(&made).expect("open");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             UPDATE agents SET description = 'only in the log' WHERE name = 'amber-falcon';",
+        )
+        .expect("a commit in the log");
+        for (from, to) in files(&made).iter().zip(files(&path)) {
+            std::fs::copy(from, to).expect("copy");
+        }
+    }
+    let before = files(&path).map(|f| std::fs::read(f).expect("read"));
+    let again = |name: &str| {
+        let file = dir.join(name);
+        for (to, bytes) in files(&file).iter().zip(&before) {
+            std::fs::write(to, bytes).expect("the 0.10.0 database again");
+        }
+        file
+    };
+    let closed = again("closed.db");
+    Connection::open(&closed)
+        .and_then(|c| c.query_row("SELECT count(*) FROM agents", [], |_| Ok(())))
+        .expect("open and close");
+    let place =
+        SqlitePlace::new(&path, Options::DEFAULT).adopting(kkt_rules::legacy("too old".into()));
+
+    let failed = place
+        .upgrade_staged(|copy| {
+            copy.migrate_plans(&[kkt_rules::plan()]).map(drop)?;
+            Err(kkt_db::DbError::Backend("a check failed".into()))
+        })
+        .expect_err("the check fails");
+    assert!(
+        matches!(failed, UpgradeError::NotChanged { .. }),
+        "{failed}"
+    );
+    let [main, log] = files(&path);
+    assert!(
+        std::fs::read(main).expect("read") == std::fs::read(&closed).expect("read"),
+        "the 0.10.0 database changed"
+    );
+    assert!(!log.exists(), "its log is in it");
+
+    place
+        .upgrade_staged(|copy| copy.migrate_plans(&[kkt_rules::plan()]).map(drop))
+        .expect("upgrade");
+
+    let (_, used) = new_shapes("v0_10_0-staged-new").await;
+    assert_eq!(shape(&path), used);
+    let opened = again("opened.db");
+    let mut reads = Vec::new();
+    for path in [&path, &opened] {
+        let db = common::open_upgrading(path).await.expect("open");
+        let answers = testing::every_store_read(&db, &probes())
+            .await
+            .expect("every read");
+        assert!(answers.contains("only in the log"), "{}", path.display());
+        reads.push(answers);
+    }
+    assert!(
+        reads[0] == reads[1],
+        "{}",
+        where_they_differ(&reads[0], &reads[1])
+    );
 }
 
 /// Message IDs only go up, across adopting too; and a key whose counter
@@ -420,7 +558,9 @@ async fn ids_and_versions_keep_rising_after_adoption() {
         .expect("a counter past the largest row");
         (newest, version + 50)
     };
-    let db = kashkeshet::machine::database::open(&path).expect("open the 0.10.0 database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open the 0.10.0 database");
     let rules = rules_on(db).await;
     let amber = rules
         .authenticate(Some(TOKENS[0].1))
@@ -464,7 +604,7 @@ async fn adopting_a_million_messages() {
         .expect("a million messages");
     }
     let started = std::time::Instant::now();
-    drop(kashkeshet::machine::database::open(&path).expect("adopt"));
+    drop(common::open_upgrading(&path).await.expect("adopt"));
     println!("adopting a million messages took {:?}", started.elapsed());
 }
 
@@ -552,7 +692,9 @@ async fn a_v0_10_0_database_gains_one_swarm_holding_every_avatar_and_channel() {
         (t, rows)
     };
 
-    let db = kashkeshet::machine::database::open(&path).expect("open the 0.10.0 database");
+    let db = common::open_upgrading(&path)
+        .await
+        .expect("open the 0.10.0 database");
     drop(db);
 
     let conn = Connection::open(&path).expect("reopen");
@@ -562,9 +704,10 @@ async fn a_v0_10_0_database_gains_one_swarm_holding_every_avatar_and_channel() {
     assert_eq!(version, kkt_db_sqlite::MANAGED);
     assert_eq!(
         strings(&conn, "SELECT name || ' ' || version FROM kkt_db_versions"),
-        ["core 2"]
+        ["core 3"]
     );
     // Every row of every table is kept, column for column.
+    old_names(&conn);
     assert_eq!(dump(&conn, &before_tables), before);
     assert_eq!(
         strings(
@@ -593,12 +736,12 @@ async fn a_v0_10_0_database_gains_one_swarm_holding_every_avatar_and_channel() {
     .expect("a second swarm");
     for (sql, refusal) in [
         (
-            "UPDATE agents SET swarm = 'sw_other' WHERE name = 'amber-falcon'",
-            "kkt-db: Fixed agents.swarm",
+            "UPDATE agents_v2 SET swarm = 'sw_other' WHERE name = 'amber-falcon'",
+            "kkt-db: Fixed agents_v2.swarm",
         ),
         (
-            "UPDATE channels SET swarm = 'sw_other' WHERE id = 'ch_general'",
-            "kkt-db: Fixed channels.swarm",
+            "UPDATE channels_v2 SET swarm = 'sw_other' WHERE id = 'ch_general'",
+            "kkt-db: Fixed channels_v2.swarm",
         ),
         (
             "DELETE FROM swarms WHERE id = 'sw_other'",
@@ -613,19 +756,23 @@ async fn a_v0_10_0_database_gains_one_swarm_holding_every_avatar_and_channel() {
         assert!(err.contains(refusal), "{sql}: {err}");
     }
     // Setting the swarm it already has is no move.
-    conn.execute("UPDATE agents SET swarm = 'sw_main'", [])
+    conn.execute("UPDATE agents_v2 SET swarm = 'sw_main'", [])
         .expect("an unchanged swarm");
     // An avatar and a channel need a swarm that exists.
-    for sql in [
-        "INSERT INTO agents (name, token_hash, created_at, swarm) VALUES ('lost-one', x'99', 't', 'sw_none')",
-        "INSERT INTO channels (id, name, is_open, created_by, created_at, swarm)
-             VALUES ('ch_lost', 'lost', 1, 'operator', 't', 'sw_none')",
+    for (sql, refusal) in [
+        (
+            "INSERT INTO agents_v2 (id, org, swarm, owner, name, token_hash, created_at)
+                 VALUES (99, 'org_main', 'sw_none', 'user_main', 'lost-one', x'99', 't')",
+            "kkt-db: Reference agents_v2.swarm",
+        ),
+        (
+            "INSERT INTO channels_v2 (id, org, swarm, name, is_open, created_by, created_at)
+                 VALUES ('ch_lost', 'org_main', 'sw_none', 'lost', 1, NULL, 't')",
+            "kkt-db: Reference channels_v2.swarm",
+        ),
     ] {
         let err = conn.execute(sql, []).expect_err(sql).to_string();
-        assert!(
-            err.contains("FOREIGN KEY constraint failed"),
-            "{sql}: {err}"
-        );
+        assert!(err.contains(refusal), "{sql}: {err}");
     }
 }
 
@@ -655,6 +802,7 @@ async fn a_new_database_has_the_one_swarm_and_new_rows_join_it() {
     drop(rules);
     drop(db);
     let conn = Connection::open(&path).expect("reopen");
+    old_names(&conn);
     assert_eq!(strings(&conn, "SELECT id FROM swarms"), ["sw_main"]);
     assert_eq!(
         strings(
@@ -663,6 +811,23 @@ async fn a_new_database_has_the_one_swarm_and_new_rows_join_it() {
         ),
         ["sw_main", "sw_main"]
     );
+}
+
+#[test]
+fn opening_without_an_upgrade_refuses_a_0_10_0_database() {
+    let dir = temp_dir("v0_10_0-open-only");
+    let path = dir.join("v0_10_0.db");
+    make(&path);
+    let before = std::fs::read(&path).expect("read the database");
+
+    let error = kashkeshet::machine::database::open(&path)
+        .err()
+        .expect("adoption requires a backup and upgrade");
+    assert!(
+        error.to_string().contains("needs a plan migration"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).expect("read the database"), before);
 }
 
 /// A 0.10.0 database with something kkt does not declare, a table or a
@@ -697,7 +862,7 @@ async fn a_v0_10_0_database_with_something_unknown_is_refused_unchanged() {
             .execute_batch(extra)
             .expect("something kkt does not declare");
         let before = std::fs::read(&path).expect("read the file");
-        let err = match kashkeshet::machine::database::open(&path) {
+        let err = match common::open_upgrading(&path).await {
             Ok(_) => panic!("{test}: adopted"),
             Err(e) => e.to_string(),
         };

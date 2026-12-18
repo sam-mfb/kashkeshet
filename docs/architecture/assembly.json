@@ -27,7 +27,7 @@
     },
     {
      "title": "Database",
-     "text": "A SqlitePlace for the database file, adopting a database from before kkt-db as kkt-rules' history describes it in kkt-db's Legacy shape, with the program's too-old message, opens it with the core's tables; the kkt-db Backend its open gives is the store's database.",
+     "text": "A SqlitePlace for the database file, adopting a database from before kkt-db as kkt-rules' history describes it in kkt-db's Legacy shape, with the program's too-old message, opens it with the core's tables; the kkt-db Backend its open gives is the store's database. An older version's file is first locked, backed up beside it by kkt-backup-os' OsBackups and upgraded on a copy that takes its place.",
      "items": [
       "kkt-db-sqlite::SqlitePlace",
       "kkt-db-sqlite::Options",
@@ -151,6 +151,22 @@
     }
    ],
    "wiring": [
+    {
+     "own": "the core's migrations, as kkt-rules' plan lists them, applied to the copy",
+     "suppliers": [
+      {
+       "crate": "kkt-rules",
+       "item": "plan"
+      }
+     ],
+     "crate": "kkt-db-sqlite",
+     "to": [
+      {
+       "at": "UpgradeLock::upgrade",
+       "param": "upgrade"
+      }
+     ]
+    },
     {
      "own": "ServerKeyFiles, adapting kkt-keys-os::OsKeyFiles",
      "suppliers": [
@@ -820,7 +836,7 @@
      ]
     },
     {
-     "own": "NativeDatabases, opening this program's database",
+     "own": "NativeDatabases, checking database paths and reading the highest message ID from a backup",
      "suppliers": [
       {
        "crate": "kkt-db-sqlite",
@@ -836,7 +852,7 @@
      ]
     },
     {
-     "own": "NativeDatabases, opening this program's database",
+     "own": "ServeReads, opening the local database through the same backup and upgrade path as kkt serve",
      "suppliers": [
       {
        "crate": "kkt-db-sqlite",
@@ -1454,7 +1470,7 @@
     },
     {
      "title": "Database",
-     "text": "A SqlitePlace opens the database file with the core's tables.",
+     "text": "A SqlitePlace opens the database file with the core's tables, upgrading an older version's on a copy first.",
      "items": [
       "kkt-db-sqlite::SqlitePlace",
       "kkt-db-sqlite::Options",
@@ -1504,6 +1520,22 @@
     }
    ],
    "wiring": [
+    {
+     "own": "the core's migrations, as kkt-rules' plan lists them, applied to the copy",
+     "suppliers": [
+      {
+       "crate": "kkt-rules",
+       "item": "plan"
+      }
+     ],
+     "crate": "kkt-db-sqlite",
+     "to": [
+      {
+       "at": "SqlitePlace::upgrade_staged",
+       "param": "upgrade"
+      }
+     ]
+    },
     {
      "own": "KeyFiles, adapting kkt-keys-os::OsKeyFiles",
      "suppliers": [
@@ -1650,19 +1682,21 @@
      "text": "A database with the core's tables: in memory in its tests, a SqlitePlace file for its program.",
      "items": [
       "kkt-db-sqlite::SqlitePlace",
-      "kkt-rules::schema",
+      "kkt-rules::plan",
       "kkt-rules::Db"
      ],
      "fills": "kkt-rules::Db::new (database)"
     },
     {
      "title": "Parts",
-     "text": "kkt-rules' start records the product's run and builds the Rules, which make the second swarm (Swarms::create_swarm); the Rules, the clock and entropy the caller gives (the system's in its program; a fixed clock and seeded entropy in its differential test), and FakeIdentify, which maps made-up bearers to (swarm, role), go into the server's parts. Parts takes the API as Arc<dyn AdminApi>, the checked settings snapshot.",
+     "text": "kkt-rules' start_for_product records the product's run and builds the Rules, which make the second org, the other swarms and the users (Orgs, Users); the Rules, the clock and entropy the caller gives (the system's in its program; a fixed clock and seeded entropy in its differential test), and FakeIdentify, which maps made-up bearers to (swarm, role), go into the server's parts. Parts takes the API as Arc<dyn AdminApi>, the checked settings snapshot.",
      "items": [
-      "kkt-rules::start",
+      "kkt-rules::start_for_product",
+      "kkt-rules::ProductRules",
       "kkt-rules::Startup",
       "kkt-rules::NewServerRun",
-      "kkt-api-admin::Swarms",
+      "kkt-api-admin::Orgs",
+      "kkt-api-admin::Users",
       "kkt-server::Parts",
       "kkt-fake-product::FakeIdentify",
       "kkt-server::ServerSettings",
@@ -1713,7 +1747,7 @@
        "param": "rules"
       }
      ],
-     "note": "start built them, after recording the run"
+     "note": "start_for_product built them, after recording the run"
     },
     {
      "impl": "kkt-fake-product::FakeIdentify",
@@ -1925,6 +1959,10 @@
       {
        "at": "router",
        "param": "api"
+      },
+      {
+       "at": "router_with_redirect",
+       "param": "api"
       }
      ],
      "passes_on": "the AdminApi the program gave Parts",
@@ -1967,6 +2005,14 @@
       {
        "at": "mcp_admin::endpoint",
        "param": "rules"
+      },
+      {
+       "at": "endpoint_for_product",
+       "param": "api"
+      },
+      {
+       "at": "admin_endpoint_for_product",
+       "param": "rules"
       }
      ],
      "passes_on": "the AdminApi the program gave Parts",
@@ -2003,6 +2049,14 @@
       },
       {
        "at": "mcp_admin::endpoint",
+       "param": "identify"
+      },
+      {
+       "at": "endpoint_for_product",
+       "param": "identify"
+      },
+      {
+       "at": "admin_endpoint_for_product",
        "param": "identify"
       }
      ],
@@ -2048,6 +2102,14 @@
       {
        "at": "mcp_admin::endpoint",
        "param": "log"
+      },
+      {
+       "at": "endpoint_for_product",
+       "param": "log"
+      },
+      {
+       "at": "admin_endpoint_for_product",
+       "param": "log"
       }
      ],
      "passes_on": "the log the program gave Parts",
@@ -2063,6 +2125,10 @@
      "to": [
       {
        "at": "router",
+       "param": "log"
+      },
+      {
+       "at": "router_with_redirect",
        "param": "log"
       }
      ],
@@ -3015,9 +3081,58 @@
    "at": "Client::configured_url",
    "param": "host",
    "why": "agent commands configure clients but do not read their configured addresses"
+  },
+  {
+   "crate": "kkt-server",
+   "to": "kkt-mcp",
+   "at": "ProductTool",
+   "param": "handler",
+   "why": "build_product forwards prebuilt tools and their handlers from Product, supplied by this workspace's integration tests"
+  },
+  {
+   "crate": "kkt-server",
+   "to": "kkt-web",
+   "at": "router_with_redirect",
+   "param": "gate",
+   "why": "build_product forwards the product's redirect gate, supplied by this workspace's integration tests"
+  },
+  {
+   "crate": "kkt-server",
+   "to": "kkt-web",
+   "at": "router_with_redirect",
+   "param": "sessions",
+   "why": "build_product forwards Sessions that the product built over its clock and entropy"
   }
  ],
  "not_filled": [
+  {
+   "crate": "kkt-fake-product",
+   "to": "kkt-rules",
+   "at": "ProductRules",
+   "param": "atomic",
+   "why": "start_for_product makes it; the product only keeps what it is given"
+  },
+  {
+   "crate": "kkt-fake-product",
+   "to": "kkt-rules",
+   "at": "ProductRules",
+   "param": "endings",
+   "why": "start_for_product makes it; the product only keeps what it is given"
+  },
+  {
+   "crate": "kashkeshet",
+   "to": "kkt-db-sqlite",
+   "at": "SqlitePlace::upgrade_staged",
+   "param": "upgrade",
+   "why": "it locks the database before the backup, so it calls UpgradeLock::upgrade itself"
+  },
+  {
+   "crate": "kkt-fake-product",
+   "to": "kkt-db-sqlite",
+   "at": "SqlitePlace::upgrade_staged",
+   "param": "upgrade",
+   "why": "it opens only a new database file, which has nothing to upgrade"
+  },
   {
    "crate": "kashkeshet",
    "to": "kkt-llm-agent-config",

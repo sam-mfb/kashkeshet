@@ -3,11 +3,14 @@
 //! It is slow on purpose: every change works on a copy of the whole
 //! database, which replaces it only if the change keeps every constraint.
 
+use super::partition_index::{IndexCorruption, IndexFaults, PartitionIndex};
+use super::{CheckedPlace, Faults};
 use crate::search::{Found, Indexer, Reindex, Terms, Words};
 use crate::{
-    Assign, Backend, BackendConnection, Column, Condition, Constraint, ConstraintKind, Count,
-    DbError, Delete, Done, Evolve, Field, Group, Insert, Operand, OrderBy, Related, Row, Schema,
-    Select, Set, Sort, Step, Table, Update, Value, Work,
+    Assign, Backend, BackendConnection, CheckedMigration, CheckedStep, Column, Condition,
+    Constraint, ConstraintKind, Count, DbError, Delete, Done, Evolve, EvolveChecked, Field, Group,
+    Insert, Operand, OrderBy, Plan, Related, Row, Schema, Select, Set, Sort, Step, Table, Update,
+    Upgrade, Value, Work,
 };
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -31,12 +34,79 @@ struct Data {
     words: Vec<Option<Words>>,
     /// The largest increasing key ever assigned.
     last_key: i64,
+    // Stable row IDs for partitioned indexes, in row order.
+    rowids: Vec<i64>,
+    partitions: PartitionIndex,
+}
+
+impl Data {
+    fn backfill_partitions(&mut self, at: usize, text: usize) -> Result<(), DbError> {
+        let indexer = Indexer::new();
+        for (rowid, row) in (1..).zip(&self.rows) {
+            self.rowids.push(rowid);
+            let partition = partition_text(&row[at])?;
+            let words = match &row[text] {
+                Value::Text(text) => Some(indexer.words(text)),
+                _ => None,
+            };
+            self.partitions.put(partition, rowid, words);
+        }
+        Ok(())
+    }
+
+    fn reindex(
+        &mut self,
+        partition: Option<usize>,
+        at: usize,
+        index: &Reindex,
+        was_null: bool,
+        added: bool,
+    ) -> Result<(), DbError> {
+        if let Some(partition) = partition {
+            if added {
+                let rowid = self
+                    .rowids
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        DbError::Backend("partitioned index exhausted its row IDs".into())
+                    })?;
+                self.rowids.push(rowid);
+            }
+            let partition = partition_text(&self.rows[at][partition])?;
+            let rowid = self.rowids[at];
+            match index {
+                Reindex::Set(words) => self.partitions.put(partition, rowid, words.clone()),
+                Reindex::SetIfNull(words) if was_null => {
+                    self.partitions.put(partition, rowid, Some(words.clone()))
+                }
+                _ if added => self.partitions.put(partition, rowid, None),
+                _ => {}
+            }
+        } else {
+            reindex(&mut self.words, at, index, was_null);
+        }
+        Ok(())
+    }
+}
+
+fn partition_text(value: &Value) -> Result<&str, DbError> {
+    match value {
+        Value::Text(text) => Ok(text),
+        _ => Err(DbError::Backend(
+            "a search partition is missing its text".into(),
+        )),
+    }
 }
 
 /// Where an in-memory database lives. Opening the same place again, as a
 /// program does on restart, finds what was written there.
 #[derive(Clone, Default)]
 pub struct MemoryPlace {
+    drop_faults: Faults,
+    index_faults: IndexFaults,
     state: Arc<Mutex<State>>,
 }
 
@@ -48,6 +118,43 @@ impl MemoryPlace {
     /// Brings the database here up to date with `sets` and opens it.
     pub fn open(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
         self.migrate(sets)?;
+        Ok(Arc::new(MemoryBackend {
+            state: self.state.clone(),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn postings_visited(&self, table: &str) -> usize {
+        self.lock()
+            .unwrap()
+            .data
+            .get(table)
+            .map_or(0, |data| data.partitions.postings_visited())
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_search_fixture(
+        &self,
+        name: &str,
+        rows: impl IntoIterator<Item = Vec<Value>>,
+    ) {
+        let mut state = self.lock().unwrap();
+        let table = state.schema.require(name).unwrap();
+        let text = position(table, table.search.unwrap()).unwrap();
+        let partition = position(table, state.schema.search_partition(name).unwrap()).unwrap();
+        let data = state.data.get_mut(name).unwrap();
+        data.rows.extend(rows);
+        // Backfill once, so the slow stand-in does not copy and validate
+        // the whole fixture anew for each of its ten thousand rows.
+        data.rowids.clear();
+        data.partitions = PartitionIndex::default();
+        data.backfill_partitions(partition, text).unwrap();
+        check_all(&state).unwrap();
+    }
+
+    /// Brings the database up to date with plans and opens it.
+    pub fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        self.migrate_plans(plans)?;
         Ok(Arc::new(MemoryBackend {
             state: self.state.clone(),
         }))
@@ -85,56 +192,211 @@ impl Evolve for MemoryPlace {
             ));
         }
         for step in steps {
-            let mut schema = state.schema.clone();
-            step.apply_to(&mut schema)?;
-            match step {
-                Step::AddTable(table) => {
-                    state.data.insert(table.name, Data::default());
-                }
-                Step::AddColumn { table, column } => {
-                    let fill = column.default.clone().unwrap_or(Value::Null);
-                    if let Some(data) = state.data.get_mut(table) {
-                        for row in &mut data.rows {
-                            row.push(fill.clone());
-                        }
-                    }
-                }
-                Step::AddSearch { table, column } => {
-                    let at = position(schema.require(table)?, column)?;
-                    if let Some(data) = state.data.get_mut(table) {
-                        let indexer = Indexer::new();
-                        data.words = data
-                            .rows
-                            .iter()
-                            .map(|row| match &row[at] {
-                                Value::Text(text) => Some(indexer.words(text)),
-                                _ => None,
-                            })
-                            .collect();
-                    }
-                }
-                Step::AddIndex { .. } | Step::AddConstraint { .. } | Step::Fill { .. } => {}
-            }
-            state.schema = schema;
-            if let Step::Fill { run, .. } = step {
-                let schema = state.schema.clone();
-                let connection = MemoryConnection {
-                    state: RefCell::new(state),
-                    write: true,
-                };
-                run(&connection.connection(&schema))?;
-                state = connection.state.into_inner();
-            }
-            check_all(&state)?;
+            apply_step(&mut state, step)?;
         }
-        if &state.schema != after {
+        if !state.schema.same_definition(after) {
             return Err(DbError::Backend(
                 "the migration's steps do not add up to its schema".into(),
             ));
         }
+        state.schema = after.clone();
         state.versions.insert(set, version);
         *guard = state;
         Ok(())
+    }
+}
+
+impl State {
+    fn run(
+        &mut self,
+        write: bool,
+        run: impl FnOnce(&crate::Connection) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        let schema = self.schema.clone();
+        let connection = MemoryConnection {
+            state: RefCell::new(std::mem::take(self)),
+            write,
+        };
+        run(&connection.connection(&schema))?;
+        *self = connection.state.into_inner();
+        Ok(())
+    }
+
+    fn last_key(&self, table: &str) -> Result<i64, DbError> {
+        self.data
+            .get(table)
+            .map(|data| data.last_key)
+            .ok_or_else(|| DbError::Backend(format!("the key counter for {table} is missing")))
+    }
+}
+
+fn apply_step(state: &mut State, step: &Step) -> Result<(), DbError> {
+    let mut schema = state.schema.clone();
+    step.apply_to(&mut schema)?;
+    match step {
+        Step::AddTable(table) => {
+            state.data.insert(table.name, Data::default());
+        }
+        Step::AddColumn { table, column } => {
+            let fill = column.default.clone().unwrap_or(Value::Null);
+            if let Some(data) = state.data.get_mut(table) {
+                for row in &mut data.rows {
+                    row.push(fill.clone());
+                }
+            }
+        }
+        Step::AddSearch { table, column } => {
+            let at = position(schema.require(table)?, column)?;
+            if let Some(data) = state.data.get_mut(table) {
+                let indexer = Indexer::new();
+                data.words = data
+                    .rows
+                    .iter()
+                    .map(|row| match &row[at] {
+                        Value::Text(text) => Some(indexer.words(text)),
+                        _ => None,
+                    })
+                    .collect();
+            }
+        }
+        Step::AddIndex { .. } | Step::AddConstraint { .. } | Step::Fill { .. } => {}
+    }
+    state.schema = schema;
+    if let Step::Fill { run, .. } = step {
+        state.run(true, run)?;
+    }
+    check_all(state)
+}
+
+impl EvolveChecked for MemoryPlace {
+    fn apply_checked(
+        &self,
+        set: &'static str,
+        version: u32,
+        before: &Schema,
+        after: &Schema,
+        migration: &CheckedMigration,
+    ) -> Result<(), DbError> {
+        let replacement = migration.prepare(before)?;
+        if !replacement.after().same_definition(after) {
+            return Err(DbError::Schema(
+                "the declared replacement disagrees with the final schema".into(),
+            ));
+        }
+        let mut guard = self.lock()?;
+        if &guard.schema != before
+            || guard.versions.get(set).copied().unwrap_or(0).checked_add(1) != Some(version)
+        {
+            return Err(DbError::Schema(
+                "the checked migration no longer matches the database".into(),
+            ));
+        }
+        let mut state = guard.clone();
+        for step in &migration.steps {
+            apply_step(&mut state, step)?;
+        }
+        state.schema = replacement.during().clone();
+        for step in &migration.checked {
+            if let CheckedStep::AddSearch {
+                table,
+                column,
+                partition,
+            } = step
+            {
+                let declared = state.schema.require(table)?;
+                let data = state.data.entry(table).or_default();
+                data.backfill_partitions(
+                    position(declared, partition)?,
+                    position(declared, column)?,
+                )?;
+            }
+        }
+        check_all(&state)?;
+
+        let mut counters = Vec::new();
+        for pair in &migration.pairs {
+            let counter = if pair.carry_key {
+                state.last_key(pair.old)?
+            } else {
+                0
+            };
+            state.schema = replacement.copy_schema(pair, counter);
+            state.run(true, pair.copy)?;
+            counters.push(counter);
+        }
+        state.schema = replacement.during().clone();
+        for (pair, &counter) in migration.pairs.iter().zip(&counters) {
+            if pair.carry_key {
+                let Some(new) = state.data.get_mut(pair.new) else {
+                    return Err(DbError::Backend(format!(
+                        "the key counter for {} is missing",
+                        pair.new
+                    )));
+                };
+                new.last_key = new.last_key.max(counter);
+                if state.last_key(pair.new)? != counter || state.last_key(pair.old)? != counter {
+                    return Err(super::counter_not_carried(pair));
+                }
+            }
+        }
+        for step in &migration.checked {
+            if let CheckedStep::AddSearch {
+                table, partition, ..
+            } = step
+            {
+                let at = position(state.schema.require(table)?, partition)?;
+                let data = state.data.entry(table).or_default();
+                self.index_faults.apply(table, &mut data.partitions)?;
+                let rows = data
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let id = data.rowids.get(i).copied().ok_or_else(|| {
+                            DbError::Backend(format!("a row of {table} lacks an index ID"))
+                        })?;
+                        Ok((partition_text(&row[at])?, id))
+                    })
+                    .collect::<Result<Vec<_>, DbError>>()?;
+                data.partitions.verify(table, rows)?;
+            }
+        }
+        for (pair, counter) in migration.pairs.iter().zip(counters) {
+            state.run(false, |connection| {
+                replacement.check(pair, connection, counter)
+            })?;
+        }
+        for table in replacement.drops() {
+            self.drop_faults.dropping(table)?;
+            state.data.remove(table);
+        }
+        state.schema = after.clone();
+        state.versions.insert(set, version);
+        *guard = state;
+        Ok(())
+    }
+
+    fn pending_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        super::pending_plans(self, plans)
+    }
+
+    fn migrate_plans(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
+        super::migrate_plans(self, plans)
+    }
+}
+
+impl CheckedPlace for MemoryPlace {
+    fn open_plans(&self, plans: &[Plan]) -> Result<Arc<dyn Backend>, DbError> {
+        MemoryPlace::open_plans(self, plans)
+    }
+
+    fn corrupt_next_index(&self, table: &'static str, corruption: IndexCorruption) {
+        self.index_faults.schedule(table, corruption);
+    }
+
+    fn fail_next_drop(&self, table: &'static str) -> DbError {
+        self.drop_faults.schedule(table);
+        super::drop_failure(table)
     }
 }
 
@@ -421,7 +683,12 @@ impl View<'_> {
             .collect()
     }
 
-    fn search(&self, select: &Select, terms: &Terms) -> Result<Vec<Found>, DbError> {
+    fn search(
+        &self,
+        select: &Select,
+        terms: &Terms,
+        partition: Option<&str>,
+    ) -> Result<Vec<Found>, DbError> {
         let table = self.table(select.table)?;
         let Some(column) = table.search else {
             return Err(DbError::Schema(format!(
@@ -434,18 +701,35 @@ impl View<'_> {
             Value::Text(t) => t.clone(),
             _ => String::new(),
         };
-        // The rows whose words match, known by where their values are.
-        let matched: std::collections::HashSet<*const Value> = match self.state.data.get(table.name)
-        {
-            Some(data) => data
-                .rows
-                .iter()
-                .zip(&data.words)
-                .filter(|(_, words)| words.as_ref().is_some_and(|w| w.matches(terms)))
-                .map(|(row, _)| row.as_ptr())
-                .collect(),
-            None => Default::default(),
-        };
+        // Traverse only the requested partition's indexed words.
+        let mut matched = std::collections::HashSet::new();
+        if let Some(data) = self.state.data.get(table.name) {
+            if let Some(partition) = partition {
+                let ids: std::collections::HashSet<_> =
+                    data.partitions.matching(partition, terms).collect();
+                let at = position(
+                    table,
+                    self.state
+                        .schema
+                        .search_partition(table.name)
+                        .ok_or_else(|| {
+                            DbError::Schema(format!("{} has no search partition", table.name))
+                        })?,
+                )?;
+                matched.extend(data.rows.iter().zip(&data.rowids).filter_map(|(row, id)| {
+                    (ids.contains(id) && matches!(&row[at], Value::Text(text) if text == partition))
+                        .then_some(row.as_ptr())
+                }));
+            } else {
+                matched.extend(
+                    data.rows
+                        .iter()
+                        .zip(&data.words)
+                        .filter(|(_, words)| words.as_ref().is_some_and(|w| w.matches(terms)))
+                        .map(|(row, _)| row.as_ptr()),
+                );
+            }
+        }
         self.selected(select, |row| matched.contains(&row.as_ptr()))?
             .into_iter()
             .map(|row| {
@@ -589,6 +873,64 @@ fn check_all(state: &State) -> Result<(), DbError> {
                 }
             }
         }
+        for step in state.schema.checked_steps(table.name) {
+            match step {
+                CheckedStep::AddUnique { columns, .. } => {
+                    let positions: Vec<_> = columns
+                        .iter()
+                        .map(|c| position(table, c))
+                        .collect::<Result<_, _>>()?;
+                    let mut seen = std::collections::HashSet::new();
+                    for row in rows {
+                        let key: Vec<_> = positions.iter().map(|&i| &row[i]).collect();
+                        if key.iter().all(|v| !v.is_null()) && !seen.insert(key) {
+                            return Err(refused(table, None, ConstraintKind::Unique));
+                        }
+                    }
+                }
+                CheckedStep::AddMatching {
+                    reference, columns, ..
+                } => {
+                    check_matching(&view, table, rows, reference, columns)?;
+                }
+                CheckedStep::AddSearch { .. } => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_matching(
+    view: &View,
+    table: &Table,
+    rows: &[Vec<Value>],
+    reference: &str,
+    columns: &[(&str, &str)],
+) -> Result<(), DbError> {
+    let link = position(table, reference)?;
+    let target = table.columns[link]
+        .references
+        .as_ref()
+        .ok_or_else(|| DbError::Schema(format!("{}.{reference} is not a reference", table.name)))?;
+    let other = view.table(target.table)?;
+    let target_key = position(other, target.column)?;
+    let pairs: Vec<_> = columns
+        .iter()
+        .map(|(local, remote)| Ok((position(table, local)?, position(other, remote)?)))
+        .collect::<Result<_, DbError>>()?;
+    for row in rows {
+        if row[link].is_null() || target.except.as_ref() == Some(&row[link]) {
+            continue;
+        }
+        let matching = view.rows(target.table).iter().any(|other| {
+            other[target_key] == row[link]
+                && pairs
+                    .iter()
+                    .all(|&(local, remote)| row[local] == other[remote])
+        });
+        if !matching {
+            return Err(refused(table, Some(reference), ConstraintKind::Reference));
+        }
     }
     Ok(())
 }
@@ -636,9 +978,23 @@ impl MemoryConnection {
         existing: Existing,
         index: &Reindex,
     ) -> Result<(bool, Option<i64>), DbError> {
-        self.state.borrow().schema.check_insert(insert)?;
+        let explicit_key = {
+            let state = self.state.borrow();
+            match existing {
+                Existing::Refuse => state.schema.check_new_row(insert)?,
+                _ => {
+                    state.schema.check_insert(insert)?;
+                    None
+                }
+            }
+        };
         self.change(|state| {
             let table = state.schema.require(insert.table)?.clone();
+            let partition = state
+                .schema
+                .search_partition(table.name)
+                .map(|c| position(&table, c))
+                .transpose()?;
             let mut row = Vec::new();
             for column in &table.columns {
                 let given = insert.values.iter().find(|(n, _)| *n == column.name);
@@ -675,24 +1031,45 @@ impl MemoryConnection {
                             data.rows[at][i] = value.clone();
                         }
                         let was_null = searched_was_null(&table, &old)?;
-                        reindex(&mut data.words, at, index, was_null);
+                        data.reindex(partition, at, index, was_null, false)?;
                         Ok((true, None))
                     }
                 };
             }
             let key = match table.key() {
                 Some(key) => {
-                    data.last_key += 1;
-                    let i = position(&table, key.name)?;
-                    row[i] = Value::Int(data.last_key);
-                    Some(data.last_key)
+                    let assigned = match explicit_key {
+                        Some(assigned) => assigned,
+                        None => data.last_key.checked_add(1).ok_or_else(|| {
+                            DbError::Backend(format!(
+                                "{} has exhausted its increasing key",
+                                table.name
+                            ))
+                        })?,
+                    };
+                    if let Some(explicit_key) = explicit_key {
+                        let i = position(&table, key.name)?;
+                        if data
+                            .rows
+                            .iter()
+                            .any(|row| row[i] == Value::Int(explicit_key))
+                        {
+                            let (column, kind) = if table.primary_key == [key.name] {
+                                (None, ConstraintKind::PrimaryKey)
+                            } else {
+                                (Some(key.name), ConstraintKind::Unique)
+                            };
+                            return Err(refused(&table, column, kind));
+                        }
+                    }
+                    data.last_key = data.last_key.max(assigned);
+                    row[position(&table, key.name)?] = Value::Int(assigned);
+                    Some(assigned)
                 }
                 None => None,
             };
             data.rows.push(row);
-            data.words.resize(data.rows.len() - 1, None);
-            data.words.push(None);
-            reindex(&mut data.words, data.rows.len() - 1, index, true);
+            data.reindex(partition, data.rows.len() - 1, index, true, true)?;
             Ok((true, key))
         })
     }
@@ -764,7 +1141,20 @@ impl BackendConnection for MemoryConnection {
     fn search(&self, select: &Select, terms: &Terms) -> Result<Vec<Found>, DbError> {
         let state = self.state.borrow();
         state.schema.check_search_select(select)?;
-        View { state: &state }.search(select, terms)
+        View { state: &state }.search(select, terms, None)
+    }
+
+    fn search_partition(
+        &self,
+        select: &Select,
+        partition: &Value,
+        terms: &Terms,
+    ) -> Result<Vec<Found>, DbError> {
+        let state = self.state.borrow();
+        state
+            .schema
+            .check_partition_search_select(select, partition)?;
+        View { state: &state }.search(select, terms, Some(partition_text(partition)?))
     }
 
     fn insert(&self, insert: &Insert, index: &Reindex) -> Result<Option<i64>, DbError> {
@@ -783,6 +1173,11 @@ impl BackendConnection for MemoryConnection {
         self.state.borrow().schema.check_update(update)?;
         self.change(|state| {
             let table = state.schema.require(update.table)?.clone();
+            let partition = state
+                .schema
+                .search_partition(table.name)
+                .map(|c| position(&table, c))
+                .transpose()?;
             let hits: Vec<usize> = {
                 let view = View { state };
                 let mut hits = Vec::new();
@@ -799,7 +1194,7 @@ impl BackendConnection for MemoryConnection {
             let data = state.data.entry(table.name).or_default();
             for &i in &hits {
                 let was_null = searched_was_null(&table, &data.rows[i])?;
-                reindex(&mut data.words, i, index, was_null);
+                data.reindex(partition, i, index, was_null, false)?;
                 for (name, assign) in &update.set {
                     let at = position(&table, name)?;
                     let old = data.rows[i][at].clone();
@@ -820,6 +1215,11 @@ impl BackendConnection for MemoryConnection {
         self.state.borrow().schema.check_delete(delete)?;
         self.change(|state| {
             let table = state.schema.require(delete.table)?.clone();
+            let partition = state
+                .schema
+                .search_partition(table.name)
+                .map(|c| position(&table, c))
+                .transpose()?;
             let keep: Vec<bool> = {
                 let view = View { state };
                 view.rows(table.name)
@@ -839,11 +1239,22 @@ impl BackendConnection for MemoryConnection {
                 }
             }
             let data = state.data.entry(table.name).or_default();
+            if let Some(at) = partition {
+                for ((&keep, row), &id) in keep.iter().zip(&data.rows).zip(&data.rowids) {
+                    if !keep {
+                        data.partitions.remove(partition_text(&row[at])?, id);
+                    }
+                }
+                let mut flags = keep.iter();
+                data.rowids.retain(|_| *flags.next().unwrap_or(&true));
+            }
             let mut flags = keep.iter();
             data.rows.retain(|_| *flags.next().unwrap_or(&true));
-            data.words.resize(keep.len(), None);
-            let mut flags = keep.iter();
-            data.words.retain(|_| *flags.next().unwrap_or(&true));
+            if partition.is_none() {
+                data.words.resize(keep.len(), None);
+                let mut flags = keep.iter();
+                data.words.retain(|_| *flags.next().unwrap_or(&true));
+            }
             Ok(removed as u64)
         })
     }

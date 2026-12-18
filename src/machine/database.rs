@@ -2,18 +2,24 @@
 //! would upgrade, and copying it. The file is SQLite's (`kkt-db-sqlite`);
 //! the store sees only the database it opens.
 
+pub mod upgrade;
+
 use kkt_db::{DbError, Upgrade};
-use kkt_db_sqlite::{Options, SqlitePlace, copy_database};
+use kkt_db_sqlite::{
+    AttributeNotKept, Options, SqlitePlace, UpgradeError, UpgradeLock, copy_database,
+};
 use kkt_rules::Db;
 use std::path::{Path, PathBuf};
 
 /// Why the database file could not be opened.
 #[derive(Debug, thiserror::Error)]
-#[error("could not open {}: {source}", path.display())]
-pub struct OpenError {
-    pub path: PathBuf,
-    #[source]
-    pub source: DbError,
+pub enum OpenError {
+    #[error("could not open {}: {source}", path.display())]
+    Open {
+        path: PathBuf,
+        #[source]
+        source: DbError,
+    },
 }
 
 /// Why the upgrade opening the database file would make could not be read.
@@ -41,13 +47,16 @@ pub struct PendingUpgrade {
     pub to: String,
 }
 
-/// Opens the database file at `path`, creating it if needed, and brings its
-/// tables up to date.
+/// Opens a current database, creating its tables if it is new. Existing
+/// tables can be upgraded only through the backed-up opening path.
 pub fn open(path: &Path) -> Result<Db, OpenError> {
-    place(path)
-        .open(&[kkt_rules::schema()])
+    let place = place(path);
+    let plans = [kkt_rules::plan()];
+    place
+        .initialize_plans(&plans)
+        .and_then(|_| place.open_plans(&plans))
         .map(Db::new)
-        .map_err(|source| OpenError {
+        .map_err(|source| OpenError::Open {
             path: path.to_path_buf(),
             source,
         })
@@ -59,45 +68,103 @@ pub fn open(path: &Path) -> Result<Db, OpenError> {
 /// Changes nothing.
 pub fn pending_upgrade(path: &Path) -> Result<Option<PendingUpgrade>, PendingError> {
     let place = place(path);
-    let unreadable = |source| PendingError {
-        path: path.to_path_buf(),
-        source,
-    };
-    let upgrades = place.pending(&[kkt_rules::schema()]).map_err(unreadable)?;
+    place
+        .pending_plans(&[kkt_rules::plan()])
+        .and_then(|upgrades| Ok(described(upgrades, place.adoption()?)))
+        .map_err(|source| PendingError {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+/// The upgrade to tables already there, if `upgrades` has one or an older
+/// file is adopted, from its version `adopted`.
+fn described(upgrades: Vec<Upgrade>, adopted: Option<i64>) -> Option<PendingUpgrade> {
     let core = |u: &Upgrade| format!("{} {}", u.set, u.to);
-    if let Some(old) = place.adoption().map_err(unreadable)? {
+    if let Some(old) = adopted {
         let to = match upgrades.first() {
             Some(u) => core(u),
-            None => format!("{} {}", kkt_rules::CORE, kkt_rules::schema().latest()),
+            None => format!("{} {}", kkt_rules::CORE, kkt_rules::plan().migrations.len()),
         };
-        return Ok(Some(PendingUpgrade {
+        return Some(PendingUpgrade {
             from: old.to_string(),
             to,
-        }));
+        });
     }
-    Ok(upgrades
+    upgrades
         .into_iter()
         .find(|u| u.from > 0)
         .map(|u| PendingUpgrade {
             from: format!("{} {}", u.set, u.from),
             to: core(&u),
-        }))
+        })
+}
+
+/// The database file at `path`, locked for an upgrade: no other kkt opens
+/// it until this is dropped. Clears away what an
+/// interrupted upgrade left.
+pub struct Locked {
+    path: PathBuf,
+    lock: UpgradeLock,
+}
+
+/// Locks the existing database file at `path` for an upgrade.
+pub fn lock_for_upgrade(path: &Path) -> Result<Locked, UpgradeError> {
+    Ok(Locked {
+        path: path.to_path_buf(),
+        lock: place(path).lock_for_upgrade()?,
+    })
+}
+
+impl Locked {
+    /// As [`pending_upgrade`].
+    pub fn pending_upgrade(&self) -> Result<Option<PendingUpgrade>, PendingError> {
+        self.lock
+            .pending_plans(&[kkt_rules::plan()])
+            .and_then(|upgrades| Ok(described(upgrades, self.lock.adoption()?)))
+            .map_err(|source| PendingError {
+                path: self.path.clone(),
+                source,
+            })
+    }
+
+    /// As [`copy`], to the new file `to`.
+    pub fn copy_to(&self, to: &Path) -> Result<(), kkt_backup_os::CopyError> {
+        Ok(self.lock.copy_to(to)?)
+    }
+
+    /// Brings the tables up to date on a copy, which then takes the file's
+    /// place. Returns the extended attributes the new file does not have.
+    pub fn upgrade(&self) -> Result<Vec<AttributeNotKept>, UpgradeError> {
+        self.lock
+            .upgrade(|copy| copy.migrate_plans(&[kkt_rules::plan()]).map(drop))
+    }
 }
 
 /// The highest message ID in the database at `path`, for a backup's
-/// about file. Reads only the finished copy, even if its schema is older.
-/// The query needs the messages table and its ID column. It never migrates
-/// the file, creates journal files or waits for a writer.
+/// about file. Reads only the finished copy, from the table messages are in
+/// at the version the copy is at. It never migrates the file, creates journal files or waits for a writer.
 /// `Ok(None)` when there are no messages. The read runs on this
 /// runtime's blocking pool, as the database's own reads do, so it is
 /// called from inside the runtime, on the finished copy a backup made.
 pub fn highest_message_id(path: &Path) -> Result<Option<i64>, HighestError> {
-    let backend = place(path)
-        .open_snapshot(&[kkt_rules::schema()])
-        .map_err(|source| HighestError::Open {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    let place = place(path);
+    let plans = [kkt_rules::plan()];
+    let unopened = |source| HighestError::Open {
+        path: path.to_path_buf(),
+        source,
+    };
+    // The copy's own tables say which to read: a database too old to be
+    // upgraded still has a highest message.
+    let before_orgs = !place
+        .snapshot_has_table(kkt_rules::MESSAGES_BY_ORG)
+        .map_err(unopened)?;
+    let backend = if before_orgs {
+        place.open_snapshot(&[kkt_rules::schema()])
+    } else {
+        place.open_snapshot_plans(&plans)
+    }
+    .map_err(unopened)?;
     let db = kkt_rules::Db::new(backend);
     let access = kkt_rules::DirectAccess::new(
         db,
@@ -105,11 +172,22 @@ pub fn highest_message_id(path: &Path) -> Result<Option<i64>, HighestError> {
         std::sync::Arc::new(kkt_clock_system::SystemClock),
     );
     let operator = kkt_api_agent::Operator::new(
-        kkt_api_agent::Permissions::of(&[kkt_api_agent::Permission::Read]),
+        kkt_api_agent::Permissions::of(
+            &[kkt_api_agent::Permission::Read],
+            kkt_api_agent::Scope::Server,
+            kkt_api_agent::UserId::main(),
+            None,
+        ),
         kkt_api_agent::Audit::CommandLine,
     );
     tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(access.highest_message_id(&operator))
+        tokio::runtime::Handle::current().block_on(async {
+            if before_orgs {
+                access.highest_message_id_before_orgs(&operator).await
+            } else {
+                access.highest_message_id(&operator).await
+            }
+        })
     })
     .map_err(|source| HighestError::Read {
         path: path.to_path_buf(),

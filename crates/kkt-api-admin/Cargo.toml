@@ -8,6 +8,12 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-kkt-api-agent = { path = "../kkt-api-agent" }
 kkt-api-operator = { path = "../kkt-api-operator" }
+kkt-db = { path = "../kkt-db", optional = true }
+kkt-records = { path = "../kkt-records" }
 serde.workspace = true
+
+[features]
+# `multi_org`: org and user management, atomic product writes and access endings.
+# Never on in kkt's release (check-release-packages.sh).
+multi_org = ["dep:kkt-db"]

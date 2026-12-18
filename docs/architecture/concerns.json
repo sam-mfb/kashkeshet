@@ -66,7 +66,7 @@
   },
   "kkt-fake-product": {
    "layer": "programs",
-   "concern": "The shared crates assembled as a different product, with two swarms and made-up bearers mapped to a swarm and a role. It shows that each swarm sees only its own data. For development only.",
+   "concern": "The shared crates assembled as a different product, with two orgs, three swarms and made-up bearers mapped to a swarm and a role. It shows that each swarm and org sees only its own data. For development only.",
    "kind": "composition"
   },
   "kkt-webapp-preview": {
@@ -91,7 +91,7 @@
   },
   "kkt-mcp": {
    "layer": "surfaces",
-   "concern": "The agent and admin MCP tools, their HTTP endpoints, and the text agents are given about each tool. Its replies are worded as plain text or JSON, within a response size limit.",
+   "concern": "The agent and admin MCP tools, their HTTP endpoints, and the text agents are given about each tool. Its replies are worded as plain text or JSON, within a response size limit. A product can serve both endpoints with tools of its own.",
    "kind": "logic"
   },
   "kkt-web": {
@@ -124,9 +124,14 @@
    "concern": "Which host names the server answers to, and which addresses it may listen on.",
    "kind": "logic"
   },
+  "kkt-records": {
+   "layer": "core",
+   "concern": "The records every level of kkt's operations shares, as a contract: agents, channels, messages, memory, lanes and announcements, the queries, who acts, the swarm, and the errors.",
+   "kind": "contract"
+  },
   "kkt-api-agent": {
    "layer": "core",
-   "concern": "What a registered agent may do, as a contract: `Api`, with its areas (agents, channels, messages, memory and lanes) and their limits, and the records and errors every level shares.",
+   "concern": "What a registered agent may do, as a contract: `Api`, with its areas (agents, channels, messages, memory and lanes) and their limits.",
    "kind": "contract"
   },
   "kkt-api-operator": {
@@ -151,7 +156,7 @@
   },
   "kkt-db-sqlite": {
    "layer": "data",
-   "concern": "Implements kkt-db's `Backend` and `BackendConnection` over SQLite, in a file or in memory, with full-text indexes of the words kkt-db hands it. It also adopts a database in an older layout and copies a database.",
+   "concern": "Implements kkt-db's `Backend` and `BackendConnection` over SQLite, in a file or in memory, with full-text indexes of the words kkt-db hands it. It also adopts a database in an older layout, upgrades one on a copy that then replaces it, and copies a database.",
    "kind": "effect"
   },
   "kkt-config-file": {
@@ -226,12 +231,12 @@
   },
   "kkt-backup": {
    "layer": "operations",
-   "concern": "Backups, as a contract: each backup's name, contents, file modes and retention, which server a backup acts on, which key files it holds, and where it goes. `Backups` writes a backup into a folder and prunes old ones, and an operating-system crate implements it.",
+   "concern": "Backups, as a contract: each backup's name, contents, file modes and retention, which server a backup acts on, which key files it holds, and where it goes. `Backups` writes a backup into a folder and prunes old ones, `UnfinishedBackups` settles those of interrupted upgrades, and an operating-system crate implements both.",
    "kind": "contract"
   },
   "kkt-backup-os": {
    "layer": "operations",
-   "concern": "Implements kkt-backup's `Backups` on disk: it writes each backup folder and removes the old ones, with the database copy it is given.",
+   "concern": "Implements kkt-backup's `Backups` and `UnfinishedBackups` on disk: it writes each backup folder and removes the old ones, with the database copy it is given.",
    "kind": "effect"
   },
   "kkt-lane-files": {
@@ -322,7 +327,7 @@
   "kkt-files": {
    "layer": "platform",
    "kind": "effect",
-   "concern": "General file access: reading and writing whole files, listing folders, making, renaming and removing files and folders, private files, absolute and canonical paths, and the folder the process works in."
+   "concern": "General file access: reading and writing whole files, listing folders, making, renaming and removing files and folders, private files, a file's size and a disk's free space, absolute and canonical paths, and the folder the process works in."
   },
   "kkt-listen": {
    "layer": "platform",

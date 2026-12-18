@@ -206,7 +206,7 @@ pub async fn start_with_clock(config: TestConfig, clock: Arc<dyn Clock>) -> Serv
         let place = kkt_db_sqlite::MemoryPlace::new().expect("an in-memory database");
         Db::new(
             place
-                .open(&[kkt_rules::schema()])
+                .open_plans(&[kkt_rules::plan()])
                 .expect("the core's tables"),
         )
     })
@@ -216,6 +216,17 @@ pub async fn start_with_clock(config: TestConfig, clock: Arc<dyn Clock>) -> Serv
 /// Starts a server in this process on `db`, such as a database file an
 /// older version made.
 pub async fn start_on(config: TestConfig, clock: Arc<dyn Clock>, db: Db) -> Server {
+    start_on_with_entropy(config, clock, Arc::new(OsEntropy), db).await
+}
+
+/// Starts a server in this process on `db`, with `clock` and `entropy`
+/// supplied by the test.
+pub async fn start_on_with_entropy(
+    config: TestConfig,
+    clock: Arc<dyn Clock>,
+    entropy: Arc<dyn Entropy>,
+    db: Db,
+) -> Server {
     let shutdown = Shutdown::new();
     let admin_name = config.admin_name();
     let (rules, backups) = (config.rules.clone(), config.backups);
@@ -238,7 +249,6 @@ pub async fn start_on(config: TestConfig, clock: Arc<dyn Clock>, db: Db) -> Serv
             server_settings.settings(),
         ),
     );
-    let entropy = Arc::new(OsEntropy);
     let rules = kkt_rules::start(
         new_server_run(&run),
         kkt_rules::Startup {
@@ -249,6 +259,9 @@ pub async fn start_on(config: TestConfig, clock: Arc<dyn Clock>, db: Db) -> Serv
             entropy: entropy.clone(),
             settings: rules,
             wording: Arc::new(kkt_rules::DefaultWording),
+        },
+        kkt_rules::ChangeLogRetention {
+            days: std::num::NonZeroU32::new(90).unwrap(),
         },
     )
     .await
@@ -566,6 +579,20 @@ pub async fn connect_new_at(base: &str) -> Client {
         ClientLifecycleMode::Discover {
             preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         },
+    )
+    .await
+}
+
+/// Run the server's backed-up opening path on a migration fixture.
+pub async fn open_upgrading(
+    path: &Path,
+) -> Result<Db, kashkeshet::machine::database::upgrade::OpenError> {
+    use kashkeshet::machine::database::upgrade::{self, Report};
+    upgrade::open(
+        path,
+        || Ok(kkt_backup::Settings::DEFAULT.upgrade_backups_kept),
+        &SystemClock,
+        Report::Server,
     )
     .await
 }

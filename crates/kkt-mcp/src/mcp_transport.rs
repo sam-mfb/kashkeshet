@@ -83,13 +83,30 @@ impl Transport {
     where
         S: ServerHandler + Clone,
     {
+        Transport::serve_with(path, server, self.config())
+    }
+
+    /// As [`Transport::serve`], answering each request with one JSON body
+    /// once the answer is whole, so its status can still depend on it.
+    #[cfg(feature = "multi_org")]
+    pub(crate) fn serve_json<S>(&self, path: &str, server: S) -> Router
+    where
+        S: ServerHandler + Clone,
+    {
+        Transport::serve_with(path, server, self.config().with_json_response(true))
+    }
+
+    fn serve_with<S>(path: &str, server: S, config: StreamableHttpServerConfig) -> Router
+    where
+        S: ServerHandler + Clone,
+    {
         let service = StreamableHttpService::new(
             move || Ok(server.clone()),
             // A session manager with no event store: there are no sessions,
             // and a broken event stream is not resumed. That is the only
             // state `default()` can build, so there is nothing further to set.
             Arc::new(NeverSessionManager::default()),
-            self.config(),
+            config,
         );
         Router::new().nest_service(path, service)
     }

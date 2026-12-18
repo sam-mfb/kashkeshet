@@ -84,15 +84,25 @@ fn adopt_in(
     version: u32,
     legacy: &Legacy,
 ) -> Result<(), DbError> {
-    let target = Schema::at(&[(set, version)])?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failed)?;
+    adopt_steps(&tx, set, version, legacy)?;
+    tx.commit().map_err(failed)
+}
+
+pub(crate) fn adopt_steps(
+    tx: &Connection,
+    set: &Set,
+    version: u32,
+    legacy: &Legacy,
+) -> Result<(), DbError> {
+    let target = Schema::at(&[(set, version)])?;
 
     // What is there: tables (with their SQL), and the counters of
     // increasing keys.
     let tables = strings(
-        &tx,
+        tx,
         "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )?;
     let virtual_tables: Vec<&str> = tables
@@ -141,7 +151,7 @@ fn adopt_in(
         if !tables.iter().any(|(name, _)| name == table.name) {
             return Err(refuse(format!("it has no table {}", table.name)));
         }
-        let have = columns(&tx, table.name)?;
+        let have = columns(tx, table.name)?;
         let mut from_rowid = None;
         let mut keep = Vec::new();
         for column in &table.columns {
@@ -174,14 +184,14 @@ fn adopt_in(
     // Clear the old triggers, indexes and full-text tables, and set the
     // old tables aside.
     for (name, _) in strings(
-        &tx,
+        tx,
         "SELECT name, NULL FROM sqlite_master WHERE type = 'trigger'",
     )? {
         tx.execute(&format!("DROP TRIGGER {}", q(&name)), [])
             .map_err(failed)?;
     }
     for (name, _) in strings(
-        &tx,
+        tx,
         "SELECT name, NULL FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL",
     )? {
         tx.execute(&format!("DROP INDEX {}", q(&name)), [])
@@ -206,7 +216,7 @@ fn adopt_in(
     // The tables again, made as a new database makes them.
     for steps in set.migrations.iter().take(version as usize) {
         for step in steps {
-            make(&tx, step)?;
+            make(tx, step)?;
         }
     }
 
@@ -282,7 +292,7 @@ fn adopt_in(
                 let indexer = kkt_db::search::Indexer::new();
                 for (rowid, text) in rows {
                     if let Some(text) = text {
-                        index_words(&tx, table, rowid, &indexer.words(&text)).map_err(failed)?;
+                        index_words(tx, table, rowid, &indexer.words(&text)).map_err(failed)?;
                     }
                 }
             }
@@ -293,12 +303,12 @@ fn adopt_in(
         tx.execute(&format!("DROP TABLE {}", q(&aside(table.name))), [])
             .map_err(failed)?;
     }
-    record(&tx, set.name, version)?;
-    if let Some((table, rowid, parent)) = dangling(&tx)? {
+    record(tx, set.name, version)?;
+    if let Some((table, rowid, parent)) = dangling(tx)? {
         let row = rowid.map_or_else(|| "a row".to_string(), |r| format!("row {r}"));
         return Err(refuse(format!(
             "{row} of {table} refers to a row of {parent} that is not there"
         )));
     }
-    tx.commit().map_err(failed)
+    Ok(())
 }

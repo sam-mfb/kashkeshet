@@ -1,7 +1,7 @@
 //! `kkt serve`: resolves the server's settings, starts its log, and runs
 //! the server, through `kkt-server`, until it is told to stop.
 
-use crate::machine::database::{OpenError, PendingError};
+use crate::machine::database::upgrade;
 use crate::machine::keys::make_default_key;
 use crate::machine::server_run::{RecordedSettings, new_server_run};
 use crate::machine::settings::{
@@ -10,9 +10,6 @@ use crate::machine::settings::{
 };
 use crate::machine::settings::{ServeOptions, ServeSettings};
 use kkt_api_agent::SwarmId;
-use kkt_backup::{self as backup, Backups};
-use kkt_backup_os::OsBackups;
-use kkt_clock::Clock;
 use kkt_clock_system::SystemClock;
 use kkt_entropy_os::OsEntropy;
 use kkt_identity_keymode::KeyMode;
@@ -28,8 +25,12 @@ use kkt_shutdown::Signals;
 use kkt_shutdown_os::StopSignals;
 use kkt_terminal::Terminal;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
+
+const CHANGE_LOG_RETENTION: kkt_rules::ChangeLogRetention = kkt_rules::ChangeLogRetention {
+    days: std::num::NonZeroU32::new(90).unwrap(),
+};
 
 /// Why `kkt serve` stopped or did not start: a source's own error, or the
 /// step here that failed.
@@ -41,9 +42,7 @@ pub enum ServeError {
     #[error(transparent)]
     Key(#[from] kkt_keys::KeyFileError),
     #[error(transparent)]
-    Database(#[from] OpenError),
-    #[error(transparent)]
-    Pending(#[from] PendingError),
+    Database(#[from] upgrade::OpenError),
     #[error(transparent)]
     Log(#[from] LogFileError),
     #[error(transparent)]
@@ -62,20 +61,6 @@ pub enum ServeError {
     Address(#[source] std::io::Error),
     #[error("server error: {0}")]
     Server(#[source] std::io::Error),
-    /// Where the backups before an upgrade go could not be worked out.
-    #[error(transparent)]
-    BackupFolder(#[from] kkt_backup::FolderError),
-    /// The backup before an upgrade failed, so nothing was changed.
-    #[error(
-        "the database needs upgrading (schema {from} to {to}), and kkt backs it up first, but \
-         the backup failed, so the server did not start and the database is unchanged: {source}"
-    )]
-    BackupFirst {
-        from: String,
-        to: String,
-        #[source]
-        source: kkt_backup::BackupError,
-    },
 }
 
 /// `kkt serve`: flags over the config file over the defaults, with the
@@ -150,8 +135,13 @@ async fn serve(
         dependency_log_level,
     } = check_settings(settings, sources)?;
     let clock = Arc::new(SystemClock);
-    backup_before_upgrade(&db_path, backups.upgrade_backups_kept, clock.as_ref())?;
-    let db = crate::machine::database::open(&db_path)?;
+    let db = upgrade::open(
+        &db_path,
+        || Ok(backups.upgrade_backups_kept),
+        clock.as_ref(),
+        upgrade::Report::Server,
+    )
+    .await?;
     let run = ServerRun::new(
         Build::CURRENT,
         &RunSettings {
@@ -221,6 +211,7 @@ async fn serve(
             settings: rules,
             wording: Arc::new(kkt_rules::DefaultWording),
         },
+        CHANGE_LOG_RETENTION,
     )
     .await
     .map_err(ServeError::RecordRun)?;
@@ -286,103 +277,6 @@ async fn serve(
         )
         .await
         .map_err(ServeError::Server)
-}
-
-/// Writes a backup of `contents` into `folder`, copying the database with
-/// SQLite's online backup.
-fn write_backup(
-    folder: &Path,
-    clock: &dyn Clock,
-    contents: &backup::Contents,
-) -> Result<PathBuf, kkt_backup::BackupError> {
-    let layout = backup::layout(clock.now(), Build::CURRENT.version, contents);
-    OsBackups::new(crate::machine::database::copy).write(folder, &layout)
-}
-
-/// Before the server upgrades the tables in `database`, backs it up beside
-/// it and prunes those backups to the newest `keep`. Only the database: an
-/// upgrade changes nothing else, and a copy of the key in the data folder
-/// would be one more place it could leak from. Any failure to back up stops
-/// the server before the database is changed.
-fn backup_before_upgrade(
-    database: &Path,
-    keep: usize,
-    clock: &dyn Clock,
-) -> Result<(), ServeError> {
-    let Some(upgrade) = crate::machine::database::pending_upgrade(database)? else {
-        return Ok(());
-    };
-    let folder = backup::upgrade_backup_folder(database)?;
-    let contents = backup::Contents {
-        database,
-        config: None,
-        access_key: None,
-        web_key: None,
-        admin_key: None,
-        admin_name: None,
-    };
-    let written =
-        write_backup(&folder, clock, &contents).map_err(|source| ServeError::BackupFirst {
-            from: upgrade.from.clone(),
-            to: upgrade.to.clone(),
-            source,
-        })?;
-    TracingLog.record(
-        Level::Info,
-        module_path!(),
-        format_args!(
-            "backed up the database to {} before upgrading it from schema {} to {}",
-            written.display(),
-            upgrade.from,
-            upgrade.to
-        ),
-        &[],
-    );
-    // Only metadata. The migration proceeds independently of this read of
-    // the completed snapshot, even if its message table cannot be read.
-    tokio::task::spawn_blocking(move || {
-        let result =
-            crate::machine::database::highest_message_id(&written.join(backup::DATABASE_FILE))
-                .map_err(|e| e.to_string())
-                .and_then(|highest| match highest {
-                    Some(id) => OsBackups::new(crate::machine::database::copy)
-                        .record_highest(&written, id)
-                        .map_err(|e| e.to_string()),
-                    None => Ok(()),
-                });
-        if let Err(reason) = result {
-            TracingLog.record(
-                Level::Warn,
-                module_path!(),
-                format_args!(
-                    "Highest message ID not recorded in {}: {reason}",
-                    written.join(backup::ABOUT_FILE).display()
-                ),
-                &[],
-            );
-        }
-    });
-    // The backup is made, so the upgrade is safe; an old backup left behind
-    // only takes space.
-    match OsBackups::new(crate::machine::database::copy).prune(&folder, keep) {
-        Ok(removed) => {
-            for path in removed {
-                TracingLog.record(
-                    Level::Info,
-                    module_path!(),
-                    format_args!("removed the old backup {}", path.display()),
-                    &[],
-                );
-            }
-        }
-        Err(e) => TracingLog.record(
-            Level::Warn,
-            module_path!(),
-            format_args!("could not remove old backups: {e}"),
-            &[],
-        ),
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -479,13 +373,14 @@ mod tests {
             "server error: refused"
         );
         assert_eq!(
-            ServeError::BackupFirst {
+            ServeError::Database(upgrade::OpenError::BackupFirst {
+                report: upgrade::Report::Server,
                 from: "core 7".into(),
                 to: "core 8".into(),
                 source: kkt_backup::BackupError::Exists {
                     path: PathBuf::from("/b/kkt-backup"),
                 },
-            }
+            })
             .to_string(),
             "the database needs upgrading (schema core 7 to core 8), and kkt backs it up first, \
              but the backup failed, so the server did not start and the database is unchanged: \

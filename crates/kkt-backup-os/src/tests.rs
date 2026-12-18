@@ -1,5 +1,8 @@
 use super::{CopyError, OsBackups};
-use kkt_backup::{Backups, Contents, DATABASE_FILE, layout, name};
+use kkt_backup::{
+    BackupError, Backups, Contents, DATABASE_FILE, Tidied, UNFINISHED_FILE, UnfinishedBackups,
+    layout, name,
+};
 use kkt_clock::{Span, Time};
 use std::path::{Path, PathBuf};
 
@@ -385,5 +388,276 @@ fn every_backup_message_says_what_it_always_said() {
     assert_eq!(
         prune(&file, 1).expect_err("fails"),
         format!("could not list {}: {cause}", file.display())
+    );
+}
+
+/// Backups of one database in one folder, marked as an upgrade's are.
+struct Upgrades {
+    dir: kkt_scratch::Dir,
+    folder: PathBuf,
+    database: PathBuf,
+}
+
+impl Upgrades {
+    fn new(test: &str) -> Upgrades {
+        let dir = scratch_dir(test);
+        let (folder, database) = (dir.join("upgrade-backups"), dir.join("kkt.db"));
+        std::fs::write(&database, "pages").expect("database");
+        Upgrades {
+            dir,
+            folder,
+            database,
+        }
+    }
+
+    fn back_up(&self, seconds: u32, of: &Path) -> PathBuf {
+        let contents = Contents {
+            database: &self.database,
+            config: None,
+            access_key: None,
+            web_key: None,
+            admin_key: None,
+            admin_name: None,
+        };
+        let layout = layout(at(seconds), "2.0.0", &contents).before_upgrade_of(of.to_path_buf());
+        BACKUPS.write(&self.folder, &layout).expect("a backup")
+    }
+
+    /// A partial backup as a kill leaves it, with `mark` if there is one.
+    fn partial(&self, seconds: u32, mark: Option<&Path>) -> PathBuf {
+        let partial = self
+            .folder
+            .join(format!("{}{PARTIAL}", name(at(seconds), "2.0.0")));
+        std::fs::create_dir_all(&partial).expect("a partial folder");
+        std::fs::write(partial.join(DATABASE_FILE), "pag").expect("part of it");
+        if let Some(database) = mark {
+            let path = database.to_str().expect("text");
+            std::fs::write(partial.join(UNFINISHED_FILE), path).expect("a mark");
+        }
+        partial
+    }
+}
+
+type Copy = fn(&Path, &Path) -> Result<(), CopyError>;
+const BACKUPS: OsBackups<Copy> = OsBackups::new(copy_text);
+
+/// What was done, checked to have had no failure.
+fn done(tidied: Result<Tidied, BackupError>) -> Vec<PathBuf> {
+    let tidied = tidied.expect("the folder is read");
+    assert!(tidied.failed.is_empty(), "{:?}", tidied.failed);
+    tidied.done
+}
+
+/// Every marked backup, checked to have been read.
+fn all(marked: Result<Vec<Result<PathBuf, BackupError>>, BackupError>) -> Vec<PathBuf> {
+    let marked = marked.expect("the folder is read");
+    marked.into_iter().map(|m| m.expect("its mark")).collect()
+}
+
+/// Marked backups are in use, or may be the only copy of what they hold.
+#[test]
+fn pruning_neither_counts_nor_removes_a_marked_backup_of_any_database() {
+    let up = Upgrades::new("prune-marked");
+    let other = up.dir.join("other.db");
+    let (mine, others) = (up.back_up(0, &up.database), up.back_up(1, &other));
+    let ordinary: Vec<_> = (2..5)
+        .map(|seconds| {
+            let backup = up.back_up(seconds, &up.database);
+            BACKUPS.unmark(&backup).expect("unmark");
+            backup
+        })
+        .collect();
+    let newest = up.back_up(5, &other);
+
+    let removed = BACKUPS.prune(&up.folder, 2).expect("prune");
+
+    assert_eq!(removed, ordinary[..1]);
+    let left = [
+        mine,
+        others,
+        ordinary[1].clone(),
+        ordinary[2].clone(),
+        newest,
+    ];
+    assert_eq!(BACKUPS.finished(&up.folder).expect("list"), left);
+}
+
+/// Root may write anywhere, so there the folder goes too.
+#[cfg(unix)]
+#[test]
+fn one_backup_that_cannot_be_removed_does_not_keep_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let set = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode")
+    };
+    let up = Upgrades::new("read-only");
+    let stuck = up.partial(0, Some(&up.database));
+    let later = up.partial(1, Some(&up.database));
+    set(&stuck, 0o500);
+    let tidied = BACKUPS.remove_partial(&up.folder, &up.database);
+    let is_root = !stuck.exists();
+    if !is_root {
+        set(&stuck, 0o700);
+    }
+    let tidied = tidied.expect("the folder is read");
+    assert!(!later.exists());
+    if !is_root {
+        assert_eq!(tidied.done, [later]);
+        assert_eq!(tidied.failed.len(), 1);
+    }
+}
+
+#[test]
+fn a_marked_backup_names_its_database_and_is_otherwise_like_any_other() {
+    let up = Upgrades::new("mark");
+    let backup = up.back_up(0, &up.database);
+
+    let mark = std::fs::read(backup.join(UNFINISHED_FILE)).expect("the mark");
+    assert_eq!(mark, up.database.as_os_str().as_encoded_bytes());
+    assert_eq!(
+        BACKUPS.finished(&up.folder).expect("list"),
+        std::slice::from_ref(&backup)
+    );
+
+    let unmarked = done(BACKUPS.unmark_all(&up.folder, &up.database));
+    assert_eq!(unmarked, std::slice::from_ref(&backup));
+    assert!(!backup.join(UNFINISHED_FILE).exists());
+    assert!(backup.join(DATABASE_FILE).exists() && backup.join(ABOUT_FILE).exists());
+}
+
+/// The mark is there before the copy starts, so a start killed during the
+/// copy leaves a partial folder that the next one knows.
+#[test]
+fn the_mark_is_written_before_the_database_is_copied() {
+    let up = Upgrades::new("mark-first");
+    let contents = Contents {
+        database: &up.database,
+        config: None,
+        access_key: None,
+        web_key: None,
+        admin_key: None,
+        admin_name: None,
+    };
+    let layout = layout(at(0), "2.0.0", &contents).before_upgrade_of(up.database.clone());
+    let seen = std::cell::Cell::new(false);
+    OsBackups::new(|from: &Path, to: &Path| {
+        let marked = BACKUPS.marked_partial(&up.folder, &up.database);
+        seen.set(all(marked) == [to.parent().expect("folder")]);
+        copy_text(from, to)
+    })
+    .write(&up.folder, &layout)
+    .expect("a backup");
+    assert!(seen.get());
+}
+
+#[test]
+fn an_earlier_marked_backup_goes_only_if_the_new_one_holds_the_same() {
+    let up = Upgrades::new("settle");
+    let other = up.dir.join("other.db");
+    let before = up.back_up(0, &up.database);
+    std::fs::write(&up.database, "pages and more").expect("a change");
+    let same = up.back_up(1, &up.database);
+    let others = up.back_up(2, &other);
+    let ordinary = up.back_up(3, &up.database);
+    BACKUPS.unmark(&ordinary).expect("unmark");
+    let new = up.back_up(4, &up.database);
+
+    let removed = done(BACKUPS.remove_same(&up.folder, &up.database, &new));
+
+    assert_eq!(removed, [same]);
+    let kept = [before.clone(), others.clone(), ordinary, new.clone()];
+    assert_eq!(BACKUPS.finished(&up.folder).expect("list"), kept);
+    let marked = |database: &Path| all(BACKUPS.marked(&up.folder, database));
+    assert_eq!(marked(&up.database), [before.clone(), new]);
+    assert_eq!(marked(&other), [others]);
+    assert_eq!(
+        std::fs::read_to_string(before.join(DATABASE_FILE)).expect("read"),
+        "pages"
+    );
+}
+
+/// Databases of different lengths, longer than one read, are told apart at
+/// their ends.
+#[test]
+fn databases_are_compared_to_their_last_byte() {
+    let up = Upgrades::new("compare");
+    let long = "p".repeat(100_000);
+    let mut backups = Vec::new();
+    for (n, text) in [
+        long.clone(),
+        long.clone(),
+        format!("{long}p"),
+        format!("{}q", &long[1..]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        std::fs::write(&up.database, text).expect("database");
+        backups.push(up.back_up(n as u32, &up.database));
+    }
+    let same = |n: usize| {
+        BACKUPS
+            .same_database(&backups[0], &backups[n])
+            .expect("compare")
+    };
+    assert_eq!([same(1), same(2), same(3)], [true, false, false]);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_partial_folders_marked_for_the_database_are_removed() {
+    let up = Upgrades::new("partial");
+    let mine = up.partial(0, Some(&up.database));
+    let unmarked = up.partial(1, None);
+    let others = up.partial(2, Some(&up.dir.join("other.db")));
+    // A marked folder by another name, and a symlink to one.
+    let elsewhere = up.dir.join("elsewhere");
+    let misnamed = up.folder.join("notes.partial");
+    std::fs::rename(up.partial(3, Some(&up.database)), &elsewhere).expect("move");
+    std::fs::rename(up.partial(3, Some(&up.database)), &misnamed).expect("move");
+    let link = up.folder.join(format!("{}{PARTIAL}", name(at(4), "2.0.0")));
+    std::os::unix::fs::symlink(&elsewhere, &link).expect("a symlink");
+    let finished = up.back_up(5, &up.database);
+
+    let removed = done(BACKUPS.remove_partial(&up.folder, &up.database));
+
+    assert_eq!(removed, std::slice::from_ref(&mine));
+    assert!(!mine.exists());
+    for kept in [&unmarked, &others, &misnamed, &elsewhere, &finished] {
+        assert!(kept.join(DATABASE_FILE).exists(), "{}", kept.display());
+    }
+    assert!(link.is_symlink());
+}
+
+/// A removal cut short leaves a marked partial folder, never a finished
+/// backup with files missing.
+#[cfg(unix)]
+#[test]
+fn a_removal_cut_short_is_finished_by_the_next_start() {
+    let up = Upgrades::new("removal");
+    let backup = up.back_up(0, &up.database);
+    // A folder where a file should be stops the removal part way.
+    std::fs::create_dir(backup.join("in-the-way")).expect("a folder");
+
+    BACKUPS.remove_marked(&backup).expect_err("cut short");
+
+    assert!(BACKUPS.finished(&up.folder).expect("list").is_empty());
+    let partial = all(BACKUPS.marked_partial(&up.folder, &up.database));
+    assert_eq!(partial.len(), 1);
+    std::fs::remove_dir(partial[0].join("in-the-way")).expect("out of the way");
+    done(BACKUPS.remove_partial(&up.folder, &up.database));
+    assert_eq!(std::fs::read_dir(&up.folder).expect("list").count(), 0);
+}
+
+#[test]
+fn a_missing_folder_has_nothing_marked() {
+    let up = Upgrades::new("none");
+    assert_eq!(
+        done(BACKUPS.remove_partial(&up.folder, &up.database)),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        done(BACKUPS.unmark_all(&up.folder, &up.database)),
+        Vec::<PathBuf>::new()
     );
 }

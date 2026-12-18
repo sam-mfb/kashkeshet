@@ -1,4 +1,5 @@
 use super::*;
+use crate::audit::{ChangeAt, ChangeBy};
 use kkt_names::{MAX_HANDLE_CHARS, MAX_LANE_NAME_CHARS};
 
 /// How many numbered handles to try before giving up on a drawn handle.
@@ -30,6 +31,21 @@ impl Rules {
         proposed: Option<String>,
         lane: Option<String>,
     ) -> Result<Registration> {
+        if self.inner.product {
+            return Err(RuleError::invalid("name the owner: register_owned"));
+        }
+        self.register_owned(UserId::main(), client, proposed, lane)
+            .await
+    }
+
+    /// As [`Rules::register_with_client`], for a named user of this swarm's org.
+    pub async fn register_owned(
+        &self,
+        owner: UserId,
+        client: Option<ClientInfo>,
+        proposed: Option<String>,
+        lane: Option<String>,
+    ) -> Result<Registration> {
         if let Some(handle) = &proposed {
             names::check_proposed_handle(handle, MAX_HANDLE_CHARS)
                 .map_err(|e| RuleError::invalid(e.to_string()))?;
@@ -48,7 +64,7 @@ impl Rules {
                 ),
             ));
         }
-        let registered = self.insert_new_agent(client, proposed, lane).await;
+        let registered = self.insert_new_agent(owner, client, proposed, lane).await;
         if registered.is_err() {
             self.inner.registrations.refund();
         }
@@ -57,34 +73,40 @@ impl Rules {
 
     async fn insert_new_agent(
         &self,
+        owner: UserId,
         client: Option<ClientInfo>,
         proposed: Option<String>,
         lane: Option<String>,
     ) -> Result<Registration> {
         let max_agents = self.settings().max_agents;
         let entropy = self.inner.deps.entropy.clone();
-        let wanted = match proposed {
-            Some(handle) => Wanted::Proposed(handle),
-            None => Wanted::Drawn(self.settings().name_pack.agent_handle(entropy.as_ref())),
-        };
+        let wanted = self.wanted_handle(proposed);
         let token = auth::token(entropy.as_ref());
         let hash = auth::hash_token(&token);
         let recovery_code = auth::recovery_code(entropy.as_ref());
         let recovery_hash = auth::hash_token(&recovery_code);
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let created_at = now.clone();
         let run_id = self.inner.deps.run_id;
         let (handle, server_announcement, held) = self
             .db()
             .write(move |store, swarm| {
+                let org = store.org_of(swarm)?;
+                if store.user_org(&owner)?.as_ref() != Some(&org) {
+                    return Err(RuleError::new(
+                        Code::NotFound,
+                        format!("no user {}. Nothing was registered.", owner.as_str()),
+                    ));
+                }
                 let lane = lane
                     .map(|name| {
-                        super::lanes::takeable_lane(store, &name, "Nothing was registered.")
+                        super::lanes::takeable_lane(store, swarm, &name, "Nothing was registered.")
                     })
                     .transpose()?;
                 // A cap too large for the database's count type is no cap.
                 let cap = i64::try_from(max_agents).unwrap_or(i64::MAX);
-                if store.active_agent_count(swarm, )? >= cap {
+                if store.active_agent_count(swarm)? >= cap {
                     return Err(RuleError::new(
                         Code::LimitReached,
                         format!(
@@ -93,30 +115,21 @@ impl Rules {
                         ),
                     ));
                 }
-                let handle = match wanted {
-                    Wanted::Drawn(base) => free_handle(store, &base)?,
-                    Wanted::Proposed(handle) => {
-                        if store.agent_name_taken(&handle)? {
-                            return Err(RuleError::new(
-                                Code::HandleTaken,
-                                format!(
-                                    "the handle {handle} is taken: handles are unique ignoring case, \
-                                     and those of hidden and unregistered avatars stay taken"
-                                ),
-                            ));
-                        }
-                        handle
-                    }
-                };
-                store.insert_agent(swarm, &NewAgentRecord {
-                    name: handle.clone(),
-                    token_hash: hash,
-                    recovery_hash: Some(recovery_hash),
-                    created_at: now.clone(),
-                    last_seen: Some(now.clone()),
-                    run_id,
-                })?;
-                store.set_agent_client(swarm,
+                let handle = wanted.choose(store, swarm)?;
+                store.insert_agent(
+                    swarm,
+                    &owner,
+                    &NewAgentRecord {
+                        name: handle.clone(),
+                        token_hash: Some(hash),
+                        recovery_hash: Some(recovery_hash),
+                        created_at: now.clone(),
+                        last_seen: Some(now.clone()),
+                        run_id,
+                    },
+                )?;
+                store.set_agent_client(
+                    swarm,
                     &handle,
                     client
                         .map(|c| crate::AgentClient {
@@ -129,7 +142,8 @@ impl Rules {
                 )?;
                 if let Some(lane) = lane {
                     // A new avatar is in no channel, so there is no one to tell.
-                    store.set_agent_lane(swarm,
+                    store.set_agent_lane(
+                        swarm,
                         &handle,
                         Some(&crate::TakenLaneRecord {
                             lane: lane.name,
@@ -139,9 +153,15 @@ impl Rules {
                         }),
                     )?;
                 }
-                let announcement = store
-                    .current_server_announcement()?;
+                let announcement = store.current_server_announcement()?;
                 let held = super::lanes::held_lane(store, swarm, &handle)?;
+                audit.record(
+                    store,
+                    ChangeBy::Newcomer(&owner),
+                    ChangeAt::Swarm(swarm),
+                    "register",
+                    &handle,
+                )?;
                 Ok::<_, RuleError>((handle, announcement, held))
             })
             .await?;
@@ -184,7 +204,8 @@ impl Rules {
         let recovery_hash = auth::hash_token(&recovery_code);
         let token = auth::token(self.inner.deps.entropy.as_ref());
         let token_hash = auth::hash_token(&token);
-        let now = self.now_text();
+        let audit = self.change_audit();
+        let now = audit.at.to_text();
         let self_run_id = self.inner.deps.run_id;
         let rules = self.clone();
         let (handle, server_announcement, held, notices, memory) = self
@@ -230,6 +251,13 @@ impl Rules {
                 };
                 let announcement = store.current_server_announcement()?;
                 let memory = super::memory::memory_summaries(store, swarm, &handle)?;
+                audit.record(
+                    store,
+                    ChangeBy::Avatar(&handle),
+                    ChangeAt::Swarm(swarm),
+                    "reclaim",
+                    &handle,
+                )?;
                 Ok::<_, RuleError>((handle, announcement, held, notices, memory))
             })
             .await?;
@@ -250,13 +278,24 @@ impl Rules {
     pub async fn set_description(&self, me: &Agent, text: String) -> Result<AgentInfo> {
         let description = clean_description(&text, self.settings().max_description_chars)?;
         let me = me.handle.clone();
+        let audit = self.change_audit();
         self.db()
             .write(move |store, swarm| {
                 store.set_description(swarm, &me, description.as_deref())?;
-                store
+                let agent = store
                     .agent(swarm, &me)?
                     .map(AgentInfo::from)
-                    .ok_or_else(|| RuleError::new(Code::Internal, format!("agent {me} vanished")))
+                    .ok_or_else(|| {
+                        RuleError::new(Code::Internal, format!("agent {me} vanished"))
+                    })?;
+                audit.record(
+                    store,
+                    ChangeBy::Avatar(&me),
+                    ChangeAt::Swarm(swarm),
+                    "set_description",
+                    &me,
+                )?;
+                Ok(agent)
             })
             .await
     }
@@ -299,21 +338,54 @@ impl Rules {
 }
 
 /// The handle a new agent asks for.
-enum Wanted {
+pub(super) enum Wanted {
     /// Drawn from the name pack: numbered if taken.
     Drawn(String),
     /// Proposed by the agent: refused if taken.
     Proposed(String),
 }
 
+impl Rules {
+    pub(super) fn wanted_handle(&self, proposed: Option<String>) -> Wanted {
+        match proposed {
+            Some(handle) => Wanted::Proposed(handle),
+            None => Wanted::Drawn(
+                self.settings()
+                    .name_pack
+                    .agent_handle(self.inner.deps.entropy.as_ref()),
+            ),
+        }
+    }
+}
+
+impl Wanted {
+    pub(super) fn choose(self, store: &Reader<'_>, swarm: &SwarmId) -> Result<String> {
+        match self {
+            Self::Drawn(base) => free_handle(store, swarm, &base),
+            Self::Proposed(handle) => {
+                if store.agent_name_taken(swarm, &handle)? {
+                    return Err(RuleError::new(
+                        Code::HandleTaken,
+                        format!(
+                            "the handle {handle} is taken: handles are unique ignoring case, \
+                             and those of hidden and unregistered avatars stay taken"
+                        ),
+                    ));
+                }
+                Ok(handle)
+            }
+        }
+    }
+}
+
 /// `base` if no agent has it, else the first free numbered form of it.
-fn free_handle(store: &Reader<'_>, base: &str) -> Result<String> {
-    if !store.agent_name_taken(base)? {
+fn free_handle(store: &Reader<'_>, swarm: &SwarmId, base: &str) -> Result<String> {
+    if !store.agent_name_taken(swarm, base)? {
         return Ok(base.to_string());
     }
     for attempt in 1..=MAX_HANDLE_ATTEMPTS {
         let candidate = names::numbered_handle(base, attempt);
-        if !store.agent_name_taken(&candidate)? {
+        if !store.agent_name_taken(swarm, &candidate)? {
             return Ok(candidate);
         }
     }
@@ -324,7 +396,7 @@ fn free_handle(store: &Reader<'_>, base: &str) -> Result<String> {
 }
 
 /// Trimmed description text, or `None` if it is empty.
-fn clean_description(text: &str, max_chars: usize) -> Result<Option<String>> {
+pub(super) fn clean_description(text: &str, max_chars: usize) -> Result<Option<String>> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
@@ -335,15 +407,6 @@ fn clean_description(text: &str, max_chars: usize) -> Result<Option<String>> {
         )));
     }
     Ok(Some(text.to_string()))
-}
-
-/// Refuses a change from an operator without [`Permission::Change`].
-/// Each rule that makes a change calls this before anything else.
-pub(super) fn may_change(actor: &Actor) -> Result<()> {
-    match actor {
-        Actor::Avatar(_) => Ok(()),
-        Actor::Operator(operator) => operator.may(Permission::Change),
-    }
 }
 
 // Agents see revoked avatars like any other: their handles and messages stay.

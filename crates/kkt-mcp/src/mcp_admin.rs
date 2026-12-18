@@ -50,16 +50,26 @@ pub(crate) struct AdminServer {
     fmt: Formatter,
     /// The kkt version given in the MCP server info.
     server_version: &'static str,
+    instructions: &'static str,
+    /// Whether callers are let in by the server's own admin key, so that a
+    /// refusal may say how to change it.
+    by_admin_key: bool,
     tool_router: ToolRouter<Self>,
 }
 
 /// The admin tools, described by `admin-tools.toml` with every limit filled
 /// in from `limits`.
 pub(crate) fn tools(limits: &kkt_api_agent::Limits) -> ToolRouter<AdminServer> {
-    with_limits(
-        with_text(AdminServer::tool_router(), tool_text::ADMIN),
-        limits,
-    )
+    tools_with(&[], limits)
+}
+
+/// As [`tools`], with each text in `instead` in place of the tool's own.
+pub(crate) fn tools_with(
+    instead: &[tool_text::Tool],
+    limits: &kkt_api_agent::Limits,
+) -> ToolRouter<AdminServer> {
+    let own = with_text(AdminServer::tool_router(), tool_text::ADMIN);
+    with_limits(with_text(own, instead), limits)
 }
 
 /// The admin endpoint: a router serving the admin tools at `/mcp-admin`
@@ -99,7 +109,36 @@ impl AdminServer {
             log,
             fmt,
             server_version,
+            instructions: ADMIN_INSTRUCTIONS,
+            by_admin_key: true,
             tool_router: tools,
+        }
+    }
+
+    /// The server for a product, which gives its own `instructions`, has
+    /// the tools in a router of its own and lets callers in its own way.
+    #[cfg(feature = "multi_org")]
+    pub(crate) fn for_product(
+        rules: Arc<dyn AdminApi>,
+        identify: Arc<dyn Identify>,
+        log: Arc<dyn Log>,
+        fmt: Formatter,
+        server_version: &'static str,
+        instructions: &'static str,
+    ) -> AdminServer {
+        AdminServer {
+            instructions,
+            by_admin_key: false,
+            ..AdminServer::new(rules, identify, log, fmt, ToolRouter::new(), server_version)
+        }
+    }
+
+    /// The same server, identifying its callers with `identify`.
+    #[cfg(feature = "multi_org")]
+    pub(crate) fn identified_by(&self, identify: Arc<dyn Identify>) -> AdminServer {
+        AdminServer {
+            identify,
+            ..self.clone()
         }
     }
 
@@ -137,14 +176,23 @@ impl AdminServer {
     }
 
     /// The answer to `call`: `out`, or its refusal with the advice
-    /// [`word`] gives the call's operator.
+    /// [`word`] gives an operator let in by the server's admin key.
     fn respond(
         &self,
         format: Format,
         call: &Call,
         out: kkt_api_agent::Result<String>,
     ) -> CallToolResult {
-        self.refuse_or(format, out.map_err(|e| word(&call.operator.audit, e)))
+        self.refuse_or(
+            format,
+            out.map_err(|e| {
+                if self.by_admin_key {
+                    word(&call.operator.audit, e)
+                } else {
+                    e
+                }
+            }),
+        )
     }
 
     /// The answer to a call that was not identified: `e`, as it is.
@@ -152,7 +200,11 @@ impl AdminServer {
         self.refuse_or(format, Err(e))
     }
 
-    fn refuse_or(&self, format: Format, out: kkt_api_agent::Result<String>) -> CallToolResult {
+    pub(crate) fn refuse_or(
+        &self,
+        format: Format,
+        out: kkt_api_agent::Result<String>,
+    ) -> CallToolResult {
         mcp_tools::respond(&self.fmt, format, out, |e| {
             self.log.record(
                 Level::Error,
@@ -1066,7 +1118,7 @@ impl ServerHandler for AdminServer {
                 Implementation::new("kashkeshet-admin", self.server_version)
                     .with_title("Kashkeshet (kkt) admin"),
             )
-            .with_instructions(ADMIN_INSTRUCTIONS)
+            .with_instructions(self.instructions)
     }
 }
 

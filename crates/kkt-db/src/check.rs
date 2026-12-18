@@ -183,14 +183,8 @@ pub(crate) fn select(schema: &Schema, select: &Select) -> Result<(), DbError> {
 }
 
 pub(crate) fn search(schema: &Schema, search: &crate::search::Search) -> Result<(), DbError> {
-    select(schema, &search.select)?;
-    if schema.require(search.select.table)?.search.is_none() {
-        return fail(format!("table {} is not searchable", search.select.table));
-    }
-    if search.excerpt.words == 0 {
-        return fail("an excerpt of no words".into());
-    }
-    Ok(())
+    schema.check_search_select(&search.select)?;
+    schema.check_excerpt(search)
 }
 
 pub(crate) fn count(schema: &Schema, count: &Count) -> Result<(), DbError> {
@@ -207,14 +201,28 @@ pub(crate) fn group(schema: &Schema, group: &Group) -> Result<(), DbError> {
     condition(schema, table, &group.filter)
 }
 
-fn values(table: &Table, values: &[(&'static str, Value)]) -> Result<(), DbError> {
+fn values(
+    table: &Table,
+    values: &[(&'static str, Value)],
+    copy_limit: Option<i64>,
+) -> Result<Option<i64>, DbError> {
+    let mut explicit_key = None;
     for (i, (name, value)) in values.iter().enumerate() {
         if values[..i].iter().any(|(n, _)| n == name) {
             return fail(format!("{}.{name} is given twice", table.name));
         }
         let column = table.require(name)?;
         if column.ty == ColumnType::Key {
-            return fail(format!("{}.{name} is assigned by the database", table.name));
+            let Some(limit) = copy_limit else {
+                return fail(format!("{}.{name} is assigned by the database", table.name));
+            };
+            let Value::Int(key) = value else {
+                return fail(format!("{}.{name} needs an integer key", table.name));
+            };
+            if *key <= 0 || *key > limit {
+                return fail(format!("{}.{name} must be in 1..={limit}", table.name));
+            }
+            explicit_key = Some(*key);
         }
         if !column.ty.admits(value) {
             return fail(format!(
@@ -225,11 +233,11 @@ fn values(table: &Table, values: &[(&'static str, Value)]) -> Result<(), DbError
             ));
         }
     }
-    Ok(())
+    Ok(explicit_key)
 }
 
 pub(crate) fn insert(schema: &Schema, insert: &Insert) -> Result<(), DbError> {
-    values(schema.require(insert.table)?, &insert.values)
+    values(schema.require(insert.table)?, &insert.values, None).map(drop)
 }
 
 pub(crate) fn update(schema: &Schema, update: &Update) -> Result<(), DbError> {
@@ -241,7 +249,18 @@ pub(crate) fn update(schema: &Schema, update: &Update) -> Result<(), DbError> {
             Assign::To(v) | Assign::IfNull(v) => (*name, v.clone()),
         })
         .collect();
-    values(table, &set)?;
+    values(table, &set, None)?;
+    if schema.search_partition(table.name).is_some()
+        && table.key().is_none()
+        && let [id] = table.primary_key.as_slice()
+        && matches!(table.require(id)?.ty, ColumnType::Int | ColumnType::Bool)
+        && update.set.iter().any(|(name, _)| name == id)
+    {
+        return fail(format!(
+            "{}.{id} is the row ID of a partitioned table and cannot be updated",
+            table.name
+        ));
+    }
     condition(schema, table, &update.filter)
 }
 
@@ -280,6 +299,38 @@ impl Schema {
                 select.table
             )));
         }
+        if self.search_partition(select.table).is_some() {
+            return fail(format!(
+                "table {} requires a search partition",
+                select.table
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks a partitioned search and returns its partition column.
+    pub fn check_partition_search_select(
+        &self,
+        select: &Select,
+        partition: &Value,
+    ) -> Result<&'static str, DbError> {
+        self::select(self, select)?;
+        let column = self.search_partition(select.table).ok_or_else(|| {
+            DbError::Schema(format!(
+                "table {} has no partitioned search index",
+                select.table
+            ))
+        })?;
+        if !matches!(partition, Value::Text(_)) {
+            return fail("a search partition must be text".into());
+        }
+        Ok(column)
+    }
+
+    pub(crate) fn check_excerpt(&self, search: &crate::search::Search) -> Result<(), DbError> {
+        if search.excerpt.words == 0 {
+            return fail("an excerpt of no words".into());
+        }
         Ok(())
     }
 
@@ -298,7 +349,20 @@ impl Schema {
         self::insert(self, insert)
     }
 
-    /// Checks an update: its table, filter and assignments.
+    /// Validates an insert and returns its explicit key, when a replacement
+    /// copy is authorized to supply one. For save or insert-unless-present,
+    /// use `check_insert`.
+    pub fn check_new_row(&self, insert: &Insert) -> Result<Option<i64>, DbError> {
+        values(
+            self.require(insert.table)?,
+            &insert.values,
+            self.copy_limit(insert.table),
+        )
+    }
+
+    /// Checks an update: its table, filter and assignments, refusing an
+    /// assignment to an increasing key or to the row ID of a table with a
+    /// partitioned search index.
     pub fn check_update(&self, update: &Update) -> Result<(), DbError> {
         self::update(self, update)
     }

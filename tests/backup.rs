@@ -88,10 +88,23 @@ fn backups_in(folder: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// How many messages `db` holds and the highest ID, from the table it has:
+/// a backup made before an upgrade has the old one.
 fn messages_in(db: &Path) -> (i64, i64) {
     let conn = Connection::open(db).expect("open copy");
+    let upgraded: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'messages_v2')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the tables");
     conn.query_row(
-        "SELECT count(*), coalesce(max(id), 0) FROM messages",
+        if upgraded {
+            "SELECT count(*), coalesce(max(number), 0) FROM messages_v2"
+        } else {
+            "SELECT count(*), coalesce(max(id), 0) FROM messages"
+        },
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
@@ -274,6 +287,101 @@ async fn a_backups_about_file_records_the_highest_message_id() {
         about.contains(&format!("highest message ID: {highest}\n")),
         "{about}"
     );
+}
+
+/// The highest ID `kkt backup` records for `db`, from a home of its own.
+async fn recorded_highest(home: &scratch::Dir, db: &Path, folder: &str) -> String {
+    let folder = home.join(folder);
+    let (success, text) = finish(kkt(
+        home,
+        &[
+            "backup",
+            &folder.display().to_string(),
+            "--db",
+            &db.display().to_string(),
+        ],
+    ))
+    .await;
+    assert!(success, "{text}");
+    let backup = backups_in(&folder).pop().expect("one backup");
+    let about = std::fs::read_to_string(backup.join("about.txt")).expect("about");
+    about
+        .lines()
+        .find_map(|line| line.strip_prefix("highest message ID: "))
+        .unwrap_or_else(|| panic!("no highest message ID: {about}"))
+        .to_string()
+}
+
+/// Before the core's version 3 and at it, the ID recorded is that of the
+/// newest message there is, as kkt 1.1.0 records it: once that message is
+/// deleted, the one before it, and never the counter's.
+#[tokio::test]
+async fn a_backup_records_the_newest_message_there_is_before_and_after_the_upgrade() {
+    let (home, upgraded) = messaged_home("newest").await;
+    let old = home.join("v1_1_0.db");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/migrations/v1_1_0.sqlite"),
+        &old,
+    )
+    .expect("the 1.1.0 database");
+    for (db, table) in [(&old, "messages"), (&upgraded, "messages_v2")] {
+        let newest = || -> i64 {
+            Connection::open(db)
+                .expect("open")
+                .query_row(&format!("SELECT max(id) FROM {table}"), [], |r| r.get(0))
+                .expect("the newest message")
+        };
+        let before = newest();
+        let recorded = recorded_highest(&home, db, &format!("{table}-all")).await;
+        assert_eq!(recorded, before.to_string(), "{table}");
+
+        Connection::open(db)
+            .expect("open")
+            .execute(&format!("DELETE FROM {table} WHERE id = ?1"), [before])
+            .expect("delete the newest message");
+        assert!(newest() < before, "{table}");
+        let recorded = recorded_highest(&home, db, &format!("{table}-deleted")).await;
+        assert_eq!(recorded, newest().to_string(), "{table}");
+    }
+}
+
+/// A database too old for this version to upgrade is still backed up, with
+/// its highest message ID, as kkt 1.1.0 does: 0.9.0's, and one with the
+/// first migration alone.
+#[tokio::test]
+async fn a_backup_of_a_database_too_old_to_upgrade_records_its_highest_id() {
+    let home = temp_home("too-old");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/migrations/sql");
+    let mut migrations: Vec<PathBuf> = std::fs::read_dir(&folder)
+        .expect("the old migrations")
+        .map(|file| file.expect("a migration").path())
+        .collect();
+    migrations.sort();
+    for version in [1, 19] {
+        let db = home.join(format!("v{version}.db"));
+        let conn = Connection::open(&db).expect("open");
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .expect("foreign keys");
+        for migration in &migrations[..version] {
+            let sql = std::fs::read_to_string(migration).expect("SQL");
+            conn.execute_batch(&sql).expect("a migration");
+        }
+        conn.pragma_update(None, "user_version", version as i64)
+            .expect("version");
+        conn.execute_batch(
+            "INSERT INTO agents (name, token_hash, created_at) VALUES ('a', x'00', 't');
+             INSERT INTO channels (id, name, is_open, created_by, created_at)
+                 VALUES ('ch_1', 'general', 1, 'a', 't');
+             INSERT INTO messages (id, channel_id, agent, body, created_at)
+                 VALUES (4, 'ch_1', 'a', 'old', 't');",
+        )
+        .expect("a message");
+        drop(conn);
+        let pending = kashkeshet::machine::database::pending_upgrade(&db);
+        assert!(pending.is_err(), "version {version} can be upgraded");
+        let recorded = recorded_highest(&home, &db, &format!("old-{version}")).await;
+        assert_eq!(recorded, "4", "version {version}");
+    }
 }
 
 /// A backup destination whose name is not valid UTF-8 still records
@@ -750,7 +858,7 @@ async fn an_upgrade_backs_up_the_database_first_and_keeps_the_newest_backups() {
     let log = server.log;
 
     assert!(log.contains("backed up the database to"), "{log}");
-    assert!(log.contains("from schema 21 to core 2"), "{log}");
+    assert!(log.contains("from schema 21 to core 3"), "{log}");
     let backups = backups_in(&folder);
     let names: Vec<String> = backups
         .iter()
