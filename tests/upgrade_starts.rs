@@ -235,6 +235,81 @@ async fn failed_starts_leave_every_backup_and_take_no_space() {
     }
 }
 
+/// A failed start that removes the backup it made says so, after the line
+/// that named it.
+#[tokio::test]
+async fn a_failed_starts_log_says_its_backup_was_removed() {
+    let install = Install::new("removal-said");
+    install.break_it();
+    let said = install.fails().await;
+    let made = said
+        .lines()
+        .find_map(|line| line.split_once("backed up the database to "))
+        .and_then(|(_, rest)| rest.split_once(" before upgrading"))
+        .map(|(made, _)| made.to_owned())
+        .unwrap_or_else(|| panic!("no backup named in {said}"));
+    assert!(!Path::new(&made).exists(), "{said}");
+    let removed = format!("removed the backup {made}, since the upgrade failed");
+    let at = |what: &str| {
+        said.find(what)
+            .unwrap_or_else(|| panic!("no {what:?} in {said}"))
+    };
+    assert!(at(&made) < at(&removed), "{said}");
+}
+
+/// macOS can deny deleting a file in its access list, and the upgraded file
+/// must take the old one's place. Each start refuses before it backs up or
+/// copies anything, and never stops a later one: once the entry is gone, the
+/// next start upgrades.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_list_that_denies_replacing_the_database_stops_each_start_before_its_backup() {
+    const ENTRY: &str = "everyone deny delete";
+    let install = Install::new("deny-delete");
+    let chmod = |how: &str| {
+        std::process::Command::new("/bin/chmod")
+            .args([how, ENTRY])
+            .arg(&install.db)
+            .output()
+            .expect("run chmod")
+    };
+    let given = chmod("+a");
+    if !given.status.success() {
+        let said = String::from_utf8_lossy(&given.stderr);
+        assert!(
+            std::env::var_os("KKT_TEST_ACL_REQUIRED").is_none(),
+            "KKT_TEST_ACL_REQUIRED is set, and this disk keeps no access lists: {said}"
+        );
+        eprintln!("SKIPPED: this disk keeps no access lists: {said}");
+        return;
+    }
+    let held: i64 = Connection::open(&install.db)
+        .and_then(|c| c.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)))
+        .expect("the old messages");
+
+    let mut first = None;
+    for _ in 0..3 {
+        let said = install.fails().await;
+        assert!(said.contains("does not let kkt replace the file"), "{said}");
+        assert!(said.contains("the database was not changed"), "{said}");
+        assert!(!said.contains("backed up the database"), "{said}");
+        assert!(!said.contains("the backup made before"), "{said}");
+        assert!(install.names(|_| true).is_empty());
+        let now = everything(&install.home);
+        assert!(!now.keys().any(|path| name(path).contains(".staging")));
+        assert!(
+            first.get_or_insert(now.clone()) == &now,
+            "a start left something"
+        );
+    }
+
+    let taken = chmod("-a");
+    assert!(taken.status.success(), "{taken:?}");
+    install.serves(Path::new(KKT), &install.db).await;
+    assert_eq!(install.names(|_| true).len(), 1);
+    assert_eq!(install.messages(), held);
+}
+
 /// Killed while it upgrades, a start leaves its backup; the next one makes
 /// its own and removes that one, which holds the same.
 #[tokio::test]

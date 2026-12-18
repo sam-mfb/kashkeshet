@@ -197,6 +197,15 @@ async fn upgrade(
         return Ok(());
     };
     let database = named(path).map_err(refused)?;
+    // A database that cannot be upgraded gets no backup.
+    if let Err(source) = locked.check() {
+        return Err(OpenError::Upgrade {
+            report,
+            upgrade: pending,
+            source: Box::new(source),
+            backup: None,
+        });
+    }
     warn_if_space_is_short(path, report);
     let own = back_up(
         path,
@@ -339,7 +348,17 @@ async fn failed(
         // The task writes into the backup's folder.
         wait_for_highest(own.recorded, report).await;
         match BACKUPS.remove_marked(backup) {
-            Ok(()) => kept = None,
+            Ok(()) => {
+                // The log named it when it was made.
+                report.log(
+                    Level::Info,
+                    format_args!(
+                        "removed the backup {}, since the upgrade failed and did not change the database",
+                        backup.display()
+                    ),
+                );
+                kept = None;
+            }
             Err(e) => report.log(
                 Level::Warn,
                 format_args!("could not remove the backup of the failed upgrade: {e}"),

@@ -4,7 +4,8 @@
 //! The steps, for a database `<db>`:
 //!
 //! 1. Take the guard exclusive ([`crate::guard`]), and clear away an upgrade
-//!    left unfinished.
+//!    left unfinished. Then refuse, before anything is made, a database
+//!    that the upgraded copy could not take the place of ([`check`]).
 //! 2. Make the main file the whole database. If a log beside it holds
 //!    anything, SQLite opens the original, as any program would: it undoes
 //!    an unfinished transaction, writes the log into the main file and
@@ -23,6 +24,10 @@
 //! 6. Rename the copy over the original and sync the folder. The rename is
 //!    the moment the upgrade is made.
 //! 7. Remove the folder.
+//!
+//! Every file in the folder is this process's own, and before the folder is
+//! removed each loses any access list it was given, so that no list copied
+//! from the original can keep the folder there.
 //!
 //! SQLite applies whatever log sits beside a main file. Step 2 is what
 //! makes that safe here: no log of the old file can end up beside the new
@@ -53,6 +58,9 @@ use std::time::Duration;
 
 /// The copy's name in the staging folder.
 const COPY: &str = "main.db";
+/// The files [`check`] tries the original's access list on.
+const TRIED: &str = "replace-check";
+const TRIED_OVER: &str = "replace-check-new";
 /// The files SQLite keeps beside a main file, by suffix.
 const SIDECARS: [&str; 3] = [WAL, JOURNAL, SHM];
 const WAL: &str = "-wal";
@@ -67,6 +75,8 @@ const SETTLE_TRIES: u32 = 5;
 /// original's place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpgradeStep {
+    /// Making sure the upgraded copy could take the original's place.
+    Check,
     Copy,
     Upgrade,
     Sync,
@@ -76,6 +86,7 @@ pub enum UpgradeStep {
 impl std::fmt::Display for UpgradeStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            UpgradeStep::Check => "checking that the upgraded file could replace the database",
             UpgradeStep::Copy => "copying the database",
             UpgradeStep::Upgrade => "upgrading the copy",
             UpgradeStep::Sync => "saving the upgraded copy to disk",
@@ -109,6 +120,23 @@ pub enum StepError {
         path: PathBuf,
         #[source]
         source: AccessError,
+    },
+    /// The database, or its folder, is marked so that nobody may replace
+    /// it.
+    #[error(
+        "{} is marked immutable or append-only, so no upgraded file can take its place; clear the flag (chflags on macOS, chattr on Linux), upgrade, then set it again",
+        .0.display()
+    )]
+    Fixed(PathBuf),
+    /// The database's access list does not let this process replace it.
+    #[error(
+        "the access list (ACL) of {} does not let kkt replace the file, which an upgrade must do: {source}; remove the entry that denies it (ls -le shows the entries, and chmod -a removes one), upgrade, then add the entry again",
+        path.display()
+    )]
+    NotReplaceable {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
     },
     /// The copy would be open to others than the database at `path` is.
     #[error(
@@ -296,9 +324,91 @@ fn remove(path: &Path) -> Result<(), StepError> {
 fn remove_staging(db: &Path) -> Result<(), StepError> {
     let staging = staging_path(db);
     // Missing when making it was what failed.
-    if_present(std::fs::remove_dir_all(&staging))
-        .map_err(|e| StepError::file("remove", &staging, e))?;
+    let Some(entries) = if_present(std::fs::read_dir(&staging))
+        .map_err(|e| StepError::file("read", &staging, e))?
+    else {
+        return Ok(());
+    };
+    // A list that could not be cleared matters only if the folder then
+    // cannot be removed, and is then why.
+    let mut uncleared = None;
+    for entry in entries {
+        let path = entry
+            .map_err(|e| StepError::file("read", &staging, e))?
+            .path();
+        if let Err(e) = access::let_owner_remove(&path) {
+            uncleared.get_or_insert(StepError::file("clear the access list (ACL) of", &path, e));
+        }
+    }
+    if let Err(e) = if_present(std::fs::remove_dir_all(&staging)) {
+        return Err(uncleared.unwrap_or_else(|| StepError::file("remove", &staging, e)));
+    }
     sync_folder(folder(db))
+}
+
+/// Refuses, before anything is made, an upgrade whose new file could not
+/// take the place of the database `locked` holds: one marked so that
+/// nobody may replace it or change its folder, or one whose access list
+/// denies it. The list is tried on two files of this process's own in the
+/// staging folder, which is then removed. Nothing in this process may hold
+/// SQLite's locks on the database, since it is opened and closed.
+pub(crate) fn check(locked: &Locked) -> Result<(), UpgradeError> {
+    check_replaceable(&locked.db)
+}
+
+fn check_replaceable(db: &Path) -> Result<(), UpgradeError> {
+    let refused = |source| UpgradeError::NotChanged {
+        step: UpgradeStep::Check,
+        source,
+    };
+    for path in [db, folder(db)] {
+        let fixed =
+            access::fixed(path).map_err(|e| refused(StepError::file("look at", path, e)))?;
+        if fixed {
+            return Err(refused(StepError::Fixed(path.to_path_buf())));
+        }
+    }
+    let original = File::open(db).map_err(|e| refused(StepError::file("open", db, e)))?;
+    let listed = access::has_list(&original).map_err(|source| {
+        refused(StepError::Access {
+            path: db.to_path_buf(),
+            source,
+        })
+    })?;
+    if !listed {
+        return Ok(());
+    }
+    let tried = try_replacing(db, &original);
+    match (tried, remove_staging(db)) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(source), Ok(())) | (Ok(()), Err(source)) => Err(refused(source)),
+        (Err(source), Err(left)) => Err(UpgradeError::NotCleared {
+            step: UpgradeStep::Check,
+            source,
+            left,
+        }),
+    }
+}
+
+/// Gives a new file the original's access list and renames another over
+/// it, as the upgrade renames its copy over the original.
+fn try_replacing(db: &Path, original: &File) -> Result<(), StepError> {
+    let staging = make_staging(db)?;
+    let (tried, over) = (staging.join(TRIED), staging.join(TRIED_OVER));
+    let listed = new_private_file(&tried)?;
+    access::give_list(original, &listed).map_err(|source| StepError::Access {
+        path: db.to_path_buf(),
+        source,
+    })?;
+    drop(listed);
+    drop(new_private_file(&over)?);
+    std::fs::rename(&over, &tried).map_err(|source| match source.kind() {
+        ErrorKind::PermissionDenied => StepError::NotReplaceable {
+            path: db.to_path_buf(),
+            source,
+        },
+        _ => StepError::file("rename", &over, source),
+    })
 }
 
 /// Clears away an upgrade of `db` that was left unfinished, if there is one.
@@ -438,6 +548,7 @@ fn upgrade_at(
     at: At,
 ) -> Result<Vec<AttributeNotKept>, UpgradeError> {
     let db = &locked.db;
+    check_replaceable(db)?;
     let original = settle(db, at)?;
 
     let published = stage(db, &original, work, at).and_then(|copy| {
@@ -491,19 +602,23 @@ fn stage(
         .map_err(during(UpgradeStep::Sync))
 }
 
-/// Copies the original into a new staging folder. Only its owner can enter
-/// the folder or use the copy.
+/// Copies the original into a new staging folder.
 fn copy_original(db: &Path, original: &File, copy: &Path) -> Result<(), StepError> {
+    make_staging(db)?;
+    let mut to = new_private_file(copy)?;
+    let mut from = original;
+    from.seek(SeekFrom::Start(0))
+        .and_then(|_| io::copy(&mut from, &mut to))
+        .map_err(|e| StepError::file("copy", db, e))?;
+    Ok(())
+}
+
+/// Makes the staging folder, which only its owner can enter.
+fn make_staging(db: &Path) -> Result<PathBuf, StepError> {
     let staging = staging_path(db);
     let mut folder = std::fs::DirBuilder::new();
-    let mut file = OpenOptions::new();
-    file.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        folder.mode(0o700);
-        file.mode(0o600);
-    }
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
     folder
         .create(&staging)
         .map_err(|e| StepError::file("make", &staging, e))?;
@@ -511,15 +626,20 @@ fn copy_original(db: &Path, original: &File, copy: &Path) -> Result<(), StepErro
     File::open(&staging)
         .map_err(|e| StepError::file("open", &staging, e))
         .and_then(|folder| only_the_owner(&folder, &staging))?;
-    let mut to = file
-        .open(copy)
-        .map_err(|e| StepError::file("make", copy, e))?;
-    only_the_owner(&to, copy)?;
-    let mut from = original;
-    from.seek(SeekFrom::Start(0))
-        .and_then(|_| io::copy(&mut from, &mut to))
-        .map_err(|e| StepError::file("copy", db, e))?;
-    Ok(())
+    Ok(staging)
+}
+
+/// Makes a file in the staging folder, which only its owner can use.
+fn new_private_file(path: &Path) -> Result<File, StepError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options
+        .open(path)
+        .map_err(|e| StepError::file("make", path, e))?;
+    only_the_owner(&file, path)?;
+    Ok(file)
 }
 
 fn only_the_owner(file: &File, path: &Path) -> Result<(), StepError> {

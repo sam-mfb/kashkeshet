@@ -44,6 +44,25 @@ fn upgrade(db: &Path) -> Result<(), UpgradeError> {
     )
 }
 
+/// Upgrades with a failure at `point`, after `then` there.
+#[cfg(target_os = "macos")]
+fn upgrade_failing_at_with(db: &Path, point: Point, then: &mut dyn FnMut()) -> UpgradeError {
+    upgrade_at(
+        db,
+        Locking::SYSTEM,
+        |copy| move_notes(copy, false, || {}),
+        &mut |p| {
+            if p == point {
+                then();
+                Err(injected())
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .expect_err("the injected failure")
+}
+
 /// Upgrades with a failure at `point`.
 fn upgrade_failing_at(db: &Path, point: Point) -> UpgradeError {
     upgrade_at(
@@ -434,6 +453,152 @@ fn the_new_file_inherits_no_access_list_the_old_one_did_not_have() {
     assert_eq!(staged, Some((None, None)));
     assert_eq!(lists::of(&db.path), None);
     db.assert_upgraded();
+}
+
+/// Its attributes that decide nothing about access, such as a label, go
+/// with it: on Linux and on macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_new_file_keeps_the_old_ones_other_attributes() {
+    let db = Database::new("attributes");
+    match lists::set_attribute(&db.path, lists::LABEL, b"blue") {
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            lists::skip("extended attributes", &e);
+            return;
+        }
+        set => set.expect("a label"),
+    }
+
+    upgrade(&db.path).expect("upgrade");
+
+    assert_eq!(
+        lists::attribute(&db.path, lists::LABEL).as_deref(),
+        Some(&b"blue"[..])
+    );
+    db.assert_upgraded();
+}
+
+/// What the upgrade did, given the work it is to do.
+#[cfg(target_os = "macos")]
+fn refused_without_work(db: &Database) -> UpgradeError {
+    let before = (db.bytes(), db.names());
+    let mut worked = false;
+    let refused = upgrade_at(
+        &db.path,
+        Locking::SYSTEM,
+        |copy| {
+            worked = true;
+            move_notes(copy, false, || {})
+        },
+        &mut |_| Ok(()),
+    )
+    .expect_err("refused");
+    assert!(!worked, "upgraded first: {refused}");
+    assert!(refused.unchanged(), "{refused}");
+    assert!((db.bytes(), db.names()) == before, "{refused}");
+    refused
+}
+
+/// The new file must take the old one's place, which an entry that denies
+/// deleting it forbids. That is known before anything is made, and once the
+/// entry is gone, the upgrade goes ahead.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_list_that_denies_replacing_the_database_is_refused_before_anything_is_made() {
+    let db = Database::new("acl-deny-delete");
+    let denied = match lists::deny_delete(&db.path) {
+        Ok(denied) => denied,
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            lists::skip("access lists (ACLs)", &e);
+            return;
+        }
+        Err(e) => panic!("deny deleting the database: {e}"),
+    };
+    let listed = lists::of(&db.path);
+
+    for _ in 0..2 {
+        let refused = refused_without_work(&db);
+        assert!(
+            matches!(
+                &refused,
+                UpgradeError::NotChanged {
+                    step: UpgradeStep::Check,
+                    source: StepError::NotReplaceable { .. },
+                }
+            ),
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("chmod -a"), "{refused}");
+        assert_eq!(lists::of(&db.path), listed);
+    }
+
+    drop(denied);
+    upgrade(&db.path).expect("upgrade");
+    db.assert_upgraded();
+}
+
+/// A file marked immutable cannot be replaced either, nor can a file in a
+/// folder so marked.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_immutable_database_is_refused_before_anything_is_made() {
+    let db = Database::new("immutable");
+    let fixed = lists::fix(&db.path).expect("mark it immutable");
+    let refused = refused_without_work(&db);
+    assert!(
+        matches!(
+            &refused,
+            UpgradeError::NotChanged {
+                step: UpgradeStep::Check,
+                source: StepError::Fixed(path),
+            } if *path == db.path
+        ),
+        "{refused}"
+    );
+    drop(fixed);
+    upgrade(&db.path).expect("upgrade");
+    db.assert_upgraded();
+}
+
+/// A list kkt gave a file of its own never keeps that file, or the folder,
+/// there: neither after a failed upgrade nor at the next start.
+#[cfg(target_os = "macos")]
+#[test]
+fn kkt_removes_its_own_files_whatever_list_they_have() {
+    let db = Database::new("acl-own-files");
+    let staging = staging_path(&db.path);
+    let copy = staging.join("main.db");
+    let mut denied = None;
+    let refused = upgrade_failing_at_with(&db.path, Point::Synced, &mut || {
+        denied = Some(lists::deny_delete(&copy));
+    });
+    let Some(Ok(_denied)) = denied else {
+        match denied {
+            Some(Err(e)) if e.kind() == ErrorKind::Unsupported => {
+                lists::skip("access lists (ACLs)", &e);
+                return;
+            }
+            other => panic!("deny deleting the copy: {:?}", other.map(|d| d.err())),
+        }
+    };
+    assert!(
+        matches!(
+            refused,
+            UpgradeError::NotChanged {
+                step: UpgradeStep::Sync,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    assert!(!staging.exists());
+
+    // As an upgrade killed there leaves it.
+    std::fs::create_dir(&staging).expect("a staging folder");
+    std::fs::write(&copy, "a copy").expect("a copy");
+    let _left = lists::deny_delete(&copy).expect("deny deleting it");
+    db.place().open(&sets()).expect("open, and clear it away");
+    assert!(!staging.exists());
 }
 
 /// SQLite keeps the log beside the file a symlink names, and the upgrade

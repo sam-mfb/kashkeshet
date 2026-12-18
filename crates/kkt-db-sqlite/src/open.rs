@@ -593,6 +593,15 @@ impl UpgradeLock {
         self.place.adoption_guarded()
     }
 
+    /// Refuses, before anything is made, an upgrade whose new file could not
+    /// take the database's place: the database, or its folder, is marked
+    /// immutable or append-only, or its access list (ACL) denies replacing
+    /// it. [`UpgradeLock::upgrade`] checks this too, first; this is for a
+    /// program that does more before the upgrade, such as a backup.
+    pub fn check(&self) -> Result<(), UpgradeError> {
+        staged::check(&self.locked)
+    }
+
     /// As [`copy_database`], to the new file `to`.
     pub fn copy_to(&self, to: &std::path::Path) -> Result<(), DbError> {
         copy_guarded(&self.place.path, to, self.place.options.busy_timeout)
@@ -762,7 +771,9 @@ impl SqlitePlace {
     ///
     /// The new file has the old one's owner, permissions and access list
     /// (ACL), or the upgrade is refused. It has the old one's other extended
-    /// attributes too, on Linux, but for those returned. The folder needs
+    /// attributes too, on Linux and macOS, but for those returned. A database
+    /// that could not be replaced, one marked immutable or append-only or
+    /// whose access list denies it, is refused before anything is made. The folder needs
     /// room for a second copy of the database and for what upgrading it
     /// adds.
     pub fn upgrade_staged(

@@ -94,10 +94,10 @@ fn a_list_that_cannot_be_read_set_or_found_again_is_refused() {
 }
 
 /// An attribute that decides nothing about access stops nothing.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn other_attributes_are_copied_and_one_that_cannot_be_is_returned() {
-    use super::super::tests::lists::{attribute, set_attribute, skip};
+    use super::super::tests::lists::{LABEL, attribute, set_attribute, skip};
     use super::{AttributeNotKept, keep};
     let dir = kkt_scratch::Dir::new("access-attributes");
     let [from, to] = ["original", "copy"].map(|name| dir.join(name));
@@ -107,7 +107,7 @@ fn other_attributes_are_copied_and_one_that_cannot_be_is_returned() {
         options.open(path).expect("a file")
     };
     let (original, copy) = (open(&from), open(&to));
-    match set_attribute(&from, c"user.label", b"blue") {
+    match set_attribute(&from, LABEL, b"blue") {
         Err(e) if e.kind() == ErrorKind::Unsupported => {
             skip("extended attributes", &e);
             return;
@@ -116,17 +116,17 @@ fn other_attributes_are_copied_and_one_that_cannot_be_is_returned() {
     }
 
     assert!(keep(&original, &copy).expect("kept").is_empty());
-    assert_eq!(attribute(&to, c"user.label").as_deref(), Some(&b"blue"[..]));
+    assert_eq!(attribute(&to, LABEL).as_deref(), Some(&b"blue"[..]));
 
     // Its owner may not write to it, so nor to its attributes.
-    set_attribute(&from, c"user.label", b"green").expect("a label");
+    set_attribute(&from, LABEL, b"green").expect("a label");
     copy.set_permissions(std::fs::Permissions::from_mode(0o400))
         .expect("set mode");
     let not_kept = keep(&original, &copy).expect("kept");
     // Root may write to any file.
-    if attribute(&to, c"user.label").as_deref() != Some(b"green") {
+    if attribute(&to, LABEL).as_deref() != Some(b"green") {
         assert!(
-            matches!(&not_kept[..], [AttributeNotKept::One { name, .. }] if name == "user.label"),
+            matches!(&not_kept[..], [AttributeNotKept::One { name, .. }] if name == LABEL.to_str().expect("a name")),
             "{not_kept:?}"
         );
     }

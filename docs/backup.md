@@ -68,8 +68,15 @@ The replacement database keeps the original file's owner, group,
 permissions, and access control list (ACL). If kkt cannot preserve and
 verify that access, the upgrade stops before replacing the database.
 The error names the file. Inspect its ACL with `getfacl` or `ls -le` on
-macOS before retrying. On Linux, kkt also copies other extended attributes
-and warns about any it could not keep.
+macOS before retrying. On Linux and macOS, kkt also copies other extended
+attributes and warns about any it could not keep.
+
+The upgraded file must take the original's place, so kkt refuses an
+upgrade it could not finish before it makes a backup or a copy: one where
+the database's ACL denies deleting it (`everyone deny delete`, say, on
+macOS), or where the file or its directory is marked immutable or
+append-only (`chflags` on macOS, `chattr` on Linux). The error says what
+to change. Remove the entry or flag, let kkt upgrade, then put it back.
 
 Allow free space for both the backup and the staged upgrade. The server
 warns if available space on the database disk is below about 2.4 times the
@@ -190,7 +197,7 @@ Stop the server before switching versions. If the upgrade log says the
 database was unchanged, reinstall the [1.1.0 binary](releases.md#installing-110)
 and start it with the existing database. If the failed attempt made a
 migration backup, the server removes it unless it replaced an identical
-earlier backup.
+earlier backup, and the log says so.
 
 An upgraded database requires the newer version of kkt. If 1.1.0 opens
 the upgraded file, startup stops with
