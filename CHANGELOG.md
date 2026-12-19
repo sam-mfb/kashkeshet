@@ -52,8 +52,12 @@ the section for `X.Y.Z`.
 - **An upgrade preserves who can use the database file.** The replacement
   keeps the original's owner, group, permissions, and access control list
   (ACL). If its access cannot be preserved and verified, the upgrade
-  stops before replacing the database. On Linux, kkt also copies other
-  extended attributes and warns about any it could not keep.
+  stops before replacing the database. On Linux and macOS, kkt also copies
+  other extended attributes and warns about any it could not keep. If the
+  database cannot be replaced at all, because its ACL or its folder's
+  denies it, or it is marked immutable or append-only, the upgrade refuses
+  before it makes a backup or a copy, and says what to change. A file an
+  upgrade made that cannot be removed is named, with how to remove it.
 - **A successful upgrade keeps its new backup.** It counts toward the backup
   limit and is kept even if the system clock puts its name before older
   backups. Older backups are pruned after a successful upgrade. For a
