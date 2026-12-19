@@ -53,7 +53,7 @@ use crate::locks;
 use kkt_db::DbError;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -63,6 +63,9 @@ const COPY: &str = "main.db";
 /// What [`check`] makes in the staging folder: a file given the database's
 /// access list, and another renamed over it.
 const CHECK: &str = "replace-check";
+/// What the file [`check`] makes at the staging folder's name holds, so
+/// that a file there is removed only if kkt made it.
+const PROBE_MARK: &[u8] = b"kkt upgrade check: kkt removes this file\n";
 const CHECK_OVER: &str = "replace-check-new";
 /// The files SQLite keeps beside a main file, by suffix.
 const SIDECARS: [&str; 3] = [WAL, JOURNAL, SHM];
@@ -142,6 +145,9 @@ pub enum StepError {
     /// The database's folder does not let this process make a file there.
     #[error(transparent)]
     FolderRefused(Box<FolderRefused>),
+    /// Something kkt did not make has the staging folder's name.
+    #[error(transparent)]
+    InTheWay(InTheWay),
     /// The copy would be open to others than the database at `path` is.
     #[error(
         "could not give the new file the same access as {}: {source}; look at that file's owner, permissions and access list (getfacl, or ls -le on macOS), and remove what cannot be copied, then upgrade again",
@@ -159,8 +165,12 @@ pub enum StepError {
 pub struct Denial {
     /// The file or folder whose list has it.
     pub path: PathBuf,
-    /// As `chmod -a` takes it, such as `everyone deny delete`.
+    /// As the system prints it and `chmod -a` takes it, such as
+    /// `everyone deny delete`.
     pub entry: String,
+    /// What it forbids, where the system's words are a file's for what a
+    /// folder means otherwise, such as `write` for adding files.
+    pub meaning: Option<String>,
 }
 
 /// The entries that deny something on each of `paths`.
@@ -168,12 +178,33 @@ fn denials(paths: &[&Path]) -> Vec<Denial> {
     paths
         .iter()
         .flat_map(|path| {
-            access::denials(path).into_iter().map(|entry| Denial {
+            let folder = path.is_dir();
+            access::denials(path).into_iter().map(move |entry| Denial {
                 path: path.to_path_buf(),
+                meaning: folder.then(|| in_a_folder(&entry)).flatten(),
                 entry,
             })
         })
         .collect()
+}
+
+/// What an entry such as `everyone deny write,delete_child` forbids on a
+/// folder, where macOS prints a file's word for the same permission:
+/// `write` is adding files, `append` adding folders, `read` listing it and
+/// `execute` searching it.
+fn in_a_folder(entry: &str) -> Option<String> {
+    let what = entry.rsplit(' ').next()?;
+    let meant: Vec<&str> = what
+        .split(',')
+        .filter_map(|word| match word {
+            "write" => Some("add files"),
+            "append" => Some("add folders"),
+            "read" => Some("list what is in it"),
+            "execute" => Some("look up what is in it"),
+            _ => None,
+        })
+        .collect();
+    (!meant.is_empty()).then(|| format!("for a folder, kkt may not {}", meant.join(" or ")))
 }
 
 /// What may be stopping kkt, said for a person.
@@ -187,8 +218,13 @@ fn what_denies(denials: &[Denial], look_at: &Path) -> String {
     let entries: Vec<String> = denials
         .iter()
         .map(|d| {
+            let meaning = d
+                .meaning
+                .as_ref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
             format!(
-                "the access list (ACL) of {} has \"{}\"",
+                "the access list (ACL) of {} has \"{}\"{meaning}",
                 d.path.display(),
                 d.entry
             )
@@ -214,21 +250,32 @@ pub struct NotReplaceable {
     pub source: io::Error,
 }
 
-/// What could not be removed, and what may stop it.
+/// What could not be removed or read, and what may stop it.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "could not remove {}, which an upgrade made: {source}; {}; with kkt stopped, change that, or remove {} by hand",
-    path.display(), what_denies(denials, folder), path.display()
+    "could not {action} {}, which an upgrade made: {source}; {}; with kkt stopped, change that, or remove {} by hand",
+    path.display(), what_denies(denials, look_at), path.display()
 )]
 pub struct Stuck {
+    /// `remove`, or `read` for the staging folder.
+    pub action: &'static str,
     pub path: PathBuf,
-    /// The folder it is in.
-    pub folder: PathBuf,
-    /// The entries on the folder that deny something.
+    /// Whose permissions decide it: the folder it is in, or the staging
+    /// folder itself for a read.
+    pub look_at: PathBuf,
+    /// The entries on that one that deny something.
     pub denials: Vec<Denial>,
     #[source]
     pub source: io::Error,
 }
+
+/// A file at the staging folder's name that kkt did not make.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{} is in the way of kkt's upgrade, and kkt did not make it, so it leaves it there; move it elsewhere, then start kkt again",
+    .0.display()
+)]
+pub struct InTheWay(pub PathBuf);
 
 /// A file kkt must make beside the database that its folder refuses.
 #[derive(Debug, thiserror::Error)]
@@ -465,21 +512,38 @@ fn remove_staging(db: &Path) -> Result<(), StepError> {
     if made.is_dir() {
         // So that no list it was given keeps it from being read.
         let allowed = access::let_owner_remove(&staging);
-        let unreadable = |source| stuck(&staging, folder(db), &allowed, source);
+        let unreadable = |source| stuck("read", &staging, &staging, &allowed, source);
         for entry in std::fs::read_dir(&staging).map_err(unreadable)? {
             remove_own(&entry.map_err(unreadable)?.path(), &staging, remove_file)?;
         }
         remove_own(&staging, folder(db), remove_dir)?;
-    } else {
-        // What the check makes first.
+    } else if is_probe(&staging, &made)? {
         remove_own(&staging, folder(db), remove_file)?;
+    } else {
+        return Err(StepError::InTheWay(InTheWay(staging)));
     }
     sync_folder(folder(db))
 }
 
-/// `path`, in `folder`, could not be removed or read. A failure to let its
-/// owner remove it says why, if permission was refused.
-fn stuck(path: &Path, folder: &Path, allowed: &io::Result<()>, source: io::Error) -> StepError {
+/// Whether `path`, which is not a folder, is the file [`check`] makes.
+fn is_probe(path: &Path, made: &std::fs::Metadata) -> Result<bool, StepError> {
+    if !made.is_file() || made.len() != PROBE_MARK.len() as u64 {
+        return Ok(false);
+    }
+    let held = std::fs::read(path).map_err(|e| StepError::file("read", path, e))?;
+    Ok(held == PROBE_MARK)
+}
+
+/// `path` could not be removed or read, which the permissions of `look_at`
+/// decide. A failure to let its owner remove it says why, if permission
+/// was refused.
+fn stuck(
+    action: &'static str,
+    path: &Path,
+    look_at: &Path,
+    allowed: &io::Result<()>,
+    source: io::Error,
+) -> StepError {
     let source = match allowed {
         Err(e) if source.kind() == ErrorKind::PermissionDenied => {
             io::Error::new(e.kind(), e.to_string())
@@ -487,9 +551,10 @@ fn stuck(path: &Path, folder: &Path, allowed: &io::Result<()>, source: io::Error
         _ => source,
     };
     StepError::Stuck(Box::new(Stuck {
+        action,
         path: path.to_path_buf(),
-        folder: folder.to_path_buf(),
-        denials: denials(&[folder]),
+        look_at: look_at.to_path_buf(),
+        denials: denials(&[look_at]),
         source,
     }))
 }
@@ -504,7 +569,7 @@ fn remove_own(
     let allowed = access::let_owner_remove(path);
     if_present(remove(path))
         .map(drop)
-        .map_err(|source| stuck(path, folder, &allowed, source))
+        .map_err(|source| stuck("remove", path, folder, &allowed, source))
 }
 
 fn remove_file(path: &Path) -> io::Result<()> {
@@ -545,8 +610,10 @@ fn check_replaceable(db: &Path) -> Result<(), UpgradeError> {
         }
     }
     let original = File::open(db).map_err(|e| refused(StepError::file("open", db, e)))?;
-    let tried = try_replacing(db, &original);
-    let cleared = remove_staging(db);
+    let mut made = false;
+    let tried = try_replacing(db, &original, &mut made);
+    // Something already at the name is not this check's to remove.
+    let cleared = if made { remove_staging(db) } else { Ok(()) };
     match (tried, cleared) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(source), Ok(())) | (Ok(()), Err(source)) => Err(refused(source)),
@@ -558,14 +625,22 @@ fn check_replaceable(db: &Path) -> Result<(), UpgradeError> {
     }
 }
 
-fn try_replacing(db: &Path, original: &File) -> Result<(), StepError> {
+/// Sets `made` once it has made something at the staging folder's name.
+fn try_replacing(db: &Path, original: &File, made: &mut bool) -> Result<(), StepError> {
     let refused = |action, path: PathBuf| refused_by_access(db, action, path);
     let staging = staging_path(db);
     // The folder takes a new file, and lets one with no list of its own go.
-    drop(private_file(&staging).map_err(refused("make", staging.clone()))?);
+    let mut probe = private_file(&staging).map_err(refused("make", staging.clone()))?;
+    *made = true;
+    probe
+        .write_all(PROBE_MARK)
+        .map_err(|e| StepError::file("write", &staging, e))?;
+    drop(probe);
     access::clear_list(&staging).map_err(|e| StepError::file("change", &staging, e))?;
     std::fs::remove_file(&staging).map_err(refused("remove", staging.clone()))?;
+    *made = false;
     let staging = make_staging(db)?;
+    *made = true;
     let (target, over) = (staging.join(CHECK), staging.join(CHECK_OVER));
     let listed = new_private_file(&target)?;
     if access::has_list(original).map_err(|source| StepError::Access {
@@ -717,7 +792,11 @@ pub(crate) fn lock(path: &Path, locking: Locking) -> Result<Locked, UpgradeError
     let Some(guard) = guard else {
         return Err(UpgradeError::GuardHeld);
     };
-    recover(&db).map_err(UpgradeError::Unfinished)?;
+    recover(&db).map_err(|e| match e {
+        // Nothing of an upgrade is left; something else is in its way.
+        StepError::InTheWay(_) => UpgradeError::NotStarted(e),
+        e => UpgradeError::Unfinished(e),
+    })?;
     Ok(Locked {
         db,
         checked: AtomicBool::new(false),

@@ -206,7 +206,10 @@ impl Guard {
                 if let Some(_guard) =
                     Guard::try_exclusive(&db, locking).map_err(GuardError::Guard)?
                 {
-                    staged::recover(&db).map_err(GuardError::Unfinished)?;
+                    staged::recover(&db).map_err(|e| match e {
+                        StepError::InTheWay(_) => GuardError::Guard(e),
+                        e => GuardError::Unfinished(e),
+                    })?;
                     continue;
                 }
             } else {

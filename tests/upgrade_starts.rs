@@ -128,6 +128,33 @@ impl Install {
         child.kill().await.expect("kill kkt");
     }
 
+    /// Starts the server and kills it as soon as `now` holds. Whether it
+    /// was killed, not ended first.
+    async fn killed_if(&self, now: impl Fn() -> bool) -> bool {
+        let mut child: Child = self
+            .this_version()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start kkt");
+        let ended = within(async {
+            loop {
+                if now() {
+                    return false;
+                }
+                if child.try_wait().expect("ask").is_some() {
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        if !ended {
+            child.kill().await.expect("kill kkt");
+        }
+        !ended
+    }
+
     /// The names in the backup folder that end as `of` says, sorted.
     fn names(&self, of: impl Fn(&Path) -> bool) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(self.folder()) else {
@@ -402,29 +429,38 @@ async fn starts_that_fail_after_one_was_killed_keep_one_backup() {
 }
 
 /// A start killed while it checks that the database could be replaced has
-/// made no backup, and leaves only the staging folder's name: a file there,
-/// or the folder with the check's two files. The next start clears it
-/// away, and when its own upgrade then fails, no backup is left and the
-/// database is as it was.
+/// made no backup, and leaves only the staging folder's name: kkt's file
+/// there, or the folder with the check's two files. The next start clears
+/// it away, and when its own upgrade then fails, no backup is left and the
+/// database is as it was. The check is brief, so starts are killed until
+/// one is killed during it.
 #[tokio::test]
 async fn a_start_killed_during_its_check_leaves_nothing_the_next_one_keeps() {
-    for folder in [false, true] {
-        let install = Install::new(if folder {
-            "killed-check-folder"
-        } else {
-            "killed-check-file"
-        });
+    const ATTEMPTS: usize = 60;
+    let mut hits = 0;
+    for attempt in 0..ATTEMPTS {
+        let install = Install::new(&format!("killed-check-{attempt}"));
         install.break_it();
-        let staging = install.db.with_file_name("kkt.db.staging");
-        if folder {
-            std::fs::create_dir(&staging).expect("a staging folder");
-            for name in ["replace-check", "replace-check-new"] {
-                std::fs::write(staging.join(name), "").expect("a check file");
-            }
-        } else {
-            std::fs::write(&staging, "").expect("a file at the staging name");
-        }
         let before = std::fs::read(&install.db).expect("the database");
+        let staging = install.db.with_file_name("kkt.db.staging");
+        let copy = staging.join("main.db");
+        let during_check = || std::fs::symlink_metadata(&staging).is_ok() && !copy.exists();
+        if !install.killed_if(during_check).await {
+            continue;
+        }
+        // What the kill left: the check's, and no backup yet. A kill
+        // before the file's mark was written leaves an empty file, which
+        // kkt cannot tell from someone else's; that is another test's.
+        let left = std::fs::symlink_metadata(&staging);
+        let checked = match left {
+            Ok(m) if m.is_dir() => !copy.exists(),
+            Ok(m) => m.len() > 0,
+            Err(_) => false,
+        };
+        if !checked || !install.names(|_| true).is_empty() {
+            continue;
+        }
+        hits += 1;
 
         install.fails().await;
 
@@ -434,7 +470,42 @@ async fn a_start_killed_during_its_check_leaves_nothing_the_next_one_keeps() {
             std::fs::read(&install.db).expect("the database") == before,
             "it changed"
         );
+        if hits == 3 {
+            break;
+        }
     }
+    eprintln!("killed during the check {hits} times");
+    assert!(hits > 0, "no start was killed during its check");
+}
+
+/// An operator's file at the staging folder's name is not kkt's: every
+/// start and command refuses, saying to move it, and it stays as it was.
+#[tokio::test]
+async fn an_operators_file_at_the_staging_name_is_kept() {
+    let install = Install::new("in-the-way");
+    let staging = install.db.with_file_name("kkt.db.staging");
+    std::fs::write(&staging, "the operator's").expect("a file");
+    let said = install.fails().await;
+    let in_the_way = format!("{} is in the way", staging.display());
+    assert!(said.contains(&in_the_way), "{said}");
+    assert!(said.contains("move it elsewhere"), "{said}");
+    assert!(install.names(|_| true).is_empty(), "a backup was made");
+
+    std::fs::remove_file(&staging).expect("moved");
+    install.serves(Path::new(KKT), &install.db).await;
+    std::fs::write(&staging, "the operator's").expect("a file");
+    let mut list = Command::new(KKT);
+    list.args(["agent", "list", "--db"])
+        .arg(&install.db)
+        .own_home(&install.home);
+    let out = within(list.output()).await.expect("run kkt");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains(&in_the_way), "{said}");
+    assert_eq!(
+        std::fs::read(&staging).expect("still there"),
+        b"the operator's"
+    );
 }
 
 /// Killed while it backs up, a start leaves a partial backup, and the next

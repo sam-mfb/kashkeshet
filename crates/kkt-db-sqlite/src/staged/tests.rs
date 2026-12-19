@@ -9,8 +9,8 @@ mod fixtures;
 pub(super) mod lists;
 
 use super::{
-    AttributeNotKept, Point, SETTLE_TRIES, StepError, UpgradeError, UpgradeStep, after_publishing,
-    staging_path,
+    AttributeNotKept, PROBE_MARK, Point, SETTLE_TRIES, StepError, UpgradeError, UpgradeStep,
+    after_publishing, staging_path,
 };
 use crate::guard::{Guard, Locking, guard_path};
 use crate::{SqlitePlace, copy_database};
@@ -540,7 +540,7 @@ fn the_check_uses_only_the_staging_name() {
     std::fs::create_dir(db.file(".check")).expect("a folder");
 
     // As a start killed during the check leaves it.
-    std::fs::write(staging_path(&db.path), "").expect("a file at the staging name");
+    std::fs::write(staging_path(&db.path), PROBE_MARK).expect("a file at the staging name");
     drop(db.place().open(&sets()).expect("open, and clear it away"));
     assert!(!staging_path(&db.path).exists());
 
@@ -550,6 +550,67 @@ fn the_check_uses_only_the_staging_name() {
         assert_eq!(std::fs::read(other).expect("still there"), b"not kkt's");
     }
     assert!(db.file(".check").is_dir());
+}
+
+/// A file at the staging folder's name that kkt did not make stays, and
+/// every open and upgrade is refused with what to do, until it is moved.
+#[test]
+fn a_file_kkt_did_not_make_at_the_staging_name_is_kept() {
+    let db = Database::new("in-the-way");
+    let staging = staging_path(&db.path);
+    // An empty one too: a start killed before it wrote its mark leaves
+    // that, which kkt cannot tell from someone else's.
+    for held in [&b"the operator's"[..], b""] {
+        std::fs::write(&staging, held).expect("a file at the staging name");
+        let opened = db.place().open(&sets());
+        let refused = upgrade(&db.path).expect_err("refused");
+        assert!(
+            matches!(refused, UpgradeError::NotStarted(StepError::InTheWay(_))),
+            "{refused}"
+        );
+        for said in [
+            opened.err().expect("refused").to_string(),
+            refused.to_string(),
+        ] {
+            assert!(
+                said.contains(&format!("{} is in the way", staging.display())),
+                "{said}"
+            );
+            assert!(said.contains("move it elsewhere"), "{said}");
+            assert!(!said.contains("interrupted"), "{said}");
+        }
+        assert_eq!(std::fs::read(&staging).expect("still there"), held);
+        std::fs::remove_file(&staging).expect("moved");
+        db.assert_old();
+    }
+    upgrade(&db.path).expect("upgrade");
+    db.assert_upgraded();
+}
+
+/// A staging folder kkt cannot read is named, with its own permissions to
+/// look at, not its folder's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_staging_folder_that_cannot_be_read_says_so() {
+    let db = Database::new("unreadable");
+    let staging = staging_path(&db.path);
+    std::fs::create_dir(&staging).expect("a staging folder");
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o000)).expect("set mode");
+    let opened = db.place().open(&sets());
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).expect("set mode");
+    // Root may read anything.
+    if let Err(e) = opened {
+        let said = e.to_string();
+        let staging = staging.display();
+        assert!(
+            said.contains(&format!("could not read {staging}")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("access list (ACL) of {staging} (ls -led)")),
+            "{said}"
+        );
+    }
 }
 
 /// A database whose name is as long as the system allows, less the longest
@@ -664,6 +725,7 @@ fn a_list_that_denies_replacing_the_database_is_refused_before_anything_is_made(
         );
         let said = refused.to_string();
         assert!(said.contains("\"everyone deny delete\""), "{said}");
+        assert!(!said.contains("for a folder"), "{said}");
         assert!(said.contains("chmod -a"), "{said}");
         assert_eq!(lists::of(&db.path), listed);
     }
@@ -679,9 +741,18 @@ fn a_list_that_denies_replacing_the_database_is_refused_before_anything_is_made(
 #[cfg(target_os = "macos")]
 #[test]
 fn a_folder_that_denies_replacing_the_database_is_refused_before_anything_is_made() {
-    for (entry, name) in [
-        ("everyone deny delete_child", "folder-no-delete"),
-        ("everyone deny add_file", "folder-no-add"),
+    // With what macOS prints of each: `add_file` is `write`'s bit.
+    for (entry, name, printed) in [
+        (
+            "everyone deny delete_child",
+            "folder-no-delete",
+            "\"everyone deny delete_child\"",
+        ),
+        (
+            "everyone deny add_file",
+            "folder-no-add",
+            "\"everyone deny write\" (for a folder, kkt may not add files)",
+        ),
     ] {
         for listed in [false, true] {
             let db = Database::new(&format!("{name}-{listed}"));
@@ -711,10 +782,7 @@ fn a_folder_that_denies_replacing_the_database_is_refused_before_anything_is_mad
                     ),
                     "{entry}, listed {listed}: {refused}"
                 );
-                assert!(
-                    refused.to_string().contains(&format!("\"{entry}\"")),
-                    "{refused}"
-                );
+                assert!(refused.to_string().contains(printed), "{refused}");
             }
             drop(denied);
             upgrade(&db.path).expect("upgrade");
@@ -751,7 +819,10 @@ fn a_folder_that_takes_no_files_is_named_when_the_guard_cannot_be_made() {
         said.contains("must be able to make and remove files in"),
         "{said}"
     );
-    assert!(said.contains("\"everyone deny add_file\""), "{said}");
+    assert!(
+        said.contains("\"everyone deny write\" (for a folder, kkt may not add files)"),
+        "{said}"
+    );
 }
 
 /// A file marked immutable cannot be replaced either, nor can a file in a
