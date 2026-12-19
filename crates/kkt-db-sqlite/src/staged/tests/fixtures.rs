@@ -256,6 +256,18 @@ impl Database {
         }
     }
 
+    /// Gives the database, and each file beside it, the name `name`.
+    pub fn rename_to(&mut self, name: &str) {
+        let path = self.path.with_file_name(name);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let from = beside(&self.path, suffix);
+            if from.exists() {
+                std::fs::rename(&from, beside(&path, suffix)).expect("rename");
+            }
+        }
+        self.path = path;
+    }
+
     pub fn file(&self, suffix: &str) -> PathBuf {
         beside(&self.path, suffix)
     }

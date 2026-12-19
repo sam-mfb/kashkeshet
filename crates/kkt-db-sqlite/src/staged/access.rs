@@ -78,11 +78,17 @@ pub(super) fn let_owner_remove(path: &Path) -> io::Result<()> {
     system::let_owner_remove(path)
 }
 
-/// The entries of the access list of `path`, as the system words them, to
-/// say what may stop a removal. `None` if it has none or they cannot be
-/// read.
-pub(super) fn list_text(path: &Path) -> Option<String> {
-    system::list_text(path)
+/// Takes away any access list of `path`, a file this process made, so
+/// that its folder alone decides who may delete it. Missing is fine.
+pub(super) fn clear_list(path: &Path) -> io::Result<()> {
+    system::clear_list(path)
+}
+
+/// The entries of the access list of `path` that deny something, each as
+/// `chmod +a` and `chmod -a` take it, such as `everyone deny delete`. Empty
+/// if it has none, or they cannot be read.
+pub(super) fn denials(path: &Path) -> Vec<String> {
+    system::denials(path)
 }
 
 /// Whether `path` is marked so that nobody may replace or remove it, or
@@ -323,9 +329,13 @@ mod system {
         Ok(())
     }
 
-    /// `getfacl` says them.
-    pub(super) fn list_text(_: &Path) -> Option<String> {
-        None
+    pub(super) fn clear_list(_: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// No entry denies: one only grants less.
+    pub(super) fn denials(_: &Path) -> Vec<String> {
+        Vec::new()
     }
 
     pub(super) struct Attributes;
@@ -548,8 +558,17 @@ mod system {
 
     /// Not a symlink's target: the file this process made.
     pub(super) fn let_owner_remove(path: &Path) -> io::Result<()> {
+        set_link_list(path, &owner_may_delete()?)
+    }
+
+    pub(super) fn clear_list(path: &Path) -> io::Result<()> {
+        // SAFETY: it takes a number and allocates a list with no entry.
+        let empty = Allocated::new(unsafe { acl_init(1) })?;
+        set_link_list(path, &empty)
+    }
+
+    fn set_link_list(path: &Path, list: &Allocated) -> io::Result<()> {
         let path = c_path(path)?;
-        let list = owner_may_delete()?;
         // SAFETY: the path ends in a zero byte, and `list` is a list.
         let done = unsafe { acl_set_link_np(path.as_ptr(), ACL_TYPE_EXTENDED, list.0.as_ptr()) };
         match succeeded(done) {
@@ -558,7 +577,11 @@ mod system {
         }
     }
 
-    pub(super) fn list_text(path: &Path) -> Option<String> {
+    pub(super) fn denials(path: &Path) -> Vec<String> {
+        list_text(path).unwrap_or_default()
+    }
+
+    fn list_text(path: &Path) -> Option<Vec<String>> {
         let path = c_path(path).ok()?;
         // SAFETY: the path ends in a zero byte.
         let list =
@@ -569,15 +592,18 @@ mod system {
                 .ok()?;
         // SAFETY: the text ends in a zero byte and lives while `text` does.
         let text = unsafe { CStr::from_ptr(text.0.as_ptr().cast()) }.to_string_lossy();
-        // After the heading line, an entry a line: its owner's ID, name,
-        // number, whether it allows or denies, and what.
-        let entries: Vec<String> = text
-            .lines()
-            .skip(1)
-            .map(|line| line.split(':').skip(2).collect::<Vec<_>>().join(":"))
-            .filter(|entry| !entry.is_empty())
-            .collect();
-        (!entries.is_empty()).then(|| entries.join(", "))
+        // After the heading line, an entry a line: its kind, the ID and
+        // name of whom it is for, a number, whether it allows or denies, and
+        // what, such as `group:ABCD…:everyone:12:deny:delete`.
+        Some(
+            text.lines()
+                .skip(1)
+                .filter_map(|line| match line.split(':').collect::<Vec<_>>()[..] {
+                    [_, _, name, _, "deny", what] => Some(format!("{name} deny {what}")),
+                    _ => None,
+                })
+                .collect(),
+        )
     }
 
     pub(super) struct Attributes;
@@ -687,8 +713,12 @@ mod system {
         Ok(())
     }
 
-    pub(super) fn list_text(_: &Path) -> Option<String> {
-        None
+    pub(super) fn clear_list(_: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn denials(_: &Path) -> Vec<String> {
+        Vec::new()
     }
 
     pub(super) fn fixed(_: &Path) -> io::Result<bool> {

@@ -308,10 +308,7 @@ async fn denied_starts(entry: &str, on_folder: bool) {
     let mut first = None;
     for _ in 0..3 {
         let said = install.fails().await;
-        assert!(
-            said.contains("does not let kkt replace the file"),
-            "{entry}: {said}"
-        );
+        assert!(said.contains("could not replace"), "{entry}: {said}");
         assert!(said.contains("the database was not changed"), "{said}");
         assert!(!said.contains("backed up the database"), "{said}");
         assert!(!said.contains("the backup made before"), "{said}");
@@ -385,8 +382,9 @@ async fn starts_that_fail_after_one_was_killed_keep_one_backup() {
     let install = Install::new("killed-then-failed");
     install.break_it();
     install.add_messages(3_000, 200);
-    let staging = install.db.with_file_name("kkt.db.staging");
-    install.killed_when(|| staging.exists()).await;
+    // The copy, which only the upgrade makes, after the backup.
+    let copy = install.db.with_file_name("kkt.db.staging").join("main.db");
+    install.killed_when(|| copy.exists()).await;
     let held = |name: &String| {
         let database = install.folder().join(name).join("kashkeshet.db");
         std::fs::read(database).expect("the backup")
@@ -400,6 +398,42 @@ async fn starts_that_fail_after_one_was_killed_keep_one_backup() {
         assert_eq!(left.len(), 1, "{left:?}");
         assert_eq!(install.marked(), left);
         assert!(held(&left[0]) == before, "it holds something else");
+    }
+}
+
+/// A start killed while it checks that the database could be replaced has
+/// made no backup, and leaves only the staging folder's name: a file there,
+/// or the folder with the check's two files. The next start clears it
+/// away, and when its own upgrade then fails, no backup is left and the
+/// database is as it was.
+#[tokio::test]
+async fn a_start_killed_during_its_check_leaves_nothing_the_next_one_keeps() {
+    for folder in [false, true] {
+        let install = Install::new(if folder {
+            "killed-check-folder"
+        } else {
+            "killed-check-file"
+        });
+        install.break_it();
+        let staging = install.db.with_file_name("kkt.db.staging");
+        if folder {
+            std::fs::create_dir(&staging).expect("a staging folder");
+            for name in ["replace-check", "replace-check-new"] {
+                std::fs::write(staging.join(name), "").expect("a check file");
+            }
+        } else {
+            std::fs::write(&staging, "").expect("a file at the staging name");
+        }
+        let before = std::fs::read(&install.db).expect("the database");
+
+        install.fails().await;
+
+        assert!(!staging.exists(), "the check's leftovers are still there");
+        assert!(install.names(|_| true).is_empty(), "a backup was left");
+        assert!(
+            std::fs::read(&install.db).expect("the database") == before,
+            "it changed"
+        );
     }
 }
 
@@ -436,8 +470,9 @@ async fn starts_killed_while_they_back_up_leave_at_most_one_partial_copy() {
 async fn a_killed_starts_backup_that_differs_is_kept_after_a_restore() {
     let install = Install::new("restored");
     install.add_messages(3_000, 200);
-    let staging = install.db.with_file_name("kkt.db.staging");
-    install.killed_when(|| staging.exists()).await;
+    // The copy, which only the upgrade makes, after the backup.
+    let copy = install.db.with_file_name("kkt.db.staging").join("main.db");
+    install.killed_when(|| copy.exists()).await;
     let killed = install.marked();
     copy_fixture(&install.db);
     let older = install.earlier("kkt-20200101T000000.000Z-v1.1.0");

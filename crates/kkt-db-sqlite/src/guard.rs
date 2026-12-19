@@ -153,6 +153,17 @@ fn pause() {
     std::thread::sleep(BETWEEN_TRIES);
 }
 
+/// Why the guard file at `path` could not be had. Permission refused for
+/// one that is not there means its folder refuses new files.
+fn locking_failed(path: &Path, source: io::Error) -> StepError {
+    match path.try_exists() {
+        Ok(false) if source.kind() == ErrorKind::PermissionDenied => {
+            StepError::making(path, source)
+        }
+        _ => StepError::file("lock", path, source),
+    }
+}
+
 impl Guard {
     /// The guard exclusive, or `None` if it is still held after the wait.
     /// `db` is a [`real_path`].
@@ -174,7 +185,7 @@ impl Guard {
             true,
             locking.exclusive,
         )
-        .map_err(|source| StepError::file("lock", &path, source))
+        .map_err(|source| locking_failed(&path, source))
     }
 
     /// The guard shared, for an open of the database at `path`, once no
@@ -214,7 +225,7 @@ impl Guard {
                     // Not to be made, or its folder is missing, which
                     // SQLite says when it opens the database.
                     Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-                    Err(e) => return Err(GuardError::Guard(StepError::file("lock", &path, e))),
+                    Err(e) => return Err(GuardError::Guard(locking_failed(&path, e))),
                 }
             }
             pause();

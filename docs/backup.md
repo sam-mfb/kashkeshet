@@ -72,9 +72,11 @@ macOS before retrying. On Linux and macOS, kkt also copies other extended
 attributes and warns about any it could not keep.
 
 The upgraded file must take the original's place, so kkt refuses an
-upgrade it could not finish before it makes a backup or a copy. It makes
-two small files beside the database, gives one the database's ACL, and
-renames the other over it, as the upgrade will. It refuses where the
+upgrade it could not finish before it makes a backup or a copy. Using only
+the name of its staging folder (`<database>.staging`), it makes a file
+beside the database and removes it, then makes the staging folder and, in
+it, gives one file the database's ACL and renames another over it, as the
+upgrade will. It refuses where the
 database's ACL denies deleting it (`everyone deny delete`, say, on macOS),
 where its directory's ACL denies adding or deleting files
 (`everyone deny add_file` or `delete_child`), or where the file or its
@@ -83,9 +85,10 @@ directory is marked immutable or append-only (`chflags` on macOS,
 flag, let kkt upgrade, then put it back.
 
 kkt can always remove the files an upgrade makes, whatever ACL they were
-given or their directory has. If one cannot be removed even so, every start
-stops, and its error names the file, the directory's ACL, and how to
-remove it.
+given or their directory has, and it touches nothing beside the database
+but the staging folder's name. If something there cannot be removed even
+so, every start stops, and its error names it, the ACL entry that denies
+it where there is one, and how to remove it.
 
 Allow free space for both the backup and the staged upgrade. The server
 warns if available space on the database disk is below about 2.4 times the

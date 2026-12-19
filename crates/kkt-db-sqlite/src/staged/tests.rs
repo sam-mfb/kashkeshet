@@ -261,10 +261,18 @@ fn a_folder_that_takes_no_files_leaves_the_original() {
 #[test]
 fn a_copy_that_cannot_be_removed_is_removed_by_the_next_open() {
     let db = Database::new("not-cleared");
-    let access = |mode| {
+    let copy = staging_path(&db.path).join("main.db");
+    // What kkt does not undo: on macOS, where an entry of its own lets it
+    // remove a file whatever the folder says, a flag on the copy.
+    #[cfg(target_os = "macos")]
+    let mut fixed = None;
+    #[cfg(target_os = "macos")]
+    let mut keep = || fixed = Some(lists::fix(&copy).expect("mark the copy immutable"));
+    #[cfg(not(target_os = "macos"))]
+    let keep = || {
         std::fs::set_permissions(
             staging_path(&db.path),
-            std::fs::Permissions::from_mode(mode),
+            std::fs::Permissions::from_mode(0o500),
         )
         .expect("set mode")
     };
@@ -275,7 +283,7 @@ fn a_copy_that_cannot_be_removed_is_removed_by_the_next_open() {
         |copy| move_notes(copy, false, || {}),
         &mut |p| {
             if p == Point::Synced {
-                access(0o500);
+                keep();
                 return Err(injected());
             }
             Ok(())
@@ -288,7 +296,15 @@ fn a_copy_that_cannot_be_removed_is_removed_by_the_next_open() {
         matches!(err, UpgradeError::NotCleared { step, .. } if step == sync),
         "{err}"
     );
-    access(0o700);
+    assert!(copy.exists());
+    #[cfg(target_os = "macos")]
+    drop(fixed);
+    #[cfg(not(target_os = "macos"))]
+    std::fs::set_permissions(
+        staging_path(&db.path),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .expect("set mode");
     db.recover_by_opening();
     db.assert_whole_and_old();
 }
@@ -508,6 +524,71 @@ fn a_staging_folder_that_cannot_be_removed_is_named_with_what_to_do() {
     }
 }
 
+/// The check makes and removes only what has the staging folder's name, so
+/// a start killed during it leaves a file or folder that every open clears
+/// away; other files beside the database are never touched.
+#[test]
+fn the_check_uses_only_the_staging_name() {
+    let db = Database::new("check-names");
+    let others: Vec<_> = [".replace-check", ".replace-check-new", ".other"]
+        .iter()
+        .map(|suffix| db.file(suffix))
+        .collect();
+    for other in &others {
+        std::fs::write(other, "not kkt's").expect("a file");
+    }
+    std::fs::create_dir(db.file(".check")).expect("a folder");
+
+    // As a start killed during the check leaves it.
+    std::fs::write(staging_path(&db.path), "").expect("a file at the staging name");
+    drop(db.place().open(&sets()).expect("open, and clear it away"));
+    assert!(!staging_path(&db.path).exists());
+
+    upgrade(&db.path).expect("upgrade");
+    db.assert_upgraded();
+    for other in &others {
+        assert_eq!(std::fs::read(other).expect("still there"), b"not kkt's");
+    }
+    assert!(db.file(".check").is_dir());
+}
+
+/// A database whose name is as long as the system allows, less the longest
+/// suffix SQLite or kkt puts beside it, upgrades.
+#[test]
+fn a_database_with_a_long_name_upgrades() {
+    let mut db = Database::new("long-name");
+    // 255 bytes a name, less "-journal".
+    db.rename_to(&"k".repeat(247));
+    upgrade(&db.path).expect("upgrade");
+    db.assert_upgraded();
+}
+
+/// A check made before an upgrade holds for that upgrade alone: a second
+/// one on the same lock checks again.
+#[test]
+fn each_upgrade_on_a_lock_is_checked_again() {
+    let db = Database::new("checked-once");
+    let place = db.place();
+    let lock = place.lock_for_upgrade().expect("lock");
+    lock.check().expect("check");
+    lock.upgrade(|_| Ok(())).expect("upgrade");
+
+    let folder = db.path.parent().expect("folder").to_path_buf();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).expect("set mode");
+    let refused = lock.upgrade(|_| Ok(()));
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).expect("set mode");
+    assert!(
+        matches!(
+            refused,
+            Err(UpgradeError::NotChanged {
+                step: UpgradeStep::Check,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
 /// Its attributes that decide nothing about access, such as a label, go
 /// with it: on Linux and on macOS.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -576,12 +657,14 @@ fn a_list_that_denies_replacing_the_database_is_refused_before_anything_is_made(
                 &refused,
                 UpgradeError::NotChanged {
                     step: UpgradeStep::Check,
-                    source: StepError::NotReplaceable { .. },
+                    source: StepError::NotReplaceable(_),
                 }
             ),
             "{refused}"
         );
-        assert!(refused.to_string().contains("chmod -a"), "{refused}");
+        let said = refused.to_string();
+        assert!(said.contains("\"everyone deny delete\""), "{said}");
+        assert!(said.contains("chmod -a"), "{said}");
         assert_eq!(lists::of(&db.path), listed);
     }
 
@@ -605,6 +688,8 @@ fn a_folder_that_denies_replacing_the_database_is_refused_before_anything_is_mad
             if listed && !lists_kept(lists::give(&db.path)) {
                 return;
             }
+            // As any database opened before has; one with none is below.
+            std::fs::write(guard_path(&db.path), "").expect("a guard file");
             let folder = db.path.parent().expect("folder").to_path_buf();
             let denied = match lists::deny(entry, &folder) {
                 Ok(denied) => denied,
@@ -621,10 +706,14 @@ fn a_folder_that_denies_replacing_the_database_is_refused_before_anything_is_mad
                         &refused,
                         UpgradeError::NotChanged {
                             step: UpgradeStep::Check,
-                            source: StepError::NotReplaceable { .. } | StepError::File { .. },
+                            source: StepError::NotReplaceable(_),
                         }
                     ),
                     "{entry}, listed {listed}: {refused}"
+                );
+                assert!(
+                    refused.to_string().contains(&format!("\"{entry}\"")),
+                    "{refused}"
                 );
             }
             drop(denied);
@@ -632,6 +721,37 @@ fn a_folder_that_denies_replacing_the_database_is_refused_before_anything_is_mad
             db.assert_upgraded();
         }
     }
+}
+
+/// A database never opened has no guard file, and a folder that takes no
+/// new file refuses that first, which the refusal says.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_that_takes_no_files_is_named_when_the_guard_cannot_be_made() {
+    let db = Database::new("folder-no-guard");
+    let folder = db.path.parent().expect("folder").to_path_buf();
+    let _denied = match lists::deny("everyone deny add_file", &folder) {
+        Ok(denied) => denied,
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            lists::skip("access lists (ACLs)", &e);
+            return;
+        }
+        Err(e) => panic!("give the folder an entry: {e}"),
+    };
+    let refused = refused_without_work(&db);
+    assert!(
+        matches!(
+            &refused,
+            UpgradeError::NotStarted(StepError::FolderRefused(_))
+        ),
+        "{refused}"
+    );
+    let said = refused.to_string();
+    assert!(
+        said.contains("must be able to make and remove files in"),
+        "{said}"
+    );
+    assert!(said.contains("\"everyone deny add_file\""), "{said}");
 }
 
 /// A file marked immutable cannot be replaced either, nor can a file in a
