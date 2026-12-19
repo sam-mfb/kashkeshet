@@ -93,6 +93,64 @@ fn a_list_that_cannot_be_read_set_or_found_again_is_refused() {
     ));
 }
 
+/// Attributes that fail on cue: the original has `a`, `b` and `kept`, and
+/// the copy takes none of `b`, or none is listed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Refusing {
+    original: File,
+    unlisted: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl super::Attributes for Refusing {
+    fn names(&self, _: &File) -> io::Result<Vec<std::ffi::CString>> {
+        if self.unlisted {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(vec![c"a".to_owned(), c"b".to_owned(), c"kept".to_owned()])
+    }
+    fn get(&self, file: &File, _: &std::ffi::CStr) -> io::Result<Option<Vec<u8>>> {
+        let is_original = file.metadata()?.ino() == self.original.metadata()?.ino();
+        Ok(is_original.then(|| b"value".to_vec()))
+    }
+    fn set(&self, _: &File, name: &std::ffi::CStr, _: &[u8]) -> io::Result<()> {
+        if name == c"b" {
+            Err(ErrorKind::PermissionDenied.into())
+        } else {
+            Ok(())
+        }
+    }
+    fn kept_apart(&self, name: &std::ffi::CStr) -> bool {
+        name == c"kept"
+    }
+}
+
+/// Each attribute that cannot be copied is returned, by name, and the
+/// others are copied; one copied apart is left alone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn each_attribute_not_copied_is_returned() {
+    use super::{AttributeNotKept, copy_attributes_with};
+    let dir = kkt_scratch::Dir::new("access-attributes-refused");
+    let open = |name: &str| File::create(dir.join(name)).expect("a file");
+    let (original, copy) = (open("original"), open("copy"));
+    let refusing = |unlisted| Refusing {
+        original: original.try_clone().expect("the same file"),
+        unlisted,
+    };
+
+    let not_kept = copy_attributes_with(&refusing(false), &original, &copy);
+    assert!(
+        matches!(&not_kept[..], [AttributeNotKept::One { name, .. }] if name == "b"),
+        "{not_kept:?}"
+    );
+    let not_kept = copy_attributes_with(&refusing(true), &original, &copy);
+    assert!(
+        matches!(&not_kept[..], [AttributeNotKept::Unlisted(_)]),
+        "{not_kept:?}"
+    );
+}
+
 /// An attribute that decides nothing about access stops nothing.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]

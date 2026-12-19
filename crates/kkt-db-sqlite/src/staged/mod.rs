@@ -25,9 +25,10 @@
 //!    the moment the upgrade is made.
 //! 7. Remove the folder.
 //!
-//! Every file in the folder is this process's own, and before the folder is
-//! removed each loses any access list it was given, so that no list copied
-//! from the original can keep the folder there.
+//! Every file in the folder, and the folder, is this process's own. Before
+//! each is removed it is given a list that lets its owner delete it, so
+//! that neither a list copied from the original nor the database folder's
+//! own list can keep the folder there.
 //!
 //! SQLite applies whatever log sits beside a main file. Step 2 is what
 //! makes that safe here: no log of the old file can end up beside the new
@@ -54,13 +55,15 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The copy's name in the staging folder.
 const COPY: &str = "main.db";
-/// The files [`check`] tries the original's access list on.
-const TRIED: &str = "replace-check";
-const TRIED_OVER: &str = "replace-check-new";
+/// What [`check`] makes beside the database: a file given its access list,
+/// and another renamed over it.
+const CHECK: &str = ".replace-check";
+const CHECK_OVER: &str = ".replace-check-new";
 /// The files SQLite keeps beside a main file, by suffix.
 const SIDECARS: [&str; 3] = [WAL, JOURNAL, SHM];
 const WAL: &str = "-wal";
@@ -128,9 +131,10 @@ pub enum StepError {
         .0.display()
     )]
     Fixed(PathBuf),
-    /// The database's access list does not let this process replace it.
+    /// The database's access list, or its folder's, does not let this
+    /// process replace it.
     #[error(
-        "the access list (ACL) of {} does not let kkt replace the file, which an upgrade must do: {source}; remove the entry that denies it (ls -le shows the entries, and chmod -a removes one), upgrade, then add the entry again",
+        "the access list (ACL) of {} or of its folder does not let kkt replace the file, which an upgrade must do: {source}; look at both with ls -led, remove the entry that denies it with chmod -a, upgrade, then add the entry again",
         path.display()
     )]
     NotReplaceable {
@@ -138,6 +142,10 @@ pub enum StepError {
         #[source]
         source: io::Error,
     },
+    /// A file or folder this process made cannot be removed, and each open
+    /// stops until it is.
+    #[error(transparent)]
+    Stuck(Box<Stuck>),
     /// The copy would be open to others than the database at `path` is.
     #[error(
         "could not give the new file the same access as {}: {source}; look at that file's owner, permissions and access list (getfacl, or ls -le on macOS), and remove what cannot be copied, then upgrade again",
@@ -148,6 +156,31 @@ pub enum StepError {
         #[source]
         source: AccessError,
     },
+}
+
+/// What could not be removed, and what may stop it.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "could not remove {}, which an upgrade made: {source}; {}; with kkt stopped, remove the entry that denies deleting it (chmod -a), or remove {} by hand",
+    path.display(), folder_rules(folder, rules.as_deref()), path.display()
+)]
+pub struct Stuck {
+    pub path: PathBuf,
+    pub folder: PathBuf,
+    /// The folder's access list, if it has one.
+    pub rules: Option<String>,
+    #[source]
+    pub source: io::Error,
+}
+
+fn folder_rules(folder: &Path, rules: Option<&str>) -> String {
+    match rules {
+        Some(rules) => format!("the access list (ACL) of {} is: {rules}", folder.display()),
+        None => format!(
+            "look at the permissions and access list (ACL) of {} (ls -led)",
+            folder.display()
+        ),
+    }
 }
 
 /// An extended attribute of the database, such as a label, that the
@@ -206,7 +239,7 @@ pub enum UpgradeError {
     /// An earlier upgrade was interrupted, and its folder could not be
     /// removed.
     #[error(
-        "an earlier upgrade was interrupted, and finishing it failed: {0}; the next start tries again"
+        "an earlier upgrade was interrupted, and finishing it failed: {0}; each start tries this first, and stops until it succeeds"
     )]
     Unfinished(#[source] StepError),
     /// The original holds what it held.
@@ -219,7 +252,7 @@ pub enum UpgradeError {
     /// The original holds what it held, but the folder with the unfinished
     /// copy is still there; the next open removes it.
     #[error(
-        "the upgrade failed while {step}: {source}; the database was not changed, but removing the unfinished copy failed too: {left}; the next start removes it"
+        "the upgrade failed while {step}: {source}; the database was not changed, but removing what it made failed too: {left}; each start tries this first, and stops until it succeeds"
     )]
     NotCleared {
         step: UpgradeStep,
@@ -232,6 +265,16 @@ pub enum UpgradeError {
         "the database was upgraded, but finishing the upgrade failed: {0}; the next start finishes it"
     )]
     Upgraded(#[source] StepError),
+    /// As [`UpgradeError::Upgraded`], and the new file lacks extended
+    /// attributes the old one had ([`UpgradeError::not_kept`]).
+    #[error(
+        "the database was upgraded, but finishing the upgrade failed: {source}; the next start finishes it"
+    )]
+    UpgradedWithout {
+        #[source]
+        source: StepError,
+        not_kept: Vec<AttributeNotKept>,
+    },
 }
 
 impl UpgradeError {
@@ -244,7 +287,18 @@ impl UpgradeError {
             | UpgradeError::NotStarted(_)
             | UpgradeError::NotChanged { .. }
             | UpgradeError::NotCleared { .. } => true,
-            UpgradeError::Unfinished(_) | UpgradeError::Upgraded(_) => false,
+            UpgradeError::Unfinished(_)
+            | UpgradeError::Upgraded(_)
+            | UpgradeError::UpgradedWithout { .. } => false,
+        }
+    }
+
+    /// The extended attributes of the old file that the new one, in place,
+    /// does not have, for the caller to report as it would after a success.
+    pub fn not_kept(&self) -> &[AttributeNotKept] {
+        match self {
+            UpgradeError::UpgradedWithout { not_kept, .. } => not_kept,
+            _ => &[],
         }
     }
 }
@@ -329,31 +383,67 @@ fn remove_staging(db: &Path) -> Result<(), StepError> {
     else {
         return Ok(());
     };
-    // A list that could not be cleared matters only if the folder then
-    // cannot be removed, and is then why.
-    let mut uncleared = None;
     for entry in entries {
         let path = entry
             .map_err(|e| StepError::file("read", &staging, e))?
             .path();
-        if let Err(e) = access::let_owner_remove(&path) {
-            uncleared.get_or_insert(StepError::file("clear the access list (ACL) of", &path, e));
-        }
+        remove_own(&path, &staging, remove_file)?;
     }
-    if let Err(e) = if_present(std::fs::remove_dir_all(&staging)) {
-        return Err(uncleared.unwrap_or_else(|| StepError::file("remove", &staging, e)));
-    }
+    remove_own(&staging, folder(db), remove_dir)?;
     sync_folder(folder(db))
+}
+
+/// Removes `path`, a file or folder this process made in `folder`, with
+/// `remove`, once nothing on it can stop that. Missing is fine.
+fn remove_own(
+    path: &Path,
+    folder: &Path,
+    remove: fn(&Path) -> io::Result<()>,
+) -> Result<(), StepError> {
+    // The removal says why, if this failing stops it.
+    let allowed = access::let_owner_remove(path);
+    if_present(remove(path)).map(drop).map_err(|source| {
+        let source = match allowed {
+            Err(e) if source.kind() == ErrorKind::PermissionDenied => e,
+            _ => source,
+        };
+        StepError::Stuck(Box::new(Stuck {
+            path: path.to_path_buf(),
+            folder: folder.to_path_buf(),
+            rules: access::list_text(folder),
+            source,
+        }))
+    })
+}
+
+fn remove_file(path: &Path) -> io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+fn remove_dir(path: &Path) -> io::Result<()> {
+    std::fs::remove_dir(path)
+}
+
+/// Removes what [`check`] makes beside `db`.
+fn remove_checks(db: &Path) -> Result<(), StepError> {
+    for suffix in [CHECK_OVER, CHECK] {
+        remove_own(&beside(db, suffix), folder(db), remove_file)?;
+    }
+    Ok(())
 }
 
 /// Refuses, before anything is made, an upgrade whose new file could not
 /// take the place of the database `locked` holds: one marked so that
-/// nobody may replace it or change its folder, or one whose access list
-/// denies it. The list is tried on two files of this process's own in the
-/// staging folder, which is then removed. Nothing in this process may hold
-/// SQLite's locks on the database, since it is opened and closed.
+/// nobody may replace it or change its folder, or one whose access list,
+/// or its folder's, denies it. A file with the database's list is made
+/// beside it, and another renamed over it, as the upgrade adds its copy to
+/// the folder in the database's place; then both go. Once it has
+/// passed, the upgrade does not check again. Nothing in this process may
+/// hold SQLite's locks on the database, since it is opened and closed.
 pub(crate) fn check(locked: &Locked) -> Result<(), UpgradeError> {
-    check_replaceable(&locked.db)
+    check_replaceable(&locked.db)?;
+    locked.checked.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 fn check_replaceable(db: &Path) -> Result<(), UpgradeError> {
@@ -369,17 +459,9 @@ fn check_replaceable(db: &Path) -> Result<(), UpgradeError> {
         }
     }
     let original = File::open(db).map_err(|e| refused(StepError::file("open", db, e)))?;
-    let listed = access::has_list(&original).map_err(|source| {
-        refused(StepError::Access {
-            path: db.to_path_buf(),
-            source,
-        })
-    })?;
-    if !listed {
-        return Ok(());
-    }
     let tried = try_replacing(db, &original);
-    match (tried, remove_staging(db)) {
+    let cleared = remove_checks(db);
+    match (tried, cleared) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(source), Ok(())) | (Ok(()), Err(source)) => Err(refused(source)),
         (Err(source), Err(left)) => Err(UpgradeError::NotCleared {
@@ -390,19 +472,21 @@ fn check_replaceable(db: &Path) -> Result<(), UpgradeError> {
     }
 }
 
-/// Gives a new file the original's access list and renames another over
-/// it, as the upgrade renames its copy over the original.
 fn try_replacing(db: &Path, original: &File) -> Result<(), StepError> {
-    let staging = make_staging(db)?;
-    let (tried, over) = (staging.join(TRIED), staging.join(TRIED_OVER));
-    let listed = new_private_file(&tried)?;
-    access::give_list(original, &listed).map_err(|source| StepError::Access {
+    let (target, over) = (beside(db, CHECK), beside(db, CHECK_OVER));
+    let listed = new_private_file(&target)?;
+    if access::has_list(original).map_err(|source| StepError::Access {
         path: db.to_path_buf(),
         source,
-    })?;
+    })? {
+        access::give_list(original, &listed).map_err(|source| StepError::Access {
+            path: db.to_path_buf(),
+            source,
+        })?;
+    }
     drop(listed);
     drop(new_private_file(&over)?);
-    std::fs::rename(&over, &tried).map_err(|source| match source.kind() {
+    std::fs::rename(&over, &target).map_err(|source| match source.kind() {
         ErrorKind::PermissionDenied => StepError::NotReplaceable {
             path: db.to_path_buf(),
             source,
@@ -414,6 +498,7 @@ fn try_replacing(db: &Path, original: &File) -> Result<(), StepError> {
 /// Clears away an upgrade of `db` that was left unfinished, if there is one.
 /// The caller holds the guard exclusive.
 pub(crate) fn recover(db: &Path) -> Result<(), StepError> {
+    remove_checks(db)?;
     if unfinished(db)? {
         remove_staging(db)?;
     }
@@ -511,6 +596,8 @@ fn sqlite_failed(e: rusqlite::Error) -> StepError {
 /// unfinished upgrade beside it.
 pub(crate) struct Locked {
     db: PathBuf,
+    /// Whether [`check`] has passed.
+    checked: AtomicBool,
     _guard: Guard,
 }
 
@@ -527,7 +614,11 @@ pub(crate) fn lock(path: &Path, locking: Locking) -> Result<Locked, UpgradeError
         return Err(UpgradeError::GuardHeld);
     };
     recover(&db).map_err(UpgradeError::Unfinished)?;
-    Ok(Locked { db, _guard: guard })
+    Ok(Locked {
+        db,
+        checked: AtomicBool::new(false),
+        _guard: guard,
+    })
 }
 
 /// Steps 2 to 7: upgrades the database with `work`, which is given the path
@@ -548,7 +639,9 @@ fn upgrade_at(
     at: At,
 ) -> Result<Vec<AttributeNotKept>, UpgradeError> {
     let db = &locked.db;
-    check_replaceable(db)?;
+    if !locked.checked.load(Ordering::Relaxed) {
+        check(locked)?;
+    }
     let original = settle(db, at)?;
 
     let published = stage(db, &original, work, at).and_then(|copy| {
@@ -566,12 +659,24 @@ fn upgrade_at(
             });
         }
     };
-    at(Point::Renamed)
+    let finished = at(Point::Renamed)
         .and_then(|()| sync_folder(folder(db)))
         .and_then(|()| at(Point::Published))
-        .and_then(|()| remove_staging(db))
-        .map(|()| not_kept)
-        .map_err(UpgradeError::Upgraded)
+        .and_then(|()| remove_staging(db));
+    after_publishing(finished, not_kept)
+}
+
+/// The upgrade's answer once the copy has taken the original's place: what
+/// the new file lacks is said whether or not the rest succeeded.
+fn after_publishing(
+    finished: Result<(), StepError>,
+    not_kept: Vec<AttributeNotKept>,
+) -> Result<Vec<AttributeNotKept>, UpgradeError> {
+    match finished {
+        Ok(()) => Ok(not_kept),
+        Err(source) if not_kept.is_empty() => Err(UpgradeError::Upgraded(source)),
+        Err(source) => Err(UpgradeError::UpgradedWithout { source, not_kept }),
+    }
 }
 
 /// Steps 3 to 5. Returns the upgraded copy, open and locked, and the

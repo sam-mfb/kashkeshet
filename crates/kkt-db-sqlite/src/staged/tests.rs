@@ -8,7 +8,10 @@ mod fixtures;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) mod lists;
 
-use super::{Point, SETTLE_TRIES, StepError, UpgradeError, UpgradeStep, staging_path};
+use super::{
+    AttributeNotKept, Point, SETTLE_TRIES, StepError, UpgradeError, UpgradeStep, after_publishing,
+    staging_path,
+};
 use crate::guard::{Guard, Locking, guard_path};
 use crate::{SqlitePlace, copy_database};
 use fixtures::{
@@ -244,16 +247,13 @@ fn a_folder_that_takes_no_files_leaves_the_original() {
         let err = upgrade(&db.path).expect_err("no file can be made or removed");
         access(0o700);
 
-        if log {
-            assert!(matches!(err, UpgradeError::NotStarted(_)), "{err}");
-        } else {
-            let copy = UpgradeStep::Copy;
-            assert!(
-                matches!(err, UpgradeError::NotChanged { step, .. } if step == copy),
-                "{err}"
-            );
-            assert!(db.main() == before, "the original changed");
-        }
+        // The check makes the first files there, with or without a log.
+        let check = UpgradeStep::Check;
+        assert!(
+            matches!(err, UpgradeError::NotChanged { step, .. } if step == check),
+            "{err}"
+        );
+        assert!(db.main() == before, "the original changed");
         db.assert_old();
     }
 }
@@ -455,6 +455,59 @@ fn the_new_file_inherits_no_access_list_the_old_one_did_not_have() {
     db.assert_upgraded();
 }
 
+/// Once the copy is in place, what it lacks is said even if finishing the
+/// upgrade then fails.
+#[test]
+fn what_the_new_file_lacks_is_said_though_the_upgrade_does_not_finish() {
+    let lacking = || {
+        vec![AttributeNotKept::One {
+            name: "user.label".into(),
+            source: ErrorKind::PermissionDenied.into(),
+        }]
+    };
+    let failed = after_publishing(Err(injected()), lacking()).expect_err("failed");
+    assert!(!failed.unchanged());
+    assert!(
+        matches!(failed.not_kept(), [AttributeNotKept::One { name, .. }] if name == "user.label"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        after_publishing(Ok(()), lacking()).expect("finished").len(),
+        1
+    );
+    let failed = after_publishing(Err(injected()), Vec::new()).expect_err("failed");
+    assert!(matches!(failed, UpgradeError::Upgraded(_)), "{failed}");
+}
+
+/// A folder kkt made that it cannot remove stops every open, which says
+/// what to do, not that the next open will manage.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_staging_folder_that_cannot_be_removed_is_named_with_what_to_do() {
+    let db = Database::new("stuck");
+    let folder = db.path.parent().expect("folder").to_path_buf();
+    std::fs::write(guard_path(&db.path), "").expect("a guard file");
+    std::fs::create_dir(staging_path(&db.path)).expect("a staging folder");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).expect("set mode");
+    let opened = db.place().open(&sets());
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).expect("set mode");
+    // Root may remove anything.
+    if let Err(e) = opened {
+        let said = e.to_string();
+        let staging = staging_path(&db.path).display().to_string();
+        assert!(
+            said.contains(&format!("could not remove {staging}")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("remove {staging} by hand")),
+            "{said}"
+        );
+        assert!(said.contains("ls -led"), "{said}");
+        assert!(!said.contains("tries again"), "{said}");
+    }
+}
+
 /// Its attributes that decide nothing about access, such as a label, go
 /// with it: on Linux and on macOS.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -537,6 +590,50 @@ fn a_list_that_denies_replacing_the_database_is_refused_before_anything_is_made(
     db.assert_upgraded();
 }
 
+/// The upgraded copy is added to the database's folder in the database's
+/// place, so a folder whose list denies either is refused first, whether
+/// or not the database has a list of its own, and nothing is left there.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_that_denies_replacing_the_database_is_refused_before_anything_is_made() {
+    for (entry, name) in [
+        ("everyone deny delete_child", "folder-no-delete"),
+        ("everyone deny add_file", "folder-no-add"),
+    ] {
+        for listed in [false, true] {
+            let db = Database::new(&format!("{name}-{listed}"));
+            if listed && !lists_kept(lists::give(&db.path)) {
+                return;
+            }
+            let folder = db.path.parent().expect("folder").to_path_buf();
+            let denied = match lists::deny(entry, &folder) {
+                Ok(denied) => denied,
+                Err(e) if e.kind() == ErrorKind::Unsupported => {
+                    lists::skip("access lists (ACLs)", &e);
+                    return;
+                }
+                Err(e) => panic!("give the folder {entry}: {e}"),
+            };
+            for _ in 0..2 {
+                let refused = refused_without_work(&db);
+                assert!(
+                    matches!(
+                        &refused,
+                        UpgradeError::NotChanged {
+                            step: UpgradeStep::Check,
+                            source: StepError::NotReplaceable { .. } | StepError::File { .. },
+                        }
+                    ),
+                    "{entry}, listed {listed}: {refused}"
+                );
+            }
+            drop(denied);
+            upgrade(&db.path).expect("upgrade");
+            db.assert_upgraded();
+        }
+    }
+}
+
 /// A file marked immutable cannot be replaced either, nor can a file in a
 /// folder so marked.
 #[cfg(target_os = "macos")]
@@ -597,6 +694,14 @@ fn kkt_removes_its_own_files_whatever_list_they_have() {
     std::fs::create_dir(&staging).expect("a staging folder");
     std::fs::write(&copy, "a copy").expect("a copy");
     let _left = lists::deny_delete(&copy).expect("deny deleting it");
+    db.place().open(&sets()).expect("open, and clear it away");
+    assert!(!staging.exists());
+
+    // And when the database's folder denies removing what is in it.
+    let folder = db.path.parent().expect("folder").to_path_buf();
+    let _folder = lists::deny("everyone deny delete_child", &folder).expect("a folder entry");
+    std::fs::create_dir(&staging).expect("a staging folder");
+    std::fs::write(&copy, "a copy").expect("a copy");
     db.place().open(&sets()).expect("open, and clear it away");
     assert!(!staging.exists());
 }

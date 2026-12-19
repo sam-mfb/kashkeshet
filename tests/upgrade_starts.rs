@@ -264,12 +264,30 @@ async fn a_failed_starts_log_says_its_backup_was_removed() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_list_that_denies_replacing_the_database_stops_each_start_before_its_backup() {
-    const ENTRY: &str = "everyone deny delete";
-    let install = Install::new("deny-delete");
+    for (entry, on_folder) in [
+        ("everyone deny delete", false),
+        ("everyone deny delete_child", true),
+    ] {
+        denied_starts(entry, on_folder).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn denied_starts(entry: &str, on_folder: bool) {
+    let install = Install::new(if on_folder {
+        "deny-delete-child"
+    } else {
+        "deny-delete"
+    });
+    let on = if on_folder {
+        install.home.canonicalize().expect("the folder")
+    } else {
+        install.db.clone()
+    };
     let chmod = |how: &str| {
         std::process::Command::new("/bin/chmod")
-            .args([how, ENTRY])
-            .arg(&install.db)
+            .args([how, entry])
+            .arg(&on)
             .output()
             .expect("run chmod")
     };
@@ -290,7 +308,10 @@ async fn a_list_that_denies_replacing_the_database_stops_each_start_before_its_b
     let mut first = None;
     for _ in 0..3 {
         let said = install.fails().await;
-        assert!(said.contains("does not let kkt replace the file"), "{said}");
+        assert!(
+            said.contains("does not let kkt replace the file"),
+            "{entry}: {said}"
+        );
         assert!(said.contains("the database was not changed"), "{said}");
         assert!(!said.contains("backed up the database"), "{said}");
         assert!(!said.contains("the backup made before"), "{said}");

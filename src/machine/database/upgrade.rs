@@ -229,7 +229,13 @@ async fn upgrade(
     );
     let not_kept = match locked.upgrade() {
         Ok(not_kept) => not_kept,
-        Err(source) => return Err(failed(own, pending, source, report).await),
+        Err(source) => {
+            // The new file is in place: what it lacks is said as after a success.
+            for attribute in source.not_kept() {
+                report.log(Level::Warn, format_args!("{attribute}"));
+            }
+            return Err(failed(own, pending, source, report).await);
+        }
     };
     for attribute in not_kept {
         report.log(Level::Warn, format_args!("{attribute}"));

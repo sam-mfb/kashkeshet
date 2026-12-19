@@ -139,24 +139,27 @@ mod macos {
         chmod("everyone allow read", file)
     }
 
-    const DENY_DELETE: &str = "everyone deny delete";
+    /// An entry on a file or folder, until this is dropped.
+    pub struct Denied(&'static str, PathBuf);
 
-    /// An entry that denies anyone deleting a file, until this is dropped.
-    pub struct Denied(PathBuf);
+    /// Gives `path` the entry, such as `everyone deny delete`.
+    pub fn deny(entry: &'static str, path: &Path) -> io::Result<Denied> {
+        chmod(entry, path)?;
+        Ok(Denied(entry, path.to_path_buf()))
+    }
 
     pub fn deny_delete(file: &Path) -> io::Result<Denied> {
-        chmod(DENY_DELETE, file)?;
-        Ok(Denied(file.to_path_buf()))
+        deny("everyone deny delete", file)
     }
 
     impl Drop for Denied {
         fn drop(&mut self) {
             // So that the test's folder can be removed; the file may be
             // gone already, which is fine.
-            if let Err(e) = change_list("-a", DENY_DELETE, &self.0)
-                && self.0.exists()
+            if let Err(e) = change_list("-a", self.0, &self.1)
+                && self.1.exists()
             {
-                eprintln!("could not take the entry off {}: {e}", self.0.display());
+                eprintln!("could not take the entry off {}: {e}", self.1.display());
             }
         }
     }

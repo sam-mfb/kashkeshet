@@ -67,11 +67,22 @@ pub(super) fn give_list(from: &File, to: &File) -> Result<(), AccessError> {
     system::Lists.copy(from, to).map_err(AccessError::SetList)
 }
 
-/// Takes away the access list of `path`, a file this process made in a
-/// folder of its own, so that nothing stops it removing the file. Neither
-/// opens it. Missing is fine.
+/// Gives `path`, a file or folder this process made, an access list that
+/// lets its owner delete it and says nothing else, in place of any it had.
+/// On macOS an entry on the file itself decides before any of its folder's,
+/// so neither a list kkt copied onto the file nor one on the folder can then
+/// keep it there, and an owner may always change a file's list. Elsewhere a
+/// list does not decide who may delete a file. It is not opened. Missing is
+/// fine.
 pub(super) fn let_owner_remove(path: &Path) -> io::Result<()> {
-    system::clear_list(path)
+    system::let_owner_remove(path)
+}
+
+/// The entries of the access list of `path`, as the system words them, to
+/// say what may stop a removal. `None` if it has none or they cannot be
+/// read.
+pub(super) fn list_text(path: &Path) -> Option<String> {
+    system::list_text(path)
 }
 
 /// Whether `path` is marked so that nobody may replace or remove it, or
@@ -151,20 +162,40 @@ fn same_owner_and_mode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 /// who may use it, and returns those it could not.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn copy_attributes(from: &File, to: &File) -> Vec<AttributeNotKept> {
+    copy_attributes_with(&system::Attributes, from, to)
+}
+
+/// The system's extended attributes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+trait Attributes {
+    fn names(&self, file: &File) -> io::Result<Vec<std::ffi::CString>>;
+    /// `None` where it has none of that name.
+    fn get(&self, file: &File, name: &std::ffi::CStr) -> io::Result<Option<Vec<u8>>>;
+    fn set(&self, file: &File, name: &std::ffi::CStr, value: &[u8]) -> io::Result<()>;
+    /// Copied with the list, or the system's own for each file.
+    fn kept_apart(&self, name: &std::ffi::CStr) -> bool;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_attributes_with(
+    attributes: &impl Attributes,
+    from: &File,
+    to: &File,
+) -> Vec<AttributeNotKept> {
     use std::ffi::CStr;
-    let copy = |name: &CStr| match system::get(from, name)? {
-        Some(value) if system::get(to, name)?.as_ref() != Some(&value) => {
-            system::set(to, name, &value)
+    let copy = |name: &CStr| match attributes.get(from, name)? {
+        Some(value) if attributes.get(to, name)?.as_ref() != Some(&value) => {
+            attributes.set(to, name, &value)
         }
         _ => Ok(()),
     };
-    let names = match system::names(from) {
+    let names = match attributes.names(from) {
         Ok(names) => names,
         Err(e) => return vec![AttributeNotKept::Unlisted(e)],
     };
     names
         .into_iter()
-        .filter(|name| !system::kept_apart(name))
+        .filter(|name| !attributes.kept_apart(name))
         .filter_map(|name| {
             copy(&name).err().map(|source| AttributeNotKept::One {
                 name: name.to_string_lossy().into_owned(),
@@ -286,9 +317,32 @@ mod system {
         }
     }
 
-    /// Only the folder decides who may remove a file.
-    pub(super) fn clear_list(_: &Path) -> io::Result<()> {
+    /// Only the folder decides who may remove a file. A disk shared by NFS
+    /// version 4 may have rules of its own, which this does not change.
+    pub(super) fn let_owner_remove(_: &Path) -> io::Result<()> {
         Ok(())
+    }
+
+    /// `getfacl` says them.
+    pub(super) fn list_text(_: &Path) -> Option<String> {
+        None
+    }
+
+    pub(super) struct Attributes;
+
+    impl super::Attributes for Attributes {
+        fn names(&self, file: &File) -> io::Result<Vec<CString>> {
+            names(file)
+        }
+        fn get(&self, file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
+            get(file, name)
+        }
+        fn set(&self, file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
+            set(file, name, value)
+        }
+        fn kept_apart(&self, name: &CStr) -> bool {
+            kept_apart(name)
+        }
     }
 
     pub(super) fn get(file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
@@ -369,6 +423,8 @@ mod system {
 
     /// From `<sys/acl.h>`.
     const ACL_TYPE_EXTENDED: c_int = 0x100;
+    const ACL_EXTENDED_ALLOW: c_int = 1;
+    const ACL_DELETE: c_int = 1 << 4;
 
     // SAFETY: these are `<sys/acl.h>`'s declarations, in the system library
     // every program on macOS is linked to.
@@ -378,6 +434,15 @@ mod system {
         fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
         fn acl_set_fd_np(fd: c_int, acl: *mut c_void, kind: c_int) -> c_int;
         fn acl_set_link_np(path: *const c_char, kind: c_int, acl: *mut c_void) -> c_int;
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
+        fn acl_create_entry(acl: *mut *mut c_void, entry: *mut *mut c_void) -> c_int;
+        fn acl_set_tag_type(entry: *mut c_void, tag: c_int) -> c_int;
+        fn acl_set_qualifier(entry: *mut c_void, qualifier: *const c_void) -> c_int;
+        fn acl_get_permset(entry: *mut c_void, permset: *mut *mut c_void) -> c_int;
+        fn acl_add_perm(permset: *mut c_void, perm: c_int) -> c_int;
+        fn acl_set_permset(entry: *mut c_void, permset: *mut c_void) -> c_int;
+        /// From `<membership.h>`; returns an error number, not -1.
+        fn mbr_uid_to_uuid(uid: libc::uid_t, uuid: *mut u8) -> c_int;
         fn acl_to_text(acl: *mut c_void, length: *mut isize) -> *mut c_char;
     }
 
@@ -446,16 +511,89 @@ mod system {
         succeeded(done)
     }
 
-    /// Not a symlink's target: the file this process made.
-    pub(super) fn clear_list(path: &Path) -> io::Result<()> {
-        let path = CString::new(path.as_os_str().as_bytes())?;
+    /// A list with one entry: this process's user may delete.
+    fn owner_may_delete() -> io::Result<Allocated> {
+        let mut uuid = [0_u8; 16];
+        // SAFETY: it writes 16 bytes, which `uuid` has.
+        let found = unsafe { mbr_uid_to_uuid(libc::geteuid(), uuid.as_mut_ptr()) };
+        if found != 0 {
+            return Err(io::Error::from_raw_os_error(found));
+        }
         // SAFETY: it takes a number and allocates a list with no entry.
-        let empty = Allocated::new(unsafe { acl_init(1) })?;
-        // SAFETY: the path ends in a zero byte, and `empty` is a list.
-        let done = unsafe { acl_set_link_np(path.as_ptr(), ACL_TYPE_EXTENDED, empty.0.as_ptr()) };
+        let mut list = Allocated::new(unsafe { acl_init(1) })?;
+        let mut raw = list.0.as_ptr();
+        let mut entry = std::ptr::null_mut();
+        // SAFETY: `raw` is a list, which the call may move, and `entry`
+        // receives an entry in it.
+        let made = unsafe { acl_create_entry(&raw mut raw, &raw mut entry) };
+        // The list as it now is, to be freed whatever comes next.
+        list.0 = NonNull::new(raw).ok_or_else(io::Error::last_os_error)?;
+        succeeded(made)?;
+        let mut permissions = std::ptr::null_mut();
+        // SAFETY: `entry` is in the list, `uuid` is the 16 bytes the
+        // qualifier of a user's entry is, and the set belongs to the entry.
+        unsafe {
+            succeeded(acl_set_tag_type(entry, ACL_EXTENDED_ALLOW))?;
+            succeeded(acl_set_qualifier(entry, uuid.as_ptr().cast()))?;
+            succeeded(acl_get_permset(entry, &raw mut permissions))?;
+            succeeded(acl_add_perm(permissions, ACL_DELETE))?;
+            succeeded(acl_set_permset(entry, permissions))?;
+        }
+        Ok(list)
+    }
+
+    fn c_path(path: &Path) -> io::Result<CString> {
+        Ok(CString::new(path.as_os_str().as_bytes())?)
+    }
+
+    /// Not a symlink's target: the file this process made.
+    pub(super) fn let_owner_remove(path: &Path) -> io::Result<()> {
+        let path = c_path(path)?;
+        let list = owner_may_delete()?;
+        // SAFETY: the path ends in a zero byte, and `list` is a list.
+        let done = unsafe { acl_set_link_np(path.as_ptr(), ACL_TYPE_EXTENDED, list.0.as_ptr()) };
         match succeeded(done) {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTSUP)) => Ok(()),
             done => done,
+        }
+    }
+
+    pub(super) fn list_text(path: &Path) -> Option<String> {
+        let path = c_path(path).ok()?;
+        // SAFETY: the path ends in a zero byte.
+        let list =
+            Allocated::new(unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) }).ok()?;
+        // SAFETY: `list` is a list, and a null length is allowed.
+        let text =
+            Allocated::new(unsafe { acl_to_text(list.0.as_ptr(), std::ptr::null_mut()) }.cast())
+                .ok()?;
+        // SAFETY: the text ends in a zero byte and lives while `text` does.
+        let text = unsafe { CStr::from_ptr(text.0.as_ptr().cast()) }.to_string_lossy();
+        // After the heading line, an entry a line: its owner's ID, name,
+        // number, whether it allows or denies, and what.
+        let entries: Vec<String> = text
+            .lines()
+            .skip(1)
+            .map(|line| line.split(':').skip(2).collect::<Vec<_>>().join(":"))
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        (!entries.is_empty()).then(|| entries.join(", "))
+    }
+
+    pub(super) struct Attributes;
+
+    impl super::Attributes for Attributes {
+        fn names(&self, file: &File) -> io::Result<Vec<CString>> {
+            names(file)
+        }
+        fn get(&self, file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
+            get(file, name)
+        }
+        fn set(&self, file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
+            set(file, name, value)
+        }
+        fn kept_apart(&self, name: &CStr) -> bool {
+            kept_apart(name)
         }
     }
 
@@ -545,8 +683,12 @@ mod system {
         }
     }
 
-    pub(super) fn clear_list(_: &Path) -> io::Result<()> {
+    pub(super) fn let_owner_remove(_: &Path) -> io::Result<()> {
         Ok(())
+    }
+
+    pub(super) fn list_text(_: &Path) -> Option<String> {
+        None
     }
 
     pub(super) fn fixed(_: &Path) -> io::Result<bool> {

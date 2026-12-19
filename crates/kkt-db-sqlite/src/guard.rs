@@ -48,7 +48,7 @@ pub(crate) enum GuardError {
     #[error("another kkt process is upgrading this database; try again once it has finished")]
     Upgrading,
     #[error(
-        "an earlier upgrade of this database was interrupted, and finishing it failed: {0}; the next open tries again"
+        "an earlier upgrade of this database was interrupted, and finishing it failed: {0}; each open tries this first, and stops until it succeeds"
     )]
     Unfinished(#[source] StepError),
     #[error(transparent)]
