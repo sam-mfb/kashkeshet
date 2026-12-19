@@ -9,8 +9,8 @@ mod fixtures;
 pub(super) mod lists;
 
 use super::{
-    AttributeNotKept, PROBE_MARK, Point, SETTLE_TRIES, StepError, UpgradeError, UpgradeStep,
-    after_publishing, staging_path,
+    AttributeNotKept, CheckPoint, PROBE_MARK, Point, SETTLE_TRIES, StepError, UpgradeError,
+    UpgradeStep, after_publishing, staging_path,
 };
 use crate::guard::{Guard, Locking, guard_path};
 use crate::{SqlitePlace, copy_database};
@@ -21,7 +21,7 @@ use fixtures::{
 use kkt_db::DbError;
 use rusqlite::Connection;
 use std::fs::TryLockError;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -519,7 +519,7 @@ fn a_staging_folder_that_cannot_be_removed_is_named_with_what_to_do() {
             said.contains(&format!("remove {staging} by hand")),
             "{said}"
         );
-        assert!(said.contains("ls -led"), "{said}");
+        assert!(said.contains("(ls -ld, and getfacl)"), "{said}");
         assert!(!said.contains("tries again"), "{said}");
     }
 }
@@ -587,6 +587,41 @@ fn a_file_kkt_did_not_make_at_the_staging_name_is_kept() {
     db.assert_upgraded();
 }
 
+/// A check that fails after it made its file at the staging name, before
+/// the mark is in it, or after it made the staging folder, before it is
+/// usable, removes what it made, whatever it holds: here an empty file,
+/// and a folder no one may enter. The next upgrade goes ahead.
+#[test]
+fn a_check_that_fails_removes_what_it_made() {
+    for point in [CheckPoint::Probe, CheckPoint::Folder] {
+        let db = Database::new(&format!("check-fails-{point:?}"));
+        let staging = staging_path(&db.path);
+        let refused = super::check_at(&db.path, &mut |at| {
+            if at != point {
+                return Ok(());
+            }
+            if at == CheckPoint::Folder {
+                std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o000))?;
+            }
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        })
+        .expect_err("the injected failure");
+        assert!(
+            matches!(
+                refused,
+                UpgradeError::NotChanged {
+                    step: UpgradeStep::Check,
+                    ..
+                }
+            ),
+            "{point:?}: {refused}"
+        );
+        assert!(!staging.exists(), "{point:?}: left behind");
+        upgrade(&db.path).expect("upgrade");
+        db.assert_upgraded();
+    }
+}
+
 /// A staging folder kkt cannot read is named, with its own permissions to
 /// look at, not its folder's.
 #[cfg(target_os = "linux")]
@@ -607,7 +642,9 @@ fn a_staging_folder_that_cannot_be_read_says_so() {
             "{said}"
         );
         assert!(
-            said.contains(&format!("access list (ACL) of {staging} (ls -led)")),
+            said.contains(&format!(
+                "access list (ACL) of {staging} (ls -ld, and getfacl)"
+            )),
             "{said}"
         );
     }

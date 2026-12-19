@@ -88,7 +88,10 @@ kkt can always remove the files an upgrade makes, whatever ACL they were
 given or their directory has, and it touches nothing beside the database
 but the staging folder's name. If something there cannot be removed even
 so, every start stops, and its error names it, the ACL entry that denies
-it where there is one, and how to remove it.
+it where there is one, and how to remove it. A start killed between
+making its check file at `<database>.staging` and writing kkt's mark in it
+leaves an empty file there, which kkt cannot tell from one of yours: it
+keeps the file and asks you to move it.
 
 Allow free space for both the backup and the staged upgrade. The server
 warns if available space on the database disk is below about 2.4 times the

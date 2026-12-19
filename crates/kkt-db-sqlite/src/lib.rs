@@ -35,6 +35,10 @@ mod staged;
 #[cfg(test)]
 mod tests;
 
+/// For a program's tests: a pause in an upgrade's check.
+#[cfg(feature = "testing")]
+pub mod testing;
+
 #[cfg(any(test, feature = "testing"))]
 pub use open::MemoryPlace;
 pub use open::{CreateError, SqlitePlace, UpgradeLock, copy_database};

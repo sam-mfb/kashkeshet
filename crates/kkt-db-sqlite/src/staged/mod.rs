@@ -207,11 +207,18 @@ fn in_a_folder(entry: &str) -> Option<String> {
     (!meant.is_empty()).then(|| format!("for a folder, kkt may not {}", meant.join(" or ")))
 }
 
+/// The commands that show a file's permissions and access list.
+const LOOK: &str = if cfg!(target_os = "macos") {
+    "ls -led"
+} else {
+    "ls -ld, and getfacl"
+};
+
 /// What may be stopping kkt, said for a person.
 fn what_denies(denials: &[Denial], look_at: &Path) -> String {
     if denials.is_empty() {
         return format!(
-            "look at the permissions and access list (ACL) of {} (ls -led)",
+            "look at the permissions and access list (ACL) of {} ({LOOK})",
             look_at.display()
         );
     }
@@ -598,6 +605,31 @@ pub(crate) fn check(locked: &Locked) -> Result<(), UpgradeError> {
 }
 
 fn check_replaceable(db: &Path) -> Result<(), UpgradeError> {
+    check_at(db, &mut |_| Ok(()))
+}
+
+/// Where in the check a test may fail it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckPoint {
+    /// The file at the staging name is made, and its mark not written.
+    Probe,
+    /// The staging folder is made, and not yet only its owner's.
+    Folder,
+}
+
+/// What the check has made at the staging folder's name, which it removes
+/// whatever it holds if the check fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Made {
+    Nothing,
+    Probe,
+    Folder,
+}
+
+fn check_at(
+    db: &Path,
+    at: &mut dyn FnMut(CheckPoint) -> io::Result<()>,
+) -> Result<(), UpgradeError> {
     let refused = |source| UpgradeError::NotChanged {
         step: UpgradeStep::Check,
         source,
@@ -610,10 +642,17 @@ fn check_replaceable(db: &Path) -> Result<(), UpgradeError> {
         }
     }
     let original = File::open(db).map_err(|e| refused(StepError::file("open", db, e)))?;
-    let mut made = false;
-    let tried = try_replacing(db, &original, &mut made);
+    let mut made = Made::Nothing;
+    let tried = try_replacing(db, &original, &mut made, at);
     // Something already at the name is not this check's to remove.
-    let cleared = if made { remove_staging(db) } else { Ok(()) };
+    let staging = staging_path(db);
+    let cleared = match made {
+        Made::Nothing => Ok(()),
+        Made::Probe => {
+            remove_own(&staging, folder(db), remove_file).and_then(|()| sync_folder(folder(db)))
+        }
+        Made::Folder => only_the_owner_may_enter(&staging).and_then(|()| remove_staging(db)),
+    };
     match (tried, cleared) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(source), Ok(())) | (Ok(()), Err(source)) => Err(refused(source)),
@@ -625,22 +664,32 @@ fn check_replaceable(db: &Path) -> Result<(), UpgradeError> {
     }
 }
 
-/// Sets `made` once it has made something at the staging folder's name.
-fn try_replacing(db: &Path, original: &File, made: &mut bool) -> Result<(), StepError> {
+/// Sets `made` as soon as it has made something at the staging folder's
+/// name.
+fn try_replacing(
+    db: &Path,
+    original: &File,
+    made: &mut Made,
+    at: &mut dyn FnMut(CheckPoint) -> io::Result<()>,
+) -> Result<(), StepError> {
     let refused = |action, path: PathBuf| refused_by_access(db, action, path);
     let staging = staging_path(db);
     // The folder takes a new file, and lets one with no list of its own go.
     let mut probe = private_file(&staging).map_err(refused("make", staging.clone()))?;
-    *made = true;
-    probe
-        .write_all(PROBE_MARK)
+    *made = Made::Probe;
+    at(CheckPoint::Probe)
+        .and_then(|()| probe.write_all(PROBE_MARK))
         .map_err(|e| StepError::file("write", &staging, e))?;
     drop(probe);
+    #[cfg(feature = "testing")]
+    crate::testing::pause_after_check_file();
     access::clear_list(&staging).map_err(|e| StepError::file("change", &staging, e))?;
     std::fs::remove_file(&staging).map_err(refused("remove", staging.clone()))?;
-    *made = false;
-    let staging = make_staging(db)?;
-    *made = true;
+    *made = Made::Nothing;
+    make_folder(&staging)?;
+    *made = Made::Folder;
+    at(CheckPoint::Folder).map_err(|e| StepError::file("open", &staging, e))?;
+    secure_folder(&staging)?;
     let (target, over) = (staging.join(CHECK), staging.join(CHECK_OVER));
     let listed = new_private_file(&target)?;
     if access::has_list(original).map_err(|source| StepError::Access {
@@ -893,7 +942,9 @@ fn stage(
 
 /// Copies the original into a new staging folder.
 fn copy_original(db: &Path, original: &File, copy: &Path) -> Result<(), StepError> {
-    make_staging(db)?;
+    let staging = staging_path(db);
+    make_folder(&staging)?;
+    secure_folder(&staging)?;
     let mut to = new_private_file(copy)?;
     let mut from = original;
     from.seek(SeekFrom::Start(0))
@@ -902,20 +953,37 @@ fn copy_original(db: &Path, original: &File, copy: &Path) -> Result<(), StepErro
     Ok(())
 }
 
-/// Makes the staging folder, which only its owner can enter.
-fn make_staging(db: &Path) -> Result<PathBuf, StepError> {
-    let staging = staging_path(db);
+/// Makes the staging folder.
+fn make_folder(staging: &Path) -> Result<(), StepError> {
     let mut folder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
     folder
-        .create(&staging)
-        .map_err(|e| StepError::file("make", &staging, e))?;
+        .create(staging)
+        .map_err(|e| StepError::file("make", staging, e))
+}
+
+/// Makes the staging folder, just made, one only its owner can use,
+/// whatever the process's umask took away.
+fn secure_folder(staging: &Path) -> Result<(), StepError> {
+    only_the_owner_may_enter(staging)?;
     #[cfg(unix)]
-    File::open(&staging)
-        .map_err(|e| StepError::file("open", &staging, e))
-        .and_then(|folder| only_the_owner(&folder, &staging))?;
-    Ok(staging)
+    File::open(staging)
+        .map_err(|e| StepError::file("open", staging, e))
+        .and_then(|folder| only_the_owner(&folder, staging))?;
+    Ok(())
+}
+
+/// Gives the staging folder mode 0700, by its path, so that it can be
+/// opened and read even when it was made with less.
+fn only_the_owner_may_enter(staging: &Path) -> Result<(), StepError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staging, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| StepError::file("change", staging, e))?;
+    }
+    Ok(())
 }
 
 /// Makes a file in the staging folder, which only its owner can use.
