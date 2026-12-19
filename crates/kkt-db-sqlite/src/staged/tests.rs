@@ -590,13 +590,17 @@ fn a_file_kkt_did_not_make_at_the_staging_name_is_kept() {
 /// A check that fails after it made its file at the staging name, before
 /// the mark is in it, or after it made the staging folder, before it is
 /// usable, removes what it made, whatever it holds: here an empty file,
-/// and a folder no one may enter. The next upgrade goes ahead.
+/// and a folder no one may enter, which cannot be given a mode either. The
+/// next upgrade goes ahead.
 #[test]
 fn a_check_that_fails_removes_what_it_made() {
     for point in [CheckPoint::Probe, CheckPoint::Folder] {
         let db = Database::new(&format!("check-fails-{point:?}"));
         let staging = staging_path(&db.path);
         let refused = super::check_at(&db.path, &mut |at| {
+            if at == CheckPoint::Entering {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
             if at != point {
                 return Ok(());
             }

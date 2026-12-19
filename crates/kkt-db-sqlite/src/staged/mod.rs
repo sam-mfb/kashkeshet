@@ -615,6 +615,9 @@ enum CheckPoint {
     Probe,
     /// The staging folder is made, and not yet only its owner's.
     Folder,
+    /// A failed check, before it gives the folder it made mode 0700 to
+    /// remove what is in it.
+    Entering,
 }
 
 /// What the check has made at the staging folder's name, which it removes
@@ -651,7 +654,7 @@ fn check_at(
         Made::Probe => {
             remove_own(&staging, folder(db), remove_file).and_then(|()| sync_folder(folder(db)))
         }
-        Made::Folder => only_the_owner_may_enter(&staging).and_then(|()| remove_staging(db)),
+        Made::Folder => remove_made_folder(db, at),
     };
     match (tried, cleared) {
         (Ok(()), Ok(())) => Ok(()),
@@ -662,6 +665,25 @@ fn check_at(
             left,
         }),
     }
+}
+
+/// Removes the staging folder the check made. It is empty when making it
+/// ready is what failed, and then goes whatever its mode; otherwise it is
+/// given mode 0700 so that what is in it can be removed.
+fn remove_made_folder(
+    db: &Path,
+    at: &mut dyn FnMut(CheckPoint) -> io::Result<()>,
+) -> Result<(), StepError> {
+    let staging = staging_path(db);
+    // Failing here only means it holds something, which the rest handles.
+    if std::fs::remove_dir(&staging).is_ok() {
+        return sync_folder(folder(db));
+    }
+    let entered = at(CheckPoint::Entering)
+        .map_err(|e| StepError::file("change", &staging, e))
+        .and_then(|()| only_the_owner_may_enter(&staging));
+    // If removing fails too, a mode that could not be given is the cause.
+    remove_staging(db).map_err(|left| entered.err().unwrap_or(left))
 }
 
 /// Sets `made` as soon as it has made something at the staging folder's
