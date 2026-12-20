@@ -203,8 +203,12 @@ its conformance check, never to reach past it. Rules ask for what they
 need through named methods on `Reader` or `Writer`. A rule that must be
 atomic runs as one `Db::write`: a write runs as if alone. Schema changes
 are new kkt-db migrations at the end of `crates/kkt-rules/src/store/schema.rs`;
-migrations only add, and never edit one that has shipped. Every backend
-passes `kkt_db::testing::conformance`.
+migrations only add, and never edit one that has shipped, with one
+exception: a kkt-db checked migration may replace tables, dropping each old
+table only after a check in the same transaction has confirmed that its rows
+were carried to its replacement. Such an upgrade is staged on a copy of the
+database, so a failed check leaves the original database's contents as they
+were. Every backend passes `kkt_db::testing::conformance`.
 
 **Swarms.** Avatars and channels belong to a swarm; a server in key mode
 has one, `sw_main`. Every store method over avatars, channels, memberships,
