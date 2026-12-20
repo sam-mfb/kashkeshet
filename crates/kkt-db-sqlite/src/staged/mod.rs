@@ -67,6 +67,11 @@ const CHECK: &str = "replace-check";
 /// that a file there is removed only if kkt made it.
 const PROBE_MARK: &[u8] = b"kkt upgrade check: kkt removes this file\n";
 const CHECK_OVER: &str = "replace-check-new";
+
+/// The file in a staging folder that says kkt made the folder, and what it
+/// holds.
+const MARK_FILE: &str = "made-by-kkt";
+const FOLDER_MARK: &[u8] = b"kkt upgrade: kkt made this folder and removes it\n";
 /// The files SQLite keeps beside a main file, by suffix.
 const SIDECARS: [&str; 3] = [WAL, JOURNAL, SHM];
 const WAL: &str = "-wal";
@@ -287,18 +292,23 @@ pub struct Stuck {
 )]
 pub struct InTheWay(pub PathBuf);
 
-/// A folder at the staging folder's name that holds something kkt did not
-/// make, or that is not what kkt makes there.
+/// A folder at the staging folder's name that kkt did not make, as it has
+/// no mark of kkt's, or that holds something kkt did not make.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "{} holds {}, which kkt did not make, so kkt leaves the folder as it is; move {} elsewhere, then start kkt again",
-    path.display(), holds.display(), path.display()
+    "{}, so kkt leaves the folder as it is; move {} elsewhere, then start kkt again",
+    match holds {
+        None => format!("{} is in the way of kkt's upgrade, and kkt did not make it", path.display()),
+        Some(entry) => format!("{} holds {}, which kkt did not make", path.display(), entry.display()),
+    },
+    path.display()
 )]
 pub struct FolderInTheWay {
     /// The folder.
     pub path: PathBuf,
-    /// The first entry in it that is not kkt's.
-    pub holds: PathBuf,
+    /// The first entry in it that is not kkt's, or `None` if the folder has
+    /// no mark of kkt's.
+    pub holds: Option<PathBuf>,
 }
 
 /// A file kkt must make beside the database that its folder refuses.
@@ -525,7 +535,16 @@ fn remove(path: &Path) -> Result<(), StepError> {
         .map_err(|e| StepError::file("remove", path, e))
 }
 
-fn remove_staging(db: &Path) -> Result<(), StepError> {
+/// How a folder at the staging name is known to be kkt's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Known {
+    /// This process made it.
+    Made,
+    /// Only by its mark, which must be there before anything is changed.
+    ByMark,
+}
+
+fn remove_staging(db: &Path, known: Known) -> Result<(), StepError> {
     let staging = staging_path(db);
     // Missing when making it was what failed.
     let Some(made) = if_present(std::fs::symlink_metadata(&staging))
@@ -534,6 +553,15 @@ fn remove_staging(db: &Path) -> Result<(), StepError> {
         return Ok(());
     };
     if made.is_dir() {
+        let in_the_way = |holds| {
+            StepError::FolderInTheWay(Box::new(FolderInTheWay {
+                path: staging.clone(),
+                holds,
+            }))
+        };
+        if known == Known::ByMark && !is_marked(&staging)? {
+            return Err(in_the_way(None));
+        }
         // So that no list it was given keeps it from being read.
         let allowed = access::let_owner_remove(&staging);
         let unreadable = |source| stuck("read", &staging, &staging, &allowed, source);
@@ -544,15 +572,15 @@ fn remove_staging(db: &Path) -> Result<(), StepError> {
         // Nothing is removed unless all of it is kkt's.
         for entry in &entries {
             if !is_own(entry)? {
-                return Err(StepError::FolderInTheWay(Box::new(FolderInTheWay {
-                    path: staging,
-                    holds: entry.clone(),
-                })));
+                return Err(in_the_way(Some(entry.clone())));
             }
         }
-        for entry in &entries {
+        // The mark goes last, so that a folder it has gone from is empty.
+        let mark = staging.join(MARK_FILE);
+        for entry in entries.iter().filter(|entry| **entry != mark) {
             remove_own(entry, &staging, remove_file)?;
         }
+        remove_own(&mark, &staging, remove_file)?;
         remove_own(&staging, folder(db), remove_dir)?;
     } else if is_probe(&staging, &made)? {
         remove_own(&staging, folder(db), remove_file)?;
@@ -562,16 +590,31 @@ fn remove_staging(db: &Path) -> Result<(), StepError> {
     sync_folder(folder(db))
 }
 
-/// The names kkt makes in the staging folder: the copy, the files SQLite
-/// keeps beside it and the guard an open of it takes, and what [`check`]
-/// makes.
+/// Whether the staging folder holds kkt's mark, which is read without
+/// changing anything. A mark that permission keeps from being read is
+/// named, with the folder's permissions to look at.
+fn is_marked(staging: &Path) -> Result<bool, StepError> {
+    let mark = staging.join(MARK_FILE);
+    let unreadable = |source| stuck("read", &mark, staging, &Ok(()), source);
+    let Some(found) = if_present(std::fs::symlink_metadata(&mark)).map_err(unreadable)? else {
+        return Ok(false);
+    };
+    if !found.is_file() || found.len() != FOLDER_MARK.len() as u64 {
+        return Ok(false);
+    }
+    Ok(std::fs::read(&mark).map_err(unreadable)? == FOLDER_MARK)
+}
+
+/// The names kkt makes in the staging folder: its mark, the copy, the
+/// files SQLite keeps beside it and the guard an open of it takes, and
+/// what [`check`] makes.
 fn own_names() -> impl Iterator<Item = String> {
     let copies = [""]
         .into_iter()
         .chain(SIDECARS)
         .chain([crate::guard::GUARD])
         .map(|suffix| format!("{COPY}{suffix}"));
-    copies.chain([CHECK.to_owned(), CHECK_OVER.to_owned()])
+    copies.chain([MARK_FILE, CHECK, CHECK_OVER].map(str::to_owned))
 }
 
 /// Whether `entry`, in the staging folder, is a file of a name kkt makes
@@ -740,7 +783,7 @@ fn remove_made_folder(
         .map_err(|e| StepError::file("change", &staging, e))
         .and_then(|()| only_the_owner_may_enter(&staging));
     // If removing fails too, a mode that could not be given is the cause.
-    remove_staging(db).map_err(|left| entered.err().unwrap_or(left))
+    remove_staging(db, Known::Made).map_err(|left| entered.err().unwrap_or(left))
 }
 
 /// Sets `made` as soon as it has made something at the staging folder's
@@ -769,6 +812,7 @@ fn try_replacing(
     *made = Made::Folder;
     at(CheckPoint::Folder).map_err(|e| StepError::file("open", &staging, e))?;
     secure_folder(&staging)?;
+    mark_folder(&staging)?;
     let (target, over) = (staging.join(CHECK), staging.join(CHECK_OVER));
     let listed = new_private_file(&target)?;
     if access::has_list(original).map_err(|source| StepError::Access {
@@ -807,7 +851,7 @@ fn refused_by_access(
 /// The caller holds the guard exclusive.
 pub(crate) fn recover(db: &Path) -> Result<(), StepError> {
     if unfinished(db)? {
-        remove_staging(db)?;
+        remove_staging(db, Known::ByMark)?;
     }
     Ok(())
 }
@@ -956,7 +1000,8 @@ fn upgrade_at(
     }
     let original = settle(db, at)?;
 
-    let published = stage(db, &original, work, at).and_then(|copy| {
+    let mut made = false;
+    let published = stage(db, &original, work, at, &mut made).and_then(|copy| {
         std::fs::rename(staging_path(db).join(COPY), db)
             .map_err(|e| (UpgradeStep::Publish, StepError::file("replace", db, e)))?;
         Ok(copy)
@@ -965,7 +1010,12 @@ fn upgrade_at(
     let (_new, not_kept) = match published {
         Ok(published) => published,
         Err((step, source)) => {
-            return Err(match recover(db) {
+            // Only what this upgrade made is its to remove.
+            let cleared = match made {
+                true => remove_staging(db, Known::Made),
+                false => Ok(()),
+            };
+            return Err(match cleared {
                 Ok(()) => UpgradeError::NotChanged { step, source },
                 Err(left) => UpgradeError::NotCleared { step, source, left },
             });
@@ -974,7 +1024,7 @@ fn upgrade_at(
     let finished = at(Point::Renamed)
         .and_then(|()| sync_folder(folder(db)))
         .and_then(|()| at(Point::Published))
-        .and_then(|()| remove_staging(db));
+        .and_then(|()| remove_staging(db, Known::Made));
     after_publishing(finished, not_kept)
 }
 
@@ -998,11 +1048,12 @@ fn stage(
     original: &File,
     work: impl FnOnce(&Path) -> Result<(), DbError>,
     at: At,
+    made: &mut bool,
 ) -> Result<(File, Vec<AttributeNotKept>), (UpgradeStep, StepError)> {
     let copy = staging_path(db).join(COPY);
     let during = |step| move |e| (step, e);
 
-    copy_original(db, original, &copy)
+    copy_original(db, original, &copy, made)
         .and_then(|()| at(Point::Copied))
         .map_err(during(UpgradeStep::Copy))?;
 
@@ -1019,11 +1070,19 @@ fn stage(
         .map_err(during(UpgradeStep::Sync))
 }
 
-/// Copies the original into a new staging folder.
-fn copy_original(db: &Path, original: &File, copy: &Path) -> Result<(), StepError> {
+/// Copies the original into a new staging folder, setting `made` once it
+/// has made the folder.
+fn copy_original(
+    db: &Path,
+    original: &File,
+    copy: &Path,
+    made: &mut bool,
+) -> Result<(), StepError> {
     let staging = staging_path(db);
     make_folder(&staging)?;
+    *made = true;
     secure_folder(&staging)?;
+    mark_folder(&staging)?;
     let mut to = new_private_file(copy)?;
     let mut from = original;
     from.seek(SeekFrom::Start(0))
@@ -1063,6 +1122,16 @@ fn only_the_owner_may_enter(staging: &Path) -> Result<(), StepError> {
             .map_err(|e| StepError::file("change", staging, e))?;
     }
     Ok(())
+}
+
+/// Puts kkt's mark in the staging folder, just made and secured, before
+/// anything else: only a folder that holds it is removed by a later open.
+fn mark_folder(staging: &Path) -> Result<(), StepError> {
+    let mark = staging.join(MARK_FILE);
+    let mut file = new_private_file(&mark)?;
+    file.write_all(FOLDER_MARK)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| StepError::file("write", &mark, e))
 }
 
 /// Makes a file in the staging folder, which only its owner can use.

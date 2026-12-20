@@ -9,8 +9,8 @@ mod fixtures;
 pub(super) mod lists;
 
 use super::{
-    AttributeNotKept, CheckPoint, PROBE_MARK, Point, SETTLE_TRIES, StepError, UpgradeError,
-    UpgradeStep, after_publishing, staging_path,
+    AttributeNotKept, CHECK, COPY, CheckPoint, FOLDER_MARK, MARK_FILE, PROBE_MARK, Point,
+    SETTLE_TRIES, StepError, UpgradeError, UpgradeStep, after_publishing, staging_path,
 };
 use crate::guard::{Guard, Locking, guard_path};
 use crate::{SqlitePlace, copy_database};
@@ -504,6 +504,8 @@ fn a_staging_folder_that_cannot_be_removed_is_named_with_what_to_do() {
     let folder = db.path.parent().expect("folder").to_path_buf();
     std::fs::write(guard_path(&db.path), "").expect("a guard file");
     std::fs::create_dir(staging_path(&db.path)).expect("a staging folder");
+    let mark = staging_path(&db.path).join(MARK_FILE);
+    std::fs::write(mark, FOLDER_MARK).expect("kkt's mark");
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).expect("set mode");
     let opened = db.place().open(&sets());
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).expect("set mode");
@@ -626,23 +628,31 @@ fn a_check_that_fails_removes_what_it_made() {
     }
 }
 
-/// A folder at the staging folder's name that holds what kkt did not make
-/// is left as it is, everything in it kept, and every open and upgrade is
-/// refused, naming it, until it is moved. One of kkt's names in it is not
-/// removed either.
+/// A folder at the staging folder's name with no mark of kkt's is left as
+/// it is, everything in it and its access list kept, whatever it holds:
+/// nothing, only a file named as kkt's copy, or files and folders of its
+/// own. Every open and upgrade is refused, naming it, until it is moved.
 #[test]
-fn a_folder_kkt_did_not_fill_at_the_staging_name_is_kept() {
-    for (kind, theirs) in [("file", "notes.txt"), ("folder", "sub")] {
+fn a_folder_kkt_did_not_make_at_the_staging_name_is_kept() {
+    let cases: [(&str, &[&str], &[&str]); 4] = [
+        ("empty", &[], &[]),
+        ("copy", &["main.db"], &[]),
+        ("file", &["main.db", "notes.txt"], &[]),
+        ("folder", &["main.db"], &["sub"]),
+    ];
+    for (kind, files, folders) in cases {
         let db = Database::new(&format!("folder-in-the-way-{kind}"));
         let staging = staging_path(&db.path);
         std::fs::create_dir(&staging).expect("a folder at the staging name");
-        std::fs::write(staging.join("main.db"), "kkt's name, someone's file").expect("a file");
-        if kind == "file" {
-            std::fs::write(staging.join(theirs), "the operator's").expect("a file");
-        } else {
-            std::fs::create_dir(staging.join(theirs)).expect("a folder in it");
-            std::fs::write(staging.join(theirs).join("inside"), "the operator's").expect("a file");
+        for file in files {
+            std::fs::write(staging.join(file), "the operator's").expect("a file");
         }
+        for sub in folders {
+            std::fs::create_dir(staging.join(sub)).expect("a folder in it");
+            std::fs::write(staging.join(sub).join("inside"), "the operator's").expect("a file");
+        }
+        give_a_list(&staging);
+        let listed = lists::of(&staging);
         let held = everything_in(&staging);
 
         let opened = db.place().open(&sets());
@@ -654,25 +664,82 @@ fn a_folder_kkt_did_not_fill_at_the_staging_name_is_kept() {
             ),
             "{kind}: {refused}"
         );
-        let holds = format!(
-            "{} holds {}, which kkt did not make",
-            staging.display(),
-            staging.join(theirs).display()
+        let in_the_way = format!(
+            "{} is in the way of kkt's upgrade, and kkt did not make it",
+            staging.display()
         );
         for said in [
             opened.err().expect("refused").to_string(),
             refused.to_string(),
         ] {
-            assert!(said.contains(&holds), "{kind}: {said}");
+            assert!(said.contains(&in_the_way), "{kind}: {said}");
             assert!(said.contains("elsewhere"), "{kind}: {said}");
             assert!(!said.contains("interrupted"), "{kind}: {said}");
         }
         assert_eq!(everything_in(&staging), held, "{kind}: something changed");
+        assert_eq!(lists::of(&staging), listed, "{kind}: its list changed");
 
         std::fs::rename(&staging, db.file(".moved")).expect("moved");
         db.assert_old();
         upgrade(&db.path).expect("upgrade");
         db.assert_upgraded();
+    }
+}
+
+/// A folder with kkt's mark that also holds what kkt did not make is left
+/// as it is, its mark included, and the refusal names what it holds.
+#[test]
+fn a_marked_folder_holding_what_kkt_did_not_make_is_kept() {
+    for (kind, theirs) in [("file", "notes.txt"), ("folder", "sub")] {
+        let db = Database::new(&format!("marked-in-the-way-{kind}"));
+        let staging = staging_path(&db.path);
+        std::fs::create_dir(&staging).expect("a folder at the staging name");
+        std::fs::write(staging.join(MARK_FILE), FOLDER_MARK).expect("kkt's mark");
+        std::fs::write(staging.join(COPY), "a copy").expect("a copy");
+        if kind == "file" {
+            std::fs::write(staging.join(theirs), "the operator's").expect("a file");
+        } else {
+            std::fs::create_dir(staging.join(theirs)).expect("a folder in it");
+        }
+        let held = everything_in(&staging);
+
+        let refused = upgrade(&db.path).expect_err("refused");
+
+        let said = refused.to_string();
+        let holds = format!(
+            "{} holds {}, which kkt did not make",
+            staging.display(),
+            staging.join(theirs).display()
+        );
+        assert!(said.contains(&holds), "{kind}: {said}");
+        assert_eq!(everything_in(&staging), held, "{kind}: something changed");
+    }
+}
+
+/// A folder kkt left with its mark, from an upgrade that was interrupted,
+/// is removed by the next open, and the upgrade goes ahead.
+#[test]
+fn a_marked_folder_of_kkts_names_is_removed() {
+    let db = Database::new("marked-left");
+    let staging = staging_path(&db.path);
+    std::fs::create_dir(&staging).expect("a folder at the staging name");
+    std::fs::write(staging.join(MARK_FILE), FOLDER_MARK).expect("kkt's mark");
+    for name in [COPY, "main.db-journal", CHECK] {
+        std::fs::write(staging.join(name), "kkt's").expect("a file");
+    }
+
+    upgrade(&db.path).expect("upgrade");
+
+    assert!(!staging.exists());
+    db.assert_upgraded();
+}
+
+/// Gives `folder` an access list, where the disk keeps them.
+fn give_a_list(folder: &Path) {
+    match lists::give(folder) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::Unsupported => lists::skip("access lists (ACLs)", &e),
+        Err(e) => panic!("give {} a list: {e}", folder.display()),
     }
 }
 
@@ -692,43 +759,6 @@ fn everything_in(folder: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
     found
 }
 
-/// The `-wal` and `-shm` a program left for the old file beside the
-/// upgraded one make SQLite find the database malformed. The refusal names
-/// those files and how to recover, and once they are moved, the database
-/// opens with everything in it.
-#[test]
-fn a_malformed_database_with_a_log_beside_it_says_how_to_recover() {
-    let old = Database::new("left-log-old");
-    let db = Database::new("left-log-new");
-    upgrade(&db.path).expect("upgrade");
-    for suffix in ["-wal", "-shm"] {
-        std::fs::copy(old.file(suffix), db.file(suffix)).expect("the old file's log");
-    }
-
-    let said = db.place().open(&sets()).err().expect("refused").to_string();
-    // The refused open left them for the person to move.
-    let again = db
-        .place()
-        .open(&sets())
-        .err()
-        .expect("refused again")
-        .to_string();
-    assert!(again.contains("move those two files elsewhere"), "{again}");
-
-    assert!(said.contains("malformed"), "{said}");
-    for suffix in ["-wal", "-shm"] {
-        assert!(
-            said.contains(&db.file(suffix).display().to_string()),
-            "{said}"
-        );
-    }
-    assert!(said.contains("move those two files elsewhere"), "{said}");
-    for suffix in ["-wal", "-shm"] {
-        std::fs::rename(db.file(suffix), db.file(&format!("{suffix}.moved"))).expect("moved");
-    }
-    db.assert_upgraded();
-}
-
 /// A staging folder kkt cannot read is named, with its own permissions to
 /// look at, not its folder's.
 #[cfg(target_os = "linux")]
@@ -737,6 +767,7 @@ fn a_staging_folder_that_cannot_be_read_says_so() {
     let db = Database::new("unreadable");
     let staging = staging_path(&db.path);
     std::fs::create_dir(&staging).expect("a staging folder");
+    std::fs::write(staging.join(MARK_FILE), FOLDER_MARK).expect("kkt's mark");
     std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o000)).expect("set mode");
     let opened = db.place().open(&sets());
     std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).expect("set mode");

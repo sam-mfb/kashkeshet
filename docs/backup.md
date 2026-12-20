@@ -58,11 +58,11 @@ to upgrade a database it finds in use, but it cannot tell a program that
 is waiting for it, such as an SQLite client with a busy timeout. If one
 waits through the upgrade, it can then write `-wal` and `-shm` files for
 the old database file beside the new one, and SQLite finds the database
-malformed. kkt's error then names the two files. To recover, stop every
-program that uses the database, move `<database>-wal` and `<database>-shm`
-elsewhere, and start again: nothing in the upgraded database is lost. The
-upgrade replaces the database file, so a hard link to it keeps the old file,
-not the upgraded one. An upgrade needs a filesystem that
+malformed. If kkt reports a malformed database after an upgrade, stop
+every program that uses it, restore the backup that upgrade made (see
+[Restoring](#restoring)), and upgrade again. The upgrade replaces the
+database file, so a hard link to it keeps the old file, not the upgraded
+one. An upgrade needs a filesystem that
 supports `flock`. If the server reports that locks are unsupported, move
 the database to a local disk. Leave the database's `.guard` file in place.
 
@@ -99,10 +99,16 @@ so, every start stops, and its error names it, the ACL entry that denies
 it where there is one, and how to remove it. A start killed between
 making its check file at `<database>.staging` and writing kkt's mark in it
 leaves an empty file there, which kkt cannot tell from one of yours: it
-keeps the file and asks you to move it. In a folder at `<database>.staging`, kkt
-removes only the files it makes there, and the folder once they are gone.
-If the folder holds anything else, kkt removes nothing: every start stops,
-names what the folder holds, and asks you to move the folder.
+keeps the file and asks you to move it.
+
+The first thing kkt puts in a staging folder it makes is a file holding its
+mark. It removes a folder at `<database>.staging` only if that mark is
+there, and then only the files it makes there, and the folder once they are
+gone. A folder with no mark, empty or not, or one that holds anything else,
+kkt leaves as it is: every start stops, names it, and asks you to move it.
+That includes a folder left by an interrupted upgrade of 2.0.0-rc.1, which
+made no mark, and the empty folder left by a start killed between making
+the folder and writing its mark.
 
 Allow free space for both the backup and the staged upgrade. The server
 warns if available space on the database disk is below about 2.4 times the
