@@ -76,9 +76,9 @@ records kkt's commit, but not sst's.
 
 The map made at `ac83d34f` keeps the crate judgments of the `2.0.0-rc.1`
 map, which match `concerns.json`: sst's `--reuse-answers` copied them from
-that map's workbook. sst could not carry the route judgments over, since it
+that map's workbook. sst dropped most of the route judgments, since it
 finds a route by its number and the numbers change with the code, so Claude
-Code judged the routes again. Every route has a relationship judgment or a
+Code judged every route piece again. Every route has a relationship judgment or a
 recorded reason for setting it aside. Declaration locations in generated
 files, which are not in the repository, are omitted.
 
