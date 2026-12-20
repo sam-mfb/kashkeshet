@@ -195,11 +195,13 @@ and leave any marks from an interrupted upgrade for `kkt serve`.
 ## Restoring
 
 1. Stop the server and any other command using the database.
-2. Remove the database's `-wal`, `-shm` and `-journal` files and its
-   `.staging` directory, if present. For `kashkeshet.db`, remove
-   `kashkeshet.db-wal`, `kashkeshet.db-shm`, `kashkeshet.db-journal`
-   and `kashkeshet.db.staging` beside it. For a custom database name, add
-   the same suffixes to that name.
+2. Remove the database's `-wal`, `-shm` and `-journal` files, if present.
+   For `kashkeshet.db`, remove `kashkeshet.db-wal`, `kashkeshet.db-shm` and
+   `kashkeshet.db-journal` beside it. For a custom database name, add the
+   same suffixes to that name. If a `.staging` directory is beside it
+   (`kashkeshet.db.staging`) and holds no `made-by-kkt` file, or holds
+   files you do not recognize, move it elsewhere rather than removing it:
+   it may hold your files. kkt removes its own when the server starts.
 3. Copy the backup's `kashkeshet.db` over the database file. If the copy
    fails, keep the server stopped and retry the restore.
 4. If the config or keys were lost too, restore the backup's `config.toml`,

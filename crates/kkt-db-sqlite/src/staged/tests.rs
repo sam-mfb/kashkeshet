@@ -665,7 +665,7 @@ fn a_folder_kkt_did_not_make_at_the_staging_name_is_kept() {
             "{kind}: {refused}"
         );
         let in_the_way = format!(
-            "{} is in the way of kkt's upgrade, and kkt did not make it",
+            "{} is in the way of kkt's upgrade, and kkt cannot tell whether it made it",
             staging.display()
         );
         for said in [
@@ -1058,6 +1058,7 @@ fn kkt_removes_its_own_files_whatever_list_they_have() {
 
     // As an upgrade killed there leaves it.
     std::fs::create_dir(&staging).expect("a staging folder");
+    std::fs::write(staging.join(MARK_FILE), FOLDER_MARK).expect("kkt's mark");
     std::fs::write(&copy, "a copy").expect("a copy");
     let _left = lists::deny_delete(&copy).expect("deny deleting it");
     db.place().open(&sets()).expect("open, and clear it away");
@@ -1067,6 +1068,7 @@ fn kkt_removes_its_own_files_whatever_list_they_have() {
     let folder = db.path.parent().expect("folder").to_path_buf();
     let _folder = lists::deny("everyone deny delete_child", &folder).expect("a folder entry");
     std::fs::create_dir(&staging).expect("a staging folder");
+    std::fs::write(staging.join(MARK_FILE), FOLDER_MARK).expect("kkt's mark");
     std::fs::write(&copy, "a copy").expect("a copy");
     db.place().open(&sets()).expect("open, and clear it away");
     assert!(!staging.exists());

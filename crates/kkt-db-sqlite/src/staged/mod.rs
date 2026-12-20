@@ -298,7 +298,10 @@ pub struct InTheWay(pub PathBuf);
 #[error(
     "{}, so kkt leaves the folder as it is; move {} elsewhere, then start kkt again",
     match holds {
-        None => format!("{} is in the way of kkt's upgrade, and kkt did not make it", path.display()),
+        None => format!(
+            "{} is in the way of kkt's upgrade, and kkt cannot tell whether it made it: it has no mark of kkt's, as when a start is killed while making it",
+            path.display()
+        ),
         Some(entry) => format!("{} holds {}, which kkt did not make", path.display(), entry.display()),
     },
     path.display()
