@@ -91,7 +91,10 @@ so, every start stops, and its error names it, the ACL entry that denies
 it where there is one, and how to remove it. A start killed between
 making its check file at `<database>.staging` and writing kkt's mark in it
 leaves an empty file there, which kkt cannot tell from one of yours: it
-keeps the file and asks you to move it.
+keeps the file and asks you to move it. In a folder at `<database>.staging`, kkt
+removes only the files it makes there, and the folder once they are gone.
+If the folder holds anything else, kkt removes nothing: every start stops,
+names what the folder holds, and asks you to move the folder.
 
 Allow free space for both the backup and the staged upgrade. The server
 warns if available space on the database disk is below about 2.4 times the

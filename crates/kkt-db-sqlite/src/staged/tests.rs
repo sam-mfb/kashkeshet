@@ -626,6 +626,72 @@ fn a_check_that_fails_removes_what_it_made() {
     }
 }
 
+/// A folder at the staging folder's name that holds what kkt did not make
+/// is left as it is, everything in it kept, and every open and upgrade is
+/// refused, naming it, until it is moved. One of kkt's names in it is not
+/// removed either.
+#[test]
+fn a_folder_kkt_did_not_fill_at_the_staging_name_is_kept() {
+    for (kind, theirs) in [("file", "notes.txt"), ("folder", "sub")] {
+        let db = Database::new(&format!("folder-in-the-way-{kind}"));
+        let staging = staging_path(&db.path);
+        std::fs::create_dir(&staging).expect("a folder at the staging name");
+        std::fs::write(staging.join("main.db"), "kkt's name, someone's file").expect("a file");
+        if kind == "file" {
+            std::fs::write(staging.join(theirs), "the operator's").expect("a file");
+        } else {
+            std::fs::create_dir(staging.join(theirs)).expect("a folder in it");
+            std::fs::write(staging.join(theirs).join("inside"), "the operator's").expect("a file");
+        }
+        let held = everything_in(&staging);
+
+        let opened = db.place().open(&sets());
+        let refused = upgrade(&db.path).expect_err("refused");
+        assert!(
+            matches!(
+                refused,
+                UpgradeError::NotStarted(StepError::FolderInTheWay(_))
+            ),
+            "{kind}: {refused}"
+        );
+        let holds = format!(
+            "{} holds {}, which kkt did not make",
+            staging.display(),
+            staging.join(theirs).display()
+        );
+        for said in [
+            opened.err().expect("refused").to_string(),
+            refused.to_string(),
+        ] {
+            assert!(said.contains(&holds), "{kind}: {said}");
+            assert!(said.contains("elsewhere"), "{kind}: {said}");
+            assert!(!said.contains("interrupted"), "{kind}: {said}");
+        }
+        assert_eq!(everything_in(&staging), held, "{kind}: something changed");
+
+        std::fs::rename(&staging, db.file(".moved")).expect("moved");
+        db.assert_old();
+        upgrade(&db.path).expect("upgrade");
+        db.assert_upgraded();
+    }
+}
+
+/// Every file under `folder`, with what it holds, and every folder.
+fn everything_in(folder: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).expect("read") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            found.push((path.clone(), None));
+            found.extend(everything_in(&path));
+        } else {
+            found.push((path.clone(), Some(std::fs::read(&path).expect("read"))));
+        }
+    }
+    found.sort();
+    found
+}
+
 /// A staging folder kkt cannot read is named, with its own permissions to
 /// look at, not its folder's.
 #[cfg(target_os = "linux")]

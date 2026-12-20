@@ -62,8 +62,11 @@ impl From<GuardError> for DbError {
 }
 
 pub(crate) fn guard_path(db: &Path) -> PathBuf {
-    beside(db, ".guard")
+    beside(db, GUARD)
 }
+
+/// What the guard file's name adds to the database's.
+pub(crate) const GUARD: &str = ".guard";
 
 /// The file SQLite opens for `db`, with symlinks followed, as SQLite
 /// follows them: its `-wal`, and so its guard and staging folder, sit
@@ -207,7 +210,9 @@ impl Guard {
                     Guard::try_exclusive(&db, locking).map_err(GuardError::Guard)?
                 {
                     staged::recover(&db).map_err(|e| match e {
-                        StepError::InTheWay(_) => GuardError::Guard(e),
+                        StepError::InTheWay(_) | StepError::FolderInTheWay(_) => {
+                            GuardError::Guard(e)
+                        }
                         e => GuardError::Unfinished(e),
                     })?;
                     continue;

@@ -148,6 +148,9 @@ pub enum StepError {
     /// Something kkt did not make has the staging folder's name.
     #[error(transparent)]
     InTheWay(InTheWay),
+    /// A folder at the staging folder's name holds what kkt did not make.
+    #[error(transparent)]
+    FolderInTheWay(Box<FolderInTheWay>),
     /// The copy would be open to others than the database at `path` is.
     #[error(
         "could not give the new file the same access as {}: {source}; look at that file's owner, permissions and access list (getfacl, or ls -le on macOS), and remove what cannot be copied, then upgrade again",
@@ -283,6 +286,20 @@ pub struct Stuck {
     .0.display()
 )]
 pub struct InTheWay(pub PathBuf);
+
+/// A folder at the staging folder's name that holds something kkt did not
+/// make, or that is not what kkt makes there.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{} holds {}, which kkt did not make, so kkt leaves the folder as it is; move {} elsewhere, then start kkt again",
+    path.display(), holds.display(), path.display()
+)]
+pub struct FolderInTheWay {
+    /// The folder.
+    pub path: PathBuf,
+    /// The first entry in it that is not kkt's.
+    pub holds: PathBuf,
+}
 
 /// A file kkt must make beside the database that its folder refuses.
 #[derive(Debug, thiserror::Error)]
@@ -520,8 +537,21 @@ fn remove_staging(db: &Path) -> Result<(), StepError> {
         // So that no list it was given keeps it from being read.
         let allowed = access::let_owner_remove(&staging);
         let unreadable = |source| stuck("read", &staging, &staging, &allowed, source);
+        let mut entries = Vec::new();
         for entry in std::fs::read_dir(&staging).map_err(unreadable)? {
-            remove_own(&entry.map_err(unreadable)?.path(), &staging, remove_file)?;
+            entries.push(entry.map_err(unreadable)?.path());
+        }
+        // Nothing is removed unless all of it is kkt's.
+        for entry in &entries {
+            if !is_own(entry)? {
+                return Err(StepError::FolderInTheWay(Box::new(FolderInTheWay {
+                    path: staging,
+                    holds: entry.clone(),
+                })));
+            }
+        }
+        for entry in &entries {
+            remove_own(entry, &staging, remove_file)?;
         }
         remove_own(&staging, folder(db), remove_dir)?;
     } else if is_probe(&staging, &made)? {
@@ -530,6 +560,33 @@ fn remove_staging(db: &Path) -> Result<(), StepError> {
         return Err(StepError::InTheWay(InTheWay(staging)));
     }
     sync_folder(folder(db))
+}
+
+/// The names kkt makes in the staging folder: the copy, the files SQLite
+/// keeps beside it and the guard an open of it takes, and what [`check`]
+/// makes.
+fn own_names() -> impl Iterator<Item = String> {
+    let copies = [""]
+        .into_iter()
+        .chain(SIDECARS)
+        .chain([crate::guard::GUARD])
+        .map(|suffix| format!("{COPY}{suffix}"));
+    copies.chain([CHECK.to_owned(), CHECK_OVER.to_owned()])
+}
+
+/// Whether `entry`, in the staging folder, is a file of a name kkt makes
+/// there.
+fn is_own(entry: &Path) -> Result<bool, StepError> {
+    let named = entry
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| own_names().any(|own| own == name));
+    if !named {
+        return Ok(false);
+    }
+    let found =
+        std::fs::symlink_metadata(entry).map_err(|e| StepError::file("look at", entry, e))?;
+    Ok(found.is_file())
 }
 
 /// Whether `path`, which is not a folder, is the file [`check`] makes.
@@ -865,7 +922,7 @@ pub(crate) fn lock(path: &Path, locking: Locking) -> Result<Locked, UpgradeError
     };
     recover(&db).map_err(|e| match e {
         // Nothing of an upgrade is left; something else is in its way.
-        StepError::InTheWay(_) => UpgradeError::NotStarted(e),
+        StepError::InTheWay(_) | StepError::FolderInTheWay(_) => UpgradeError::NotStarted(e),
         e => UpgradeError::Unfinished(e),
     })?;
     Ok(Locked {

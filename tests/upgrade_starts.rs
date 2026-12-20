@@ -480,6 +480,32 @@ async fn an_operators_file_at_the_staging_name_is_kept() {
     );
 }
 
+/// An operator's folder at the staging folder's name, with a file and a
+/// folder in it, is not emptied: a command refuses, saying what it holds.
+#[tokio::test]
+async fn an_operators_folder_at_the_staging_name_is_kept() {
+    let install = Install::new("folder-in-the-way");
+    install.serves(Path::new(KKT), &install.db).await;
+    let staging = install.db.with_file_name("kkt.db.staging");
+    std::fs::create_dir_all(staging.join("sub")).expect("a folder");
+    std::fs::write(staging.join("notes.txt"), "the operator's").expect("a file");
+    std::fs::write(staging.join("sub").join("inside"), "the operator's").expect("a file");
+    let before = everything(&staging);
+
+    let mut list = Command::new(KKT);
+    list.args(["agent", "list", "--db"])
+        .arg(&install.db)
+        .own_home(&install.home);
+    let out = within(list.output()).await.expect("run kkt");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains(&format!("{} holds", staging.display())),
+        "{said}"
+    );
+    assert_eq!(everything(&staging), before, "the folder changed");
+}
+
 /// Killed while it backs up, a start leaves a partial backup, and the next
 /// one removes it. A start killed before its mark is written leaves an
 /// empty folder, which nothing claims and which takes no space.
