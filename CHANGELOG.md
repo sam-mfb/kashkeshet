@@ -18,6 +18,13 @@ the section for `X.Y.Z`.
   Keep them stopped until the upgrade finishes. On the first start, kkt
   backs up the database and upgrades a copy. It checks the copy before
   replacing the database. The server starts answering once the upgrade is done.
+  A program left waiting for the database while the upgrade
+  replaced it, such as one with a busy timeout, can then write `-wal` and
+  `-shm` files for the old file beside the new one, and SQLite finds the
+  database malformed. kkt then says so and names the two files. To recover,
+  stop every program that uses the database, move `<database>-wal` and
+  `<database>-shm` elsewhere, and start again. A hard link to the database
+  keeps the old file, not the upgraded one.
 - **Allow time and disk space for the upgrade.** On Linux ARM64 with
   generated 1.1.0 databases, the server was ready in about 4 seconds for
   100,000 messages, 12 seconds for 300,000, and 40 seconds for a million.

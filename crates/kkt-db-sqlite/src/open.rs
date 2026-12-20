@@ -628,6 +628,44 @@ impl UpgradeLock {
     }
 }
 
+/// Whether closing `conn`, the last connection to its database, skips
+/// writing its log into the main file.
+fn no_checkpoint_on_close(conn: &Connection, skip: bool) -> Result<(), DbError> {
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        skip,
+    )
+    .map(drop)
+    .map_err(failed)
+}
+
+/// `refused`, with advice if SQLite found the database at `db` malformed
+/// and a `-wal` or `-shm` file is beside it: another program that was
+/// waiting for the database while an upgrade replaced it may have written
+/// them for the old file. Nothing in those files says which database they
+/// belong to, so this is said as a possibility.
+fn with_log_advice(db: &std::path::Path, refused: DbError) -> DbError {
+    let DbError::Backend(said) = &refused else {
+        return refused;
+    };
+    let log = |suffix: &str| {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        std::path::PathBuf::from(name)
+    };
+    let (wal, shm) = (log("-wal"), log("-shm"));
+    if !said.contains("malformed") || !(wal.exists() || shm.exists()) {
+        return refused;
+    }
+    DbError::Backend(format!(
+        "{said}; if this follows an upgrade during which another program had the database open, \
+         that program may have left {} and {} for the old file: stop every program that uses the \
+         database, move those two files elsewhere, and start again",
+        wal.display(),
+        shm.display()
+    ))
+}
+
 /// Why creating a new database file did not succeed.
 #[derive(Debug, thiserror::Error)]
 pub enum CreateError {
@@ -701,17 +739,29 @@ impl SqlitePlace {
     }
 
     /// Opens the file (creating it if needed) and brings its tables up to
-    /// date with `sets`.
+    /// date with `sets`. A database SQLite finds malformed, with files of
+    /// its log beside it, is refused with what may have left them there
+    /// and how to recover ([`with_log_advice`]).
     pub fn open(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
+        self.open_as_found(sets)
+            .map_err(|e| with_log_advice(&self.path, e))
+    }
+
+    fn open_as_found(&self, sets: &[Set]) -> Result<Arc<dyn Backend>, DbError> {
         let guard = Guard::for_open(&self.path, IfMissing::Make, self.locking)?;
         let writer = Connection::open(&self.path).map_err(failed)?;
+        // Until the open has succeeded, closing does not write a log beside
+        // the database into it: a log that is not the database's own, which
+        // would make the open fail, stays where it is to be moved away.
+        no_checkpoint_on_close(&writer, true)?;
         configure(&writer, self.options.busy_timeout)?;
         // Nothing is written before the file is known to be one kkt opens,
         // or has been adopted: a refused file is left exactly as it was.
         // Only then does it go over to WAL.
         let (path, options) = (self.path.clone(), self.options);
-        open_with(
-            Arc::new(Mutex::new(writer)),
+        let writer = Arc::new(Mutex::new(writer));
+        let opened = open_with(
+            writer.clone(),
             sets,
             self.legacy.as_ref(),
             true,
@@ -726,7 +776,9 @@ impl SqlitePlace {
                     })
                     .collect()
             },
-        )
+        )?;
+        no_checkpoint_on_close(&*lock(&writer)?, false)?;
+        Ok(opened)
     }
 
     /// As [`SqlitePlace::create`], with checked migration plans.

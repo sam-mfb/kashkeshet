@@ -692,6 +692,43 @@ fn everything_in(folder: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
     found
 }
 
+/// The `-wal` and `-shm` a program left for the old file beside the
+/// upgraded one make SQLite find the database malformed. The refusal names
+/// those files and how to recover, and once they are moved, the database
+/// opens with everything in it.
+#[test]
+fn a_malformed_database_with_a_log_beside_it_says_how_to_recover() {
+    let old = Database::new("left-log-old");
+    let db = Database::new("left-log-new");
+    upgrade(&db.path).expect("upgrade");
+    for suffix in ["-wal", "-shm"] {
+        std::fs::copy(old.file(suffix), db.file(suffix)).expect("the old file's log");
+    }
+
+    let said = db.place().open(&sets()).err().expect("refused").to_string();
+    // The refused open left them for the person to move.
+    let again = db
+        .place()
+        .open(&sets())
+        .err()
+        .expect("refused again")
+        .to_string();
+    assert!(again.contains("move those two files elsewhere"), "{again}");
+
+    assert!(said.contains("malformed"), "{said}");
+    for suffix in ["-wal", "-shm"] {
+        assert!(
+            said.contains(&db.file(suffix).display().to_string()),
+            "{said}"
+        );
+    }
+    assert!(said.contains("move those two files elsewhere"), "{said}");
+    for suffix in ["-wal", "-shm"] {
+        std::fs::rename(db.file(suffix), db.file(&format!("{suffix}.moved"))).expect("moved");
+    }
+    db.assert_upgraded();
+}
+
 /// A staging folder kkt cannot read is named, with its own permissions to
 /// look at, not its folder's.
 #[cfg(target_os = "linux")]

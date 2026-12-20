@@ -54,7 +54,15 @@ others.
 
 Stop any other server or command using the database before starting an
 upgrade. Keep them stopped until the new server is ready. The server refuses
-to upgrade a database it finds in use. An upgrade needs a filesystem that
+to upgrade a database it finds in use, but it cannot tell a program that
+is waiting for it, such as an SQLite client with a busy timeout. If one
+waits through the upgrade, it can then write `-wal` and `-shm` files for
+the old database file beside the new one, and SQLite finds the database
+malformed. kkt's error then names the two files. To recover, stop every
+program that uses the database, move `<database>-wal` and `<database>-shm`
+elsewhere, and start again: nothing in the upgraded database is lost. The
+upgrade replaces the database file, so a hard link to it keeps the old file,
+not the upgraded one. An upgrade needs a filesystem that
 supports `flock`. If the server reports that locks are unsupported, move
 the database to a local disk. Leave the database's `.guard` file in place.
 
