@@ -480,6 +480,40 @@ async fn an_operators_file_at_the_staging_name_is_kept() {
     );
 }
 
+/// An operator's folder at the staging folder's name is not touched,
+/// whether it is empty, holds only a file named as kkt's copy, or holds
+/// files and folders of its own: a command refuses, naming it.
+#[tokio::test]
+async fn an_operators_folder_at_the_staging_name_is_kept() {
+    for kind in ["empty", "copy", "more"] {
+        let install = Install::new(&format!("folder-in-the-way-{kind}"));
+        install.serves(Path::new(KKT), &install.db).await;
+        let staging = install.db.with_file_name("kkt.db.staging");
+        std::fs::create_dir(&staging).expect("a folder");
+        if kind != "empty" {
+            std::fs::write(staging.join("main.db"), "the operator's").expect("a file");
+        }
+        if kind == "more" {
+            std::fs::create_dir(staging.join("sub")).expect("a folder");
+            std::fs::write(staging.join("notes.txt"), "the operator's").expect("a file");
+            std::fs::write(staging.join("sub").join("inside"), "the operator's").expect("a file");
+        }
+        let before = everything(&staging);
+
+        let mut list = Command::new(KKT);
+        list.args(["agent", "list", "--db"])
+            .arg(&install.db)
+            .own_home(&install.home);
+        let out = within(list.output()).await.expect("run kkt");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{kind}: {said}");
+        let named = format!("{} is in the way", staging.display());
+        assert!(said.contains(&named), "{kind}: {said}");
+        assert!(staging.is_dir(), "{kind}: the folder is gone");
+        assert_eq!(everything(&staging), before, "{kind}: the folder changed");
+    }
+}
+
 /// Killed while it backs up, a start leaves a partial backup, and the next
 /// one removes it. A start killed before its mark is written leaves an
 /// empty folder, which nothing claims and which takes no space.

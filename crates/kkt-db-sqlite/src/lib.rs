@@ -43,8 +43,8 @@ pub mod testing;
 pub use open::MemoryPlace;
 pub use open::{CreateError, SqlitePlace, UpgradeLock, copy_database};
 pub use staged::{
-    AccessError, AttributeNotKept, Denial, FolderRefused, InTheWay, NotReplaceable, StepError,
-    Stuck, UpgradeError, UpgradeStep,
+    AccessError, AttributeNotKept, Denial, FolderInTheWay, FolderRefused, InTheWay, NotReplaceable,
+    StepError, Stuck, UpgradeError, UpgradeStep,
 };
 
 use std::time::Duration;
