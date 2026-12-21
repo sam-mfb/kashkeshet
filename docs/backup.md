@@ -111,8 +111,10 @@ made no mark, and the empty folder left by a start killed between making
 the folder and writing its mark.
 
 Allow free space for both the backup and the staged upgrade. The server
-warns if available space on the database disk is below about 2.4 times the
-combined size of the database file and its WAL. If `upgrade-backups` is on a
+warns if available space on the database disk is below about 3 times the
+combined size of the database file and its WAL. The upgraded database file
+can be about twice its old size, because SQLite keeps the space the old
+tables used and fills it as the database grows. If `upgrade-backups` is on a
 separate disk, check the available space there as well. A backup or upgrade
 failure stops startup. If the backup fails, the old schema stays in place.
 If the migration fails, check the log before deciding whether to restore.

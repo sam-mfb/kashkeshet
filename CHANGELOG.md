@@ -29,8 +29,11 @@ the section for `X.Y.Z`.
   generated 1.1.0 databases, the server was ready in about 4 seconds for
   100,000 messages, 12 seconds for 300,000, and 40 seconds for a million.
   These times include the backup and the migration. A million-message
-  upgrade can take a minute or more on other systems. Allow about 2.4
+  upgrade can take a minute or more on other systems. Allow about 3
   times the combined size of the database file and its WAL in free space.
+  The upgraded database file can be about twice its old size, because
+  SQLite keeps the space the old tables used and fills it as the database
+  grows.
   On a filesystem without `flock`, the upgrade refuses and leaves the
   database unchanged. Leave the database's `.guard` file in place.
   [Backup and upgrade guide](docs/backup.md#before-an-upgrade)
