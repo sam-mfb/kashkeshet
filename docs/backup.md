@@ -54,7 +54,15 @@ others.
 
 Stop any other server or command using the database before starting an
 upgrade. Keep them stopped until the new server is ready. The server refuses
-to upgrade a database it finds in use. An upgrade needs a filesystem that
+to upgrade a database it finds in use, but it cannot tell a program that
+is waiting for it, such as an SQLite client with a busy timeout. If one
+waits through the upgrade, it can then write `-wal` and `-shm` files for
+the old database file beside the new one, and SQLite finds the database
+malformed. If kkt reports a malformed database after an upgrade, stop
+every program that uses it, restore the backup that upgrade made (see
+[Restoring](#restoring)), and upgrade again. The upgrade replaces the
+database file, so a hard link to it keeps the old file, not the upgraded
+one. An upgrade needs a filesystem that
 supports `flock`. If the server reports that locks are unsupported, move
 the database to a local disk. Leave the database's `.guard` file in place.
 
@@ -68,12 +76,45 @@ The replacement database keeps the original file's owner, group,
 permissions, and access control list (ACL). If kkt cannot preserve and
 verify that access, the upgrade stops before replacing the database.
 The error names the file. Inspect its ACL with `getfacl` or `ls -le` on
-macOS before retrying. On Linux, kkt also copies other extended attributes
-and warns about any it could not keep.
+macOS before retrying. On Linux and macOS, kkt also copies other extended
+attributes and warns about any it could not keep.
+
+The upgraded file must take the original's place, so kkt refuses an
+upgrade it could not finish before it makes a backup or a copy. Using only
+the name of its staging folder (`<database>.staging`), it makes a file
+beside the database and removes it, then makes the staging folder and, in
+it, gives one file the database's ACL and renames another over it, as the
+upgrade will. It refuses where the
+database's ACL denies deleting it (`everyone deny delete`, say, on macOS),
+where its directory's ACL denies adding or deleting files
+(`everyone deny add_file` or `delete_child`), or where the file or its
+directory is marked immutable or append-only (`chflags` on macOS,
+`chattr` on Linux). The error says what to change. Remove the entry or
+flag, let kkt upgrade, then put it back.
+
+kkt can always remove the files an upgrade makes, whatever ACL they were
+given or their directory has, and it touches nothing beside the database
+but the staging folder's name. If something there cannot be removed even
+so, every start stops, and its error names it, the ACL entry that denies
+it where there is one, and how to remove it. A start killed between
+making its check file at `<database>.staging` and writing kkt's mark in it
+leaves an empty file there, which kkt cannot tell from one of yours: it
+keeps the file and asks you to move it.
+
+The first thing kkt puts in a staging folder it makes is a file holding its
+mark. It removes a folder at `<database>.staging` only if that mark is
+there, and then only the files it makes there, and the folder once they are
+gone. A folder with no mark, empty or not, or one that holds anything else,
+kkt leaves as it is: every start stops, names it, and asks you to move it.
+That includes a folder left by an interrupted upgrade of 2.0.0-rc.1, which
+made no mark, and the empty folder left by a start killed between making
+the folder and writing its mark.
 
 Allow free space for both the backup and the staged upgrade. The server
-warns if available space on the database disk is below about 2.4 times the
-combined size of the database file and its WAL. If `upgrade-backups` is on a
+warns if available space on the database disk is below about 3 times the
+combined size of the database file and its WAL. The upgraded database file
+can be about twice its old size, because SQLite keeps the space the old
+tables used and fills it as the database grows. If `upgrade-backups` is on a
 separate disk, check the available space there as well. A backup or upgrade
 failure stops startup. If the backup fails, the old schema stays in place.
 If the migration fails, check the log before deciding whether to restore.
@@ -156,11 +197,13 @@ and leave any marks from an interrupted upgrade for `kkt serve`.
 ## Restoring
 
 1. Stop the server and any other command using the database.
-2. Remove the database's `-wal`, `-shm` and `-journal` files and its
-   `.staging` directory, if present. For `kashkeshet.db`, remove
-   `kashkeshet.db-wal`, `kashkeshet.db-shm`, `kashkeshet.db-journal`
-   and `kashkeshet.db.staging` beside it. For a custom database name, add
-   the same suffixes to that name.
+2. Remove the database's `-wal`, `-shm` and `-journal` files, if present.
+   For `kashkeshet.db`, remove `kashkeshet.db-wal`, `kashkeshet.db-shm` and
+   `kashkeshet.db-journal` beside it. For a custom database name, add the
+   same suffixes to that name. If a `.staging` directory is beside it
+   (`kashkeshet.db.staging`) and holds no `made-by-kkt` file, or holds
+   files you do not recognize, move it elsewhere rather than removing it:
+   it may hold your files. kkt removes its own when the server starts.
 3. Copy the backup's `kashkeshet.db` over the database file. If the copy
    fails, keep the server stopped and retry the restore.
 4. If the config or keys were lost too, restore the backup's `config.toml`,
@@ -190,7 +233,7 @@ Stop the server before switching versions. If the upgrade log says the
 database was unchanged, reinstall the [1.1.0 binary](releases.md#installing-110)
 and start it with the existing database. If the failed attempt made a
 migration backup, the server removes it unless it replaced an identical
-earlier backup.
+earlier backup, and the log says so.
 
 An upgraded database requires the newer version of kkt. If 1.1.0 opens
 the upgraded file, startup stops with
