@@ -20,29 +20,27 @@ compatible glibc. Windows binaries and a Homebrew tap are not published yet.
 To build from source instead, use the pinned Rust toolchain and run
 `cargo install --path . --locked`.
 
-### Installing the 2.0.0 release candidate
-
-Release candidates use a tag-specific installer. GitHub's `latest` URL
-selects a stable release.
+Release candidates use a tag-specific installer; GitHub's `latest` URL is
+for stable releases. To install v2.0.0 specifically:
 
 ```sh
-curl -fsSL https://github.com/sam-mfb/kashkeshet/releases/download/v2.0.0-rc.1/kashkeshet-installer.sh | sh
-kkt --version # kashkeshet 2.0.0-rc.1
+curl -fsSL https://github.com/sam-mfb/kashkeshet/releases/download/v2.0.0/kashkeshet-installer.sh | sh
+kkt --version # kashkeshet 2.0.0
 ```
 
-`kkt upgrade` uses the version of the binary you run for either a service
-or a managed Docker install. Install the candidate explicitly before using
-it to upgrade a server. See [Before an upgrade](backup.md#before-an-upgrade).
+Next: run `kkt setup` to set up this machine, or `kkt upgrade` to upgrade a
+server running here (client-only machines need no further step). Read
+[Before an upgrade](backup.md#before-an-upgrade) before upgrading a 1.1.0
+server.
 
 ### Installing 1.1.0
+
+To go back to 1.1.0 (see [Returning to 1.1.0](backup.md#returning-to-110)):
 
 ```sh
 curl -fsSL https://github.com/sam-mfb/kashkeshet/releases/download/v1.1.0/kashkeshet-installer.sh | sh
 kkt --version # kashkeshet 1.1.0
 ```
-
-Next: run `kkt setup` to set up this machine, or `kkt upgrade` to upgrade a
-server running here (client-only machines need no further step).
 
 ## Container image
 
@@ -61,7 +59,7 @@ For example, download and verify the Linux x86_64 archive before unpacking
 it (replace the example version with a published release):
 
 ```sh
-VERSION=v2.0.0-rc.1
+VERSION=v2.0.0
 ARCHIVE=kashkeshet-x86_64-unknown-linux-gnu.tar.xz
 gh release download "$VERSION" -R sam-mfb/kashkeshet --pattern "$ARCHIVE" --pattern "$ARCHIVE.sha256"
 grep . "$ARCHIVE.sha256" | sha256sum -c - # on macOS: grep . "$ARCHIVE.sha256" | shasum -a 256 -c -
@@ -132,17 +130,18 @@ the binary and its recorded provenance then report that version too.
 | `1.0.0-rc.4` | `v1.0.0-rc.4` | Pre-release; use its tag-specific installer |
 | `1.0.0` | `v1.0.0` | Stable |
 | `1.1.0-rc.1` | `v1.1.0-rc.1` | Pre-release; use its tag-specific installer |
-| `1.1.0` | `v1.1.0` | Stable; available through `releases/latest` |
+| `1.1.0` | `v1.1.0` | Stable |
 | `2.0.0-rc.1` | `v2.0.0-rc.1` | Pre-release; use its tag-specific installer |
+| `2.0.0` | `v2.0.0` | Stable; available through `releases/latest` |
 
 The validated `0.1.0-rc.1` candidate was followed by stable `0.1.0`,
 then `0.2.0`, `0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.6.0`, `0.7.0`
 and `0.8.0`. The validated `0.9.0-rc.1` candidate was followed by stable
 `0.9.0`, then `0.10.0`. The validated `1.0.0-rc.4` candidate was followed
-by stable `1.0.0`, and the validated `1.1.0-rc.1` candidate by stable
-`1.1.0`.
+by stable `1.0.0`, the validated `1.1.0-rc.1` candidate by stable
+`1.1.0`, and the validated `2.0.0-rc.1` candidate by stable `2.0.0`.
 The current Cargo version and its matching release tag are
-`2.0.0-rc.1` and `v2.0.0-rc.1`.
+`2.0.0` and `v2.0.0`.
 Do not override a version mismatch with `--force-tag`.
 
 The four targets build natively on `macos-15`, `macos-15-intel`,
@@ -159,7 +158,7 @@ version of dist and run:
 
 ```sh
 # The tag to check: `v` and the Cargo version.
-TAG=v2.0.0-rc.1
+TAG=v2.0.0
 dist plan --output-format=json
 python3 .github/scripts/check-release-tag.py "$TAG"
 dist plan --tag="$TAG" --output-format=json
