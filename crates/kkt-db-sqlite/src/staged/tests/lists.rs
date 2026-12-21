@@ -61,6 +61,9 @@ mod linux {
         attribute(path, c"system.posix_acl_access")
     }
 
+    /// An attribute that decides nothing about access.
+    pub const LABEL: &CStr = c"user.label";
+
     fn c_path(path: &Path) -> CString {
         CString::new(path.as_os_str().as_bytes()).expect("a path")
     }
@@ -106,11 +109,18 @@ mod linux {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::{Path, io};
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
     use std::process::Command;
 
     fn chmod(entry: &str, path: &Path) -> io::Result<()> {
+        change_list("+a", entry, path)
+    }
+
+    fn change_list(how: &str, entry: &str, path: &Path) -> io::Result<()> {
         let out = Command::new("/bin/chmod")
-            .args(["+a", entry])
+            .args([how, entry])
             .arg(path)
             .output()?;
         if out.status.success() {
@@ -127,6 +137,105 @@ mod macos {
 
     pub fn give(file: &Path) -> io::Result<()> {
         chmod("everyone allow read", file)
+    }
+
+    /// An entry on a file or folder, until this is dropped.
+    pub struct Denied(&'static str, PathBuf);
+
+    /// Gives `path` the entry, such as `everyone deny delete`.
+    pub fn deny(entry: &'static str, path: &Path) -> io::Result<Denied> {
+        chmod(entry, path)?;
+        Ok(Denied(entry, path.to_path_buf()))
+    }
+
+    pub fn deny_delete(file: &Path) -> io::Result<Denied> {
+        deny("everyone deny delete", file)
+    }
+
+    impl Drop for Denied {
+        fn drop(&mut self) {
+            // So that the test's folder can be removed; the file may be
+            // gone already, which is fine.
+            if let Err(e) = change_list("-a", self.0, &self.1)
+                && self.1.exists()
+            {
+                eprintln!("could not take the entry off {}: {e}", self.1.display());
+            }
+        }
+    }
+
+    fn c_path(path: &Path) -> CString {
+        CString::new(path.as_os_str().as_bytes()).expect("a path")
+    }
+
+    fn chflags(path: &Path, flags: libc::c_uint) -> io::Result<()> {
+        // SAFETY: the path ends in a zero byte.
+        if unsafe { libc::chflags(c_path(path).as_ptr(), flags) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// The file is marked immutable, until this is dropped.
+    pub struct Fixed(PathBuf);
+
+    pub fn fix(path: &Path) -> io::Result<Fixed> {
+        chflags(path, libc::UF_IMMUTABLE)?;
+        Ok(Fixed(path.to_path_buf()))
+    }
+
+    impl Drop for Fixed {
+        fn drop(&mut self) {
+            if let Err(e) = chflags(&self.0, 0) {
+                eprintln!("could not clear the flag of {}: {e}", self.0.display());
+            }
+        }
+    }
+
+    /// An attribute that decides nothing about access.
+    pub const LABEL: &CStr = c"com.example.label";
+
+    pub fn set_attribute(path: &Path, name: &CStr, value: &[u8]) -> io::Result<()> {
+        // SAFETY: both texts end in a zero byte, and `value` is only read,
+        // for its own length.
+        let done = unsafe {
+            libc::setxattr(
+                c_path(path).as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        if done == 0 {
+            Ok(())
+        } else {
+            let e = io::Error::last_os_error();
+            Err(match e.raw_os_error() {
+                Some(libc::ENOTSUP) => io::Error::new(io::ErrorKind::Unsupported, e),
+                _ => e,
+            })
+        }
+    }
+
+    pub fn attribute(path: &Path, name: &CStr) -> Option<Vec<u8>> {
+        let mut value = vec![0_u8; 4_096];
+        // SAFETY: both texts end in a zero byte, and at most the buffer's
+        // length is written to it.
+        let length = unsafe {
+            libc::getxattr(
+                c_path(path).as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        value.truncate(usize::try_from(length).ok()?);
+        Some(value)
     }
 
     pub fn give_new_files_in(folder: &Path) -> io::Result<()> {

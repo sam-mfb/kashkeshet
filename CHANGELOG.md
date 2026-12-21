@@ -18,12 +18,22 @@ the section for `X.Y.Z`.
   Keep them stopped until the upgrade finishes. On the first start, kkt
   backs up the database and upgrades a copy. It checks the copy before
   replacing the database. The server starts answering once the upgrade is done.
+  A program left waiting for the database while the upgrade
+  replaced it, such as one with a busy timeout, can then write files for
+  the old file beside the new one, and SQLite finds the database
+  malformed. If kkt reports a malformed database after an upgrade, stop
+  every program that uses it, restore the backup that upgrade made
+  ([Restoring](docs/backup.md#restoring)), and upgrade again. A hard link
+  to the database keeps the old file, not the upgraded one.
 - **Allow time and disk space for the upgrade.** On Linux ARM64 with
   generated 1.1.0 databases, the server was ready in about 4 seconds for
   100,000 messages, 12 seconds for 300,000, and 40 seconds for a million.
   These times include the backup and the migration. A million-message
-  upgrade can take a minute or more on other systems. Allow about 2.4
+  upgrade can take a minute or more on other systems. Allow about 3
   times the combined size of the database file and its WAL in free space.
+  The upgraded database file can be about twice its old size, because
+  SQLite keeps the space the old tables used and fills it as the database
+  grows.
   On a filesystem without `flock`, the upgrade refuses and leaves the
   database unchanged. Leave the database's `.guard` file in place.
   [Backup and upgrade guide](docs/backup.md#before-an-upgrade)
@@ -52,8 +62,12 @@ the section for `X.Y.Z`.
 - **An upgrade preserves who can use the database file.** The replacement
   keeps the original's owner, group, permissions, and access control list
   (ACL). If its access cannot be preserved and verified, the upgrade
-  stops before replacing the database. On Linux, kkt also copies other
-  extended attributes and warns about any it could not keep.
+  stops before replacing the database. On Linux and macOS, kkt also copies
+  other extended attributes and warns about any it could not keep. If the
+  database cannot be replaced at all, because its ACL or its folder's
+  denies it, or it is marked immutable or append-only, the upgrade refuses
+  before it makes a backup or a copy, and says what to change. A file an
+  upgrade made that cannot be removed is named, with how to remove it.
 - **A successful upgrade keeps its new backup.** It counts toward the backup
   limit and is kept even if the system clock puts its name before older
   backups. Older backups are pruned after a successful upgrade. For a

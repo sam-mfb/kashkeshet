@@ -38,7 +38,7 @@ sst show docs/architecture/kkt-map.toml --page target/tmp/kkt-map.html
 
 `--page` does not create the folder it writes into, hence the `mkdir`. It
 writes the map as one HTML file that loads nothing from the network.
-The page is not checked in: it is about 11 MB, and `sst show` rebuilds it from
+The page is not checked in: it is about 14 MB, and `sst show` rebuilds it from
 the map.
 
 ## Regenerating it
@@ -69,20 +69,18 @@ records kkt's commit, but not sst's.
 
 | kkt-map.toml made at | sharsheret commit |
 |---|---|
+| ac83d34f (`v2`, for 2.0.0) | 3a48a90 |
 | e8014cd1 (2.0.0-rc.1) | d40c610 |
 | 0ed5653d (`next`, after 1.1.0) | d40c610 |
 | 8bc805dc (`next`) | ce20f5d |
 
-The 2.0.0 candidate map uses `concerns.json` for crate judgments and
-carries earlier route judgments forward where the source evidence still
-matches. The refresh reviews new direct uses, implementations, and value
-flows. Every route has a relationship judgment or a recorded reason for
-setting it aside. Declaration locations for generated files outside the
-checkout are omitted.
-
-The `2.0.0-rc.1` map was made at `e8014cd1`. The code that opens and
-upgrades the database, the product endpoints and `kkt-fake-product` have
-changed since, so its entries for them may be out of date.
+The map made at `ac83d34f` keeps the crate judgments of the `2.0.0-rc.1`
+map, which match `concerns.json`: sst's `--reuse-answers` copied them from
+that map's workbook. sst dropped most of the route judgments, since it
+finds a route by its number and the numbers change with the code, so Claude
+Code judged every route piece again. Every route has a relationship judgment or a
+recorded reason for setting it aside. Declaration locations in generated
+files, which are not in the repository, are omitted.
 
 ## Layers and kinds
 

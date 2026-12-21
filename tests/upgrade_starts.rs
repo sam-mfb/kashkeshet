@@ -19,6 +19,8 @@ use tokio::process::{Child, Command};
 const OLD_KKT: &str = "KKT_TEST_KKT_1_1_0";
 const KKT: &str = env!("CARGO_BIN_EXE_kkt");
 const MARK: &str = "upgrade-unfinished";
+/// What the check's file at the staging folder's name holds.
+const CHECK_MARK: &[u8] = b"kkt upgrade check: kkt removes this file\n";
 const TIMES: usize = 20;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -235,6 +237,99 @@ async fn failed_starts_leave_every_backup_and_take_no_space() {
     }
 }
 
+/// A failed start that removes the backup it made says so, after the line
+/// that named it.
+#[tokio::test]
+async fn a_failed_starts_log_says_its_backup_was_removed() {
+    let install = Install::new("removal-said");
+    install.break_it();
+    let said = install.fails().await;
+    let made = said
+        .lines()
+        .find_map(|line| line.split_once("backed up the database to "))
+        .and_then(|(_, rest)| rest.split_once(" before upgrading"))
+        .map(|(made, _)| made.to_owned())
+        .unwrap_or_else(|| panic!("no backup named in {said}"));
+    assert!(!Path::new(&made).exists(), "{said}");
+    let removed = format!("removed the backup {made}, since the upgrade failed");
+    let at = |what: &str| {
+        said.find(what)
+            .unwrap_or_else(|| panic!("no {what:?} in {said}"))
+    };
+    assert!(at(&made) < at(&removed), "{said}");
+}
+
+/// macOS can deny deleting a file in its access list, and the upgraded file
+/// must take the old one's place. Each start refuses before it backs up or
+/// copies anything, and never stops a later one: once the entry is gone, the
+/// next start upgrades.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_list_that_denies_replacing_the_database_stops_each_start_before_its_backup() {
+    for (entry, on_folder) in [
+        ("everyone deny delete", false),
+        ("everyone deny delete_child", true),
+    ] {
+        denied_starts(entry, on_folder).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn denied_starts(entry: &str, on_folder: bool) {
+    let install = Install::new(if on_folder {
+        "deny-delete-child"
+    } else {
+        "deny-delete"
+    });
+    let on = if on_folder {
+        install.home.canonicalize().expect("the folder")
+    } else {
+        install.db.clone()
+    };
+    let chmod = |how: &str| {
+        std::process::Command::new("/bin/chmod")
+            .args([how, entry])
+            .arg(&on)
+            .output()
+            .expect("run chmod")
+    };
+    let given = chmod("+a");
+    if !given.status.success() {
+        let said = String::from_utf8_lossy(&given.stderr);
+        assert!(
+            std::env::var_os("KKT_TEST_ACL_REQUIRED").is_none(),
+            "KKT_TEST_ACL_REQUIRED is set, and this disk keeps no access lists: {said}"
+        );
+        eprintln!("SKIPPED: this disk keeps no access lists: {said}");
+        return;
+    }
+    let held: i64 = Connection::open(&install.db)
+        .and_then(|c| c.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)))
+        .expect("the old messages");
+
+    let mut first = None;
+    for _ in 0..3 {
+        let said = install.fails().await;
+        assert!(said.contains("could not replace"), "{entry}: {said}");
+        assert!(said.contains("the database was not changed"), "{said}");
+        assert!(!said.contains("backed up the database"), "{said}");
+        assert!(!said.contains("the backup made before"), "{said}");
+        assert!(install.names(|_| true).is_empty());
+        let now = everything(&install.home);
+        assert!(!now.keys().any(|path| name(path).contains(".staging")));
+        assert!(
+            first.get_or_insert(now.clone()) == &now,
+            "a start left something"
+        );
+    }
+
+    let taken = chmod("-a");
+    assert!(taken.status.success(), "{taken:?}");
+    install.serves(Path::new(KKT), &install.db).await;
+    assert_eq!(install.names(|_| true).len(), 1);
+    assert_eq!(install.messages(), held);
+}
+
 /// Killed while it upgrades, a start leaves its backup; the next one makes
 /// its own and removes that one, which holds the same.
 #[tokio::test]
@@ -289,8 +384,9 @@ async fn starts_that_fail_after_one_was_killed_keep_one_backup() {
     let install = Install::new("killed-then-failed");
     install.break_it();
     install.add_messages(3_000, 200);
-    let staging = install.db.with_file_name("kkt.db.staging");
-    install.killed_when(|| staging.exists()).await;
+    // The copy, which only the upgrade makes, after the backup.
+    let copy = install.db.with_file_name("kkt.db.staging").join("main.db");
+    install.killed_when(|| copy.exists()).await;
     let held = |name: &String| {
         let database = install.folder().join(name).join("kashkeshet.db");
         std::fs::read(database).expect("the backup")
@@ -304,6 +400,117 @@ async fn starts_that_fail_after_one_was_killed_keep_one_backup() {
         assert_eq!(left.len(), 1, "{left:?}");
         assert_eq!(install.marked(), left);
         assert!(held(&left[0]) == before, "it holds something else");
+    }
+}
+
+/// A start killed while it checks that the database could be replaced,
+/// with its file at the staging folder's name marked, has made no backup.
+/// The next start clears the file away, and when its own upgrade then
+/// fails, no backup is left and the database is as it was. The start
+/// waits there, as the test asks, until it is killed.
+#[tokio::test]
+async fn a_start_killed_during_its_check_leaves_nothing_the_next_one_keeps() {
+    use std::os::unix::process::ExitStatusExt;
+    let install = Install::new("killed-check");
+    install.break_it();
+    let before = std::fs::read(&install.db).expect("the database");
+    let staging = install.db.with_file_name("kkt.db.staging");
+    let never = install.home.join("never-made");
+
+    let mut start = install.this_version();
+    start
+        .env(kkt_db_sqlite::testing::PAUSE_AFTER_CHECK_FILE, &never)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child: Child = start.spawn().expect("start kkt");
+    within(async {
+        while std::fs::read(&staging).ok().as_deref() != Some(CHECK_MARK) {
+            assert!(child.try_wait().expect("ask").is_none(), "it ended first");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    child.start_kill().expect("kill kkt");
+    let ended = within(child.wait()).await.expect("wait for kkt");
+    assert_eq!(ended.signal(), Some(9), "{ended}");
+
+    assert_eq!(
+        std::fs::read(&staging).expect("the check's file"),
+        CHECK_MARK
+    );
+    assert!(install.names(|_| true).is_empty(), "a backup was made");
+
+    install.fails().await;
+
+    assert!(!staging.exists(), "the check's file is still there");
+    assert!(install.names(|_| true).is_empty(), "a backup was left");
+    assert!(
+        std::fs::read(&install.db).expect("the database") == before,
+        "it changed"
+    );
+}
+
+/// An operator's file at the staging folder's name is not kkt's: every
+/// start and command refuses, saying to move it, and it stays as it was.
+#[tokio::test]
+async fn an_operators_file_at_the_staging_name_is_kept() {
+    let install = Install::new("in-the-way");
+    let staging = install.db.with_file_name("kkt.db.staging");
+    std::fs::write(&staging, "the operator's").expect("a file");
+    let said = install.fails().await;
+    let in_the_way = format!("{} is in the way", staging.display());
+    assert!(said.contains(&in_the_way), "{said}");
+    assert!(said.contains("move it elsewhere"), "{said}");
+    assert!(install.names(|_| true).is_empty(), "a backup was made");
+
+    std::fs::remove_file(&staging).expect("moved");
+    install.serves(Path::new(KKT), &install.db).await;
+    std::fs::write(&staging, "the operator's").expect("a file");
+    let mut list = Command::new(KKT);
+    list.args(["agent", "list", "--db"])
+        .arg(&install.db)
+        .own_home(&install.home);
+    let out = within(list.output()).await.expect("run kkt");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains(&in_the_way), "{said}");
+    assert_eq!(
+        std::fs::read(&staging).expect("still there"),
+        b"the operator's"
+    );
+}
+
+/// An operator's folder at the staging folder's name is not touched,
+/// whether it is empty, holds only a file named as kkt's copy, or holds
+/// files and folders of its own: a command refuses, naming it.
+#[tokio::test]
+async fn an_operators_folder_at_the_staging_name_is_kept() {
+    for kind in ["empty", "copy", "more"] {
+        let install = Install::new(&format!("folder-in-the-way-{kind}"));
+        install.serves(Path::new(KKT), &install.db).await;
+        let staging = install.db.with_file_name("kkt.db.staging");
+        std::fs::create_dir(&staging).expect("a folder");
+        if kind != "empty" {
+            std::fs::write(staging.join("main.db"), "the operator's").expect("a file");
+        }
+        if kind == "more" {
+            std::fs::create_dir(staging.join("sub")).expect("a folder");
+            std::fs::write(staging.join("notes.txt"), "the operator's").expect("a file");
+            std::fs::write(staging.join("sub").join("inside"), "the operator's").expect("a file");
+        }
+        let before = everything(&staging);
+
+        let mut list = Command::new(KKT);
+        list.args(["agent", "list", "--db"])
+            .arg(&install.db)
+            .own_home(&install.home);
+        let out = within(list.output()).await.expect("run kkt");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{kind}: {said}");
+        let named = format!("{} is in the way", staging.display());
+        assert!(said.contains(&named), "{kind}: {said}");
+        assert!(staging.is_dir(), "{kind}: the folder is gone");
+        assert_eq!(everything(&staging), before, "{kind}: the folder changed");
     }
 }
 
@@ -340,8 +547,9 @@ async fn starts_killed_while_they_back_up_leave_at_most_one_partial_copy() {
 async fn a_killed_starts_backup_that_differs_is_kept_after_a_restore() {
     let install = Install::new("restored");
     install.add_messages(3_000, 200);
-    let staging = install.db.with_file_name("kkt.db.staging");
-    install.killed_when(|| staging.exists()).await;
+    // The copy, which only the upgrade makes, after the backup.
+    let copy = install.db.with_file_name("kkt.db.staging").join("main.db");
+    install.killed_when(|| copy.exists()).await;
     let killed = install.marked();
     copy_fixture(&install.db);
     let older = install.earlier("kkt-20200101T000000.000Z-v1.1.0");

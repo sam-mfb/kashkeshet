@@ -128,6 +128,12 @@ impl Locked {
             })
     }
 
+    /// Refuses, before anything is made, an upgrade whose new file could
+    /// not take this one's place.
+    pub fn check(&self) -> Result<(), UpgradeError> {
+        self.lock.check()
+    }
+
     /// As [`copy`], to the new file `to`.
     pub fn copy_to(&self, to: &Path) -> Result<(), kkt_backup_os::CopyError> {
         Ok(self.lock.copy_to(to)?)

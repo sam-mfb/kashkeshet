@@ -197,6 +197,15 @@ async fn upgrade(
         return Ok(());
     };
     let database = named(path).map_err(refused)?;
+    // A database that cannot be upgraded gets no backup.
+    if let Err(source) = locked.check() {
+        return Err(OpenError::Upgrade {
+            report,
+            upgrade: pending,
+            source: Box::new(source),
+            backup: None,
+        });
+    }
     warn_if_space_is_short(path, report);
     let own = back_up(
         path,
@@ -220,7 +229,13 @@ async fn upgrade(
     );
     let not_kept = match locked.upgrade() {
         Ok(not_kept) => not_kept,
-        Err(source) => return Err(failed(own, pending, source, report).await),
+        Err(source) => {
+            // The new file is in place: what it lacks is said as after a success.
+            for attribute in source.not_kept() {
+                report.log(Level::Warn, format_args!("{attribute}"));
+            }
+            return Err(failed(own, pending, source, report).await);
+        }
     };
     for attribute in not_kept {
         report.log(Level::Warn, format_args!("{attribute}"));
@@ -339,7 +354,17 @@ async fn failed(
         // The task writes into the backup's folder.
         wait_for_highest(own.recorded, report).await;
         match BACKUPS.remove_marked(backup) {
-            Ok(()) => kept = None,
+            Ok(()) => {
+                // The log named it when it was made.
+                report.log(
+                    Level::Info,
+                    format_args!(
+                        "removed the backup {}, since the upgrade failed and did not change the database",
+                        backup.display()
+                    ),
+                );
+                kept = None;
+            }
             Err(e) => report.log(
                 Level::Warn,
                 format_args!("could not remove the backup of the failed upgrade: {e}"),
@@ -418,7 +443,7 @@ fn named(path: &Path) -> Result<PathBuf, BackupError> {
 }
 
 /// Says so if the disk may not hold the backup and the upgraded copy, which
-/// together take about 2.4 times the database. A guess, so it stops nothing.
+/// together take about 3 times the database. A guess, so it stops nothing.
 fn warn_if_space_is_short(path: &Path, report: Report) {
     let mut log_file = path.as_os_str().to_owned();
     log_file.push("-wal");
@@ -441,7 +466,7 @@ fn warn_if_space_is_short(path: &Path, report: Report) {
 /// The bytes an upgrade of a database of `held` bytes needs, when `free` is
 /// less.
 fn space_short(held: u64, free: u64) -> Option<u64> {
-    let needed = held / 5 * 12;
+    let needed = held.saturating_mul(3);
     (free < needed).then_some(needed)
 }
 
@@ -548,8 +573,8 @@ mod tests {
     }
 
     #[test]
-    fn space_is_short_below_2_4_times_the_database() {
-        assert_eq!(space_short(1_000, 2_400), None);
-        assert_eq!(space_short(1_000, 2_399), Some(2_400));
+    fn space_is_short_below_3_times_the_database() {
+        assert_eq!(space_short(1_000, 3_000), None);
+        assert_eq!(space_short(1_000, 2_999), Some(3_000));
     }
 }

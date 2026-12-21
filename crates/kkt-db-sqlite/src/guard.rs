@@ -48,7 +48,7 @@ pub(crate) enum GuardError {
     #[error("another kkt process is upgrading this database; try again once it has finished")]
     Upgrading,
     #[error(
-        "an earlier upgrade of this database was interrupted, and finishing it failed: {0}; the next open tries again"
+        "an earlier upgrade of this database was interrupted, and finishing it failed: {0}; each open tries this first, and stops until it succeeds"
     )]
     Unfinished(#[source] StepError),
     #[error(transparent)]
@@ -62,8 +62,11 @@ impl From<GuardError> for DbError {
 }
 
 pub(crate) fn guard_path(db: &Path) -> PathBuf {
-    beside(db, ".guard")
+    beside(db, GUARD)
 }
+
+/// What the guard file's name adds to the database's.
+pub(crate) const GUARD: &str = ".guard";
 
 /// The file SQLite opens for `db`, with symlinks followed, as SQLite
 /// follows them: its `-wal`, and so its guard and staging folder, sit
@@ -153,6 +156,17 @@ fn pause() {
     std::thread::sleep(BETWEEN_TRIES);
 }
 
+/// Why the guard file at `path` could not be had. Permission refused for
+/// one that is not there means its folder refuses new files.
+fn locking_failed(path: &Path, source: io::Error) -> StepError {
+    match path.try_exists() {
+        Ok(false) if source.kind() == ErrorKind::PermissionDenied => {
+            StepError::making(path, source)
+        }
+        _ => StepError::file("lock", path, source),
+    }
+}
+
 impl Guard {
     /// The guard exclusive, or `None` if it is still held after the wait.
     /// `db` is a [`real_path`].
@@ -174,7 +188,7 @@ impl Guard {
             true,
             locking.exclusive,
         )
-        .map_err(|source| StepError::file("lock", &path, source))
+        .map_err(|source| locking_failed(&path, source))
     }
 
     /// The guard shared, for an open of the database at `path`, once no
@@ -195,7 +209,12 @@ impl Guard {
                 if let Some(_guard) =
                     Guard::try_exclusive(&db, locking).map_err(GuardError::Guard)?
                 {
-                    staged::recover(&db).map_err(GuardError::Unfinished)?;
+                    staged::recover(&db).map_err(|e| match e {
+                        StepError::InTheWay(_) | StepError::FolderInTheWay(_) => {
+                            GuardError::Guard(e)
+                        }
+                        e => GuardError::Unfinished(e),
+                    })?;
                     continue;
                 }
             } else {
@@ -214,7 +233,7 @@ impl Guard {
                     // Not to be made, or its folder is missing, which
                     // SQLite says when it opens the database.
                     Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-                    Err(e) => return Err(GuardError::Guard(StepError::file("lock", &path, e))),
+                    Err(e) => return Err(GuardError::Guard(locking_failed(&path, e))),
                 }
             }
             pause();
