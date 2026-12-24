@@ -25,7 +25,7 @@ mod viewing;
 
 pub use gate::{Admit, Gate, SignIn, SignInRefused, Viewer};
 #[cfg(feature = "multi_org")]
-pub use redirect::{OpenAccess, Redirect, RedirectGate, RedirectSignIn};
+pub use redirect::{Redirect, RedirectGate, RedirectRefused, RedirectSignIn};
 pub use sessions::{Access, Held, Session, SessionEnd, Sessions, WEB_SESSION_ID_CHARS};
 pub use settings::{MAX_WEB_PAGE_MESSAGES, PageLimits, Problem, Settings};
 
@@ -288,8 +288,9 @@ pub fn router<S: Held>(
 /// - Signing out ends the session, so an open feed fails its next
 ///   check and ends.
 ///
-/// Refused with [`OpenAccess`] when `sessions` were made with
-/// [`Access::Open`]: this page is always behind sign-in.
+/// Refused with [`RedirectRefused`] when `sessions` were made with
+/// [`Access::Open`] or `sign_in`'s cookie names, callback path,
+/// pending lifetime or pending limit are not valid.
 #[cfg(feature = "multi_org")]
 pub fn router_with_redirect<S: Held>(
     api: Arc<dyn OperatorApi>,
@@ -299,10 +300,8 @@ pub fn router_with_redirect<S: Held>(
     log: Arc<dyn Log>,
     settings: Settings,
     sign_in: RedirectSignIn,
-) -> Result<Router, OpenAccess> {
-    if sessions.access() == Access::Open {
-        return Err(OpenAccess);
-    }
+) -> Result<Router, RedirectRefused> {
+    sign_in.check(sessions.access())?;
     let forms: Arc<dyn Forms> = Arc::new(GateForms {
         gate: gate.clone() as Arc<dyn Gate<SignedIn = S>>,
         sessions: sessions.clone(),
@@ -314,7 +313,10 @@ pub fn router_with_redirect<S: Held>(
         gate: gate.clone(),
         sessions: sessions.clone(),
         api: api.clone(),
-        pending: Arc::new(redirect::Pending::new(sign_in.pending_lifetime)),
+        pending: Arc::new(redirect::Pending::new(
+            sign_in.pending_lifetime,
+            sign_in.max_pending,
+        )),
         sign_in: sign_in.clone(),
         log: log.clone(),
     });

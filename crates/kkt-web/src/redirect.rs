@@ -11,12 +11,13 @@
 //! viewer must still be the viewer the request began with.
 
 use crate::gate::{Admit, Gate, SignIn, SignInRefused, Viewer};
-use crate::sessions::{Held, Session, Sessions};
-use crate::sign_in::{self, EVENTS_PATH};
+use crate::sessions::{Access, Held, Session, Sessions};
+use crate::sign_in::{self, EVENTS_PATH, LOGIN_PATH};
 use crate::viewing::ViewerApi;
-use crate::{ErrorPage, page};
+use crate::{ANNOUNCEMENT_PATH, ErrorPage, lanes, page};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::uri::PathAndQuery;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures::future::BoxFuture;
@@ -40,6 +41,19 @@ pub enum Redirect {
 /// holds the round trip; the gate owns what the trip means: where the
 /// viewer goes, what is kept meanwhile, and who the callback admits.
 ///
+/// The page ties the browser's pending cookie to the `pending` bytes
+/// [`RedirectGate::start_redirect`] returned and hands `pending` back
+/// at most once, without reading `query` or `pending` itself. The gate
+/// must therefore tie the provider's callback to that same pending
+/// sign-in: [`RedirectGate::start_redirect`] puts fresh per-sign-in
+/// correlation material drawn from injected randomness into `location`
+/// and keeps the matching secrets and expectations in `pending` (such
+/// as an unpredictable `state`, a PKCE verifier, and an ID-token
+/// `nonce`), and [`RedirectGate::finish_redirect`] checks `query` (and
+/// any token exchanged from it) against `pending`, returning
+/// [`SignIn::Refused`] on any mismatch so a callback from another
+/// sign-in cannot sign this browser in.
+///
 /// When a sign-in fails, the page tells the browser one fixed
 /// sentence and logs only which step failed and a fixed kind of
 /// failure. It never logs the gate's text, which can hold a query, a
@@ -47,11 +61,15 @@ pub enum Redirect {
 /// itself, from inside these calls.
 pub trait RedirectGate: Gate {
     /// Where to send a viewer who must sign in, and what to keep until
-    /// they return to the callback.
+    /// they return to the callback. `location` and `pending` must carry
+    /// fresh per-sign-in binding material so [`RedirectGate::finish_redirect`]
+    /// can verify that the callback belongs to this sign-in.
     fn start_redirect(&self) -> BoxFuture<'_, Redirect>;
 
     /// Who the returning viewer is, from the callback's raw query text
-    /// and what [`RedirectGate::start_redirect`] kept. The answer is a
+    /// and what [`RedirectGate::start_redirect`] kept. Must verify that
+    /// `query` (and any token exchanged from it) matches `pending`, and
+    /// refuse with [`SignIn::Refused`] if it does not. The answer is a
     /// [`SignIn`], as a key's answer is.
     fn finish_redirect<'a>(
         &'a self,
@@ -62,7 +80,8 @@ pub trait RedirectGate: Gate {
 
 /// One listener's sign-in-by-redirect settings: the cookie names and
 /// the callback path are the deployer's, so two listeners on one
-/// machine need not share them.
+/// machine need not share them. Checked by
+/// [`router_with_redirect`](crate::router_with_redirect).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedirectSignIn {
     /// The cookie that carries a session ID on this listener.
@@ -72,8 +91,13 @@ pub struct RedirectSignIn {
     /// Where the provider sends the viewer back, as the deployer
     /// exposes it, such as `/auth/callback`.
     pub callback_path: String,
-    /// How long a pending sign-in is kept.
+    /// How long a pending sign-in is kept. Must be greater than zero.
     pub pending_lifetime: Duration,
+    /// How many pending sign-ins this listener keeps at once. Must be
+    /// at least `1`; when full after expired entries are pruned, new
+    /// sign-ins are refused with `503` and `Retry-After` rather than
+    /// evicting sign-ins already under way.
+    pub max_pending: usize,
     /// Whether this listener is reached over HTTPS, from the
     /// configured public address: both of its cookies are marked
     /// `Secure`. It is never read from a request, whose `Host` a
@@ -81,12 +105,120 @@ pub struct RedirectSignIn {
     pub secure: bool,
 }
 
-/// Sessions made with `Access::Open`, handed to
-/// [`router_with_redirect`](crate::router_with_redirect), which serves
-/// no open page.
-#[derive(Debug, thiserror::Error)]
-#[error("the page needs sessions that require sign-in")]
-pub struct OpenAccess;
+/// Why [`router_with_redirect`](crate::router_with_redirect) refused to
+/// build the redirect page.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RedirectRefused {
+    /// Sessions were made with [`Access::Open`], which serves no
+    /// sign-in page.
+    #[error("the page needs sessions that require sign-in")]
+    OpenAccess,
+    /// `session_cookie` or `pending_cookie` is empty or holds a byte an
+    /// HTTP cookie name (`token`) may not hold.
+    #[error("{which} is not a valid HTTP cookie name")]
+    InvalidCookieName { which: &'static str },
+    /// `session_cookie` or `pending_cookie` uses `__Host-` or
+    /// `__Secure-` while `secure` is `false`.
+    #[error("{which} uses a __Host- or __Secure- prefix, which requires secure = true")]
+    InsecureCookiePrefix { which: &'static str },
+    /// `session_cookie` and `pending_cookie` name the same cookie, so
+    /// setting or clearing one would overwrite the other.
+    #[error("session_cookie and pending_cookie must have different names")]
+    DuplicateCookieNames,
+    /// `callback_path` is not a plain relative route path, or collides
+    /// with a path the page itself serves.
+    #[error("callback_path is not a valid, unreserved route path")]
+    InvalidCallbackPath,
+    /// `pending_lifetime` is zero, so every pending sign-in would
+    /// expire before its callback could arrive.
+    #[error("pending_lifetime must be greater than zero")]
+    ZeroPendingLifetime,
+    /// `max_pending` is zero, so no pending sign-in could be kept.
+    #[error("max_pending must be at least 1")]
+    ZeroMaxPending,
+}
+
+impl RedirectSignIn {
+    pub(crate) fn check(&self, access: Access) -> Result<(), RedirectRefused> {
+        if access == Access::Open {
+            return Err(RedirectRefused::OpenAccess);
+        }
+        check_cookie_name("session_cookie", &self.session_cookie, self.secure)?;
+        check_cookie_name("pending_cookie", &self.pending_cookie, self.secure)?;
+        if self.session_cookie == self.pending_cookie {
+            return Err(RedirectRefused::DuplicateCookieNames);
+        }
+        check_callback_path(&self.callback_path)?;
+        if self.pending_lifetime.is_zero() {
+            return Err(RedirectRefused::ZeroPendingLifetime);
+        }
+        if self.max_pending == 0 {
+            return Err(RedirectRefused::ZeroMaxPending);
+        }
+        Ok(())
+    }
+}
+
+/// Whether `byte` is an RFC 9110 `tchar`, the alphabet of an HTTP
+/// cookie name (`token`).
+fn is_cookie_name_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+            | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+    )
+}
+
+fn check_cookie_name(which: &'static str, name: &str, secure: bool) -> Result<(), RedirectRefused> {
+    if name.is_empty() || !name.bytes().all(is_cookie_name_byte) {
+        return Err(RedirectRefused::InvalidCookieName { which });
+    }
+    if !secure {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("__host-") || lower.starts_with("__secure-") {
+            return Err(RedirectRefused::InsecureCookiePrefix { which });
+        }
+    }
+    Ok(())
+}
+
+fn check_callback_path(path: &str) -> Result<(), RedirectRefused> {
+    if !path.starts_with('/')
+        || path.len() <= 1
+        || path.ends_with('/')
+        || path.contains("//")
+        || !path
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'?' | b'#' | b'\\' | b'{' | b'}'))
+    {
+        return Err(RedirectRefused::InvalidCallbackPath);
+    }
+    let Ok(parsed) = path.parse::<PathAndQuery>() else {
+        return Err(RedirectRefused::InvalidCallbackPath);
+    };
+    if parsed.query().is_some() || parsed.as_str() != path {
+        return Err(RedirectRefused::InvalidCallbackPath);
+    }
+    let reserved = matches!(
+        path,
+        "/" | LOGIN_PATH
+            | LOGOUT_PATH
+            | EVENTS_PATH
+            | "/history"
+            | ANNOUNCEMENT_PATH
+            | "/instructions"
+            | lanes::LANES_PATH
+            | "/stale-agents"
+            | "/stale-agents/hide"
+            | "/channels/create"
+    ) || path.starts_with("/channels/")
+        || path.starts_with("/agents/")
+        || path.starts_with("/lanes/");
+    if reserved {
+        return Err(RedirectRefused::InvalidCallbackPath);
+    }
+    Ok(())
+}
 
 /// What one pending sign-in keeps: the gate's state and where the
 /// viewer was going.
@@ -96,32 +228,51 @@ struct PendingState {
     put_at: kkt_clock::Time,
 }
 
-/// Pending sign-ins, taken back exactly once and only within their
-/// lifetime.
+/// Pending sign-ins, capped at `max`, taken back exactly once and only
+/// within their lifetime. When full after expired entries are pruned,
+/// new entries are refused rather than evicting live ones.
 pub(crate) struct Pending {
     lifetime: Duration,
+    max: usize,
     states: Mutex<HashMap<String, PendingState>>,
 }
 
 impl Pending {
-    pub(crate) fn new(lifetime: Duration) -> Pending {
+    pub(crate) fn new(lifetime: Duration, max: usize) -> Pending {
         Pending {
             lifetime,
+            max,
             states: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Prunes expired entries and checks whether there is room for a
+    /// new pending sign-in at `now`. Returns `Err(retry_after_secs)`
+    /// when `max` live entries are already held.
+    pub(crate) fn has_room(&self, now: kkt_clock::Time) -> Result<(), u64> {
+        let mut states = self.states();
+        states.retain(|_, state| self.within_lifetime(state, now));
+        if states.len() >= self.max {
+            return Err(self.retry_after(&states, now));
+        }
+        Ok(())
+    }
+
     /// Keeps `pending` and its return path under `id`, timed by the
-    /// sessions' clock, as `now`.
-    pub(crate) fn put(
+    /// sessions' clock, as `now`, unless `max` live entries are already
+    /// held after pruning expired ones. Never evicts a live entry.
+    pub(crate) fn try_put(
         &self,
         id: String,
         pending: Vec<u8>,
         return_path: String,
         now: kkt_clock::Time,
-    ) {
+    ) -> Result<(), u64> {
         let mut states = self.states();
         states.retain(|_, state| self.within_lifetime(state, now));
+        if states.len() >= self.max && !states.contains_key(&id) {
+            return Err(self.retry_after(&states, now));
+        }
         states.insert(
             id,
             PendingState {
@@ -130,6 +281,24 @@ impl Pending {
                 put_at: now,
             },
         );
+        Ok(())
+    }
+
+    /// Whole seconds (at least `1`) until the earliest-expiring live
+    /// entry leaves `states`.
+    fn retry_after(&self, states: &HashMap<String, PendingState>, now: kkt_clock::Time) -> u64 {
+        let remaining = states
+            .values()
+            .map(|state| {
+                let age = (now - state.put_at).to_std().unwrap_or(Duration::ZERO);
+                self.lifetime.saturating_sub(age)
+            })
+            .min()
+            .unwrap_or(self.lifetime);
+        let secs = remaining
+            .as_secs()
+            .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+        secs.max(1)
     }
 
     /// Takes the state under `id` back, once. An unknown or expired ID
@@ -253,6 +422,11 @@ pub(crate) fn return_path(uri: &axum::http::Uri, callback_path: &str) -> String 
 pub(crate) const SIGN_IN_FAILED: &str =
     "Signing in did not work. Please go back to the page you wanted and try again.";
 
+/// What a viewer is told when `max_pending` sign-ins are already in
+/// flight.
+const SIGN_IN_BUSY: &str =
+    "Too many sign-ins are already under way. Please wait a moment and try again.";
+
 /// Records that a sign-in failed: which step, and a fixed kind. The
 /// gate's own text is never logged — it can hold a query, a code or a
 /// token — so the product's gate logs its own detail.
@@ -265,6 +439,42 @@ fn log_failure(log: &Arc<dyn Log>, step: &'static str, kind: &'static str) {
     );
 }
 
+fn append_header(response: &mut Response, log: &dyn Log, name: HeaderName, value: &str) {
+    match HeaderValue::from_str(value) {
+        Ok(value) => {
+            response.headers_mut().append(name, value);
+        }
+        Err(error) => {
+            log.record(
+                Level::Error,
+                module_path!(),
+                format_args!("could not encode response header"),
+                &[
+                    Field::display("header", &name),
+                    Field::display("error", &error),
+                ],
+            );
+        }
+    }
+}
+
+fn too_many_pending(log: &Arc<dyn Log>, retry_after_secs: u64) -> Response {
+    log.record(
+        Level::Warn,
+        module_path!(),
+        format_args!("refused to start a redirect sign-in: pending sign-ins are at the limit"),
+        &[Field::display("retry_after_s", &retry_after_secs)],
+    );
+    let mut response = redirect_error(log, StatusCode::SERVICE_UNAVAILABLE, SIGN_IN_BUSY);
+    append_header(
+        &mut response,
+        log.as_ref(),
+        header::RETRY_AFTER,
+        &retry_after_secs.to_string(),
+    );
+    response
+}
+
 /// Sends a viewer who must sign in on the redirect round trip, or
 /// shows why that cannot start. Never a key form: this page has none.
 pub(crate) async fn begin_redirect<S: Held>(
@@ -272,27 +482,43 @@ pub(crate) async fn begin_redirect<S: Held>(
     return_path: String,
     _headers: &HeaderMap,
 ) -> Response {
+    if let Err(retry_after) = site.pending.has_room(site.sessions.now()) {
+        return too_many_pending(&site.log, retry_after);
+    }
     match site.gate.start_redirect().await {
         Redirect::To { location, pending } => {
+            let Ok(location) = HeaderValue::from_str(&location) else {
+                log_failure(&site.log, "start", "invalid_location");
+                return redirect_error(
+                    &site.log,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    SIGN_IN_FAILED,
+                );
+            };
             let id = site.sessions.new_id();
-            site.pending
-                .put(id.clone(), pending, return_path, site.sessions.now());
-            (
-                StatusCode::SEE_OTHER,
-                [
-                    (header::LOCATION, location),
-                    (
-                        header::SET_COOKIE,
-                        pending_cookie(
-                            &site.sign_in,
-                            &id,
-                            site.sign_in.pending_lifetime,
-                            site.sign_in.secure,
-                        ),
-                    ),
-                ],
-            )
-                .into_response()
+            let Ok(cookie) = HeaderValue::from_str(&pending_cookie(
+                &site.sign_in,
+                &id,
+                site.sign_in.pending_lifetime,
+                site.sign_in.secure,
+            )) else {
+                log_failure(&site.log, "start", "invalid_cookie");
+                return redirect_error(
+                    &site.log,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    SIGN_IN_FAILED,
+                );
+            };
+            if let Err(retry_after) =
+                site.pending
+                    .try_put(id, pending, return_path, site.sessions.now())
+            {
+                return too_many_pending(&site.log, retry_after);
+            }
+            let mut response = StatusCode::SEE_OTHER.into_response();
+            response.headers_mut().insert(header::LOCATION, location);
+            response.headers_mut().append(header::SET_COOKIE, cookie);
+            response
         }
         Redirect::NotOffered => {
             log_failure(&site.log, "start", "not_offered");
@@ -324,10 +550,12 @@ pub(crate) fn redirect_error(log: &Arc<dyn Log>, status: StatusCode, message: &s
 /// callback carries it while other sites' requests do not.
 fn pending_cookie(sign_in: &RedirectSignIn, id: &str, lifetime: Duration, secure: bool) -> String {
     let secure = if secure { " Secure;" } else { "" };
+    let max_age = lifetime
+        .as_secs()
+        .saturating_add(u64::from(lifetime.subsec_nanos() > 0));
     format!(
-        "{}={id}; Path=/; HttpOnly; SameSite=Lax;{secure} Max-Age={}",
+        "{}={id}; Path=/; HttpOnly; SameSite=Lax;{secure} Max-Age={max_age}",
         sign_in.pending_cookie,
-        lifetime.as_secs()
     )
 }
 
@@ -363,29 +591,39 @@ fn clear_pending_cookie(sign_in: &RedirectSignIn) -> String {
     )
 }
 
+/// Whether `request` can begin a browser sign-in round trip: only a
+/// `GET` for a page other than the live event feed. Non-`GET` requests
+/// and the live feed get `401` and store no pending state.
+fn can_redirect_to_sign_in(request: &Request) -> bool {
+    *request.method() == Method::GET && request.uri().path() != EVENTS_PATH
+}
+
 /// Lets a request through only once the gate admits its viewer, with
 /// the application in that viewer's swarm on the request, as
 /// `viewing::admit` does for the key page. A viewer who must sign in
-/// goes on the redirect round trip instead of to a key form, or gets
-/// `401` on the live feed, which cannot redirect. A refused viewer
-/// gets `403` and the reason.
+/// on a `GET` page request goes on the redirect round trip instead of
+/// to a key form; non-`GET` requests and the live feed get `401` and
+/// store no pending sign-in. A refused viewer gets `403` and the
+/// reason.
 ///
 /// Before the answer is sent, the same session is asked about again:
 /// it must still admit the same viewer the request began with, or the
-/// answer is discarded and the viewer goes on the round trip instead.
-/// The live feed checks before each of its notices instead.
+/// answer is discarded and the viewer goes on the round trip (on
+/// `GET`) or gets `401` (otherwise). The live feed checks before each
+/// of its notices instead.
 pub(crate) async fn admit_redirect<S: Held>(
     State(site): State<Arc<RedirectSite<S>>>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let headers = request.headers().clone();
+    let can_redirect = can_redirect_to_sign_in(&request);
     let session_id = sign_in::session_cookie_named(&headers, &site.sign_in.session_cookie);
     // Admission on this page requires a live session of its own: a
     // gate that would admit a request with none is never asked.
     let session = site.sessions.session(session_id.as_deref());
     if !matches!(session, Session::Live(_)) {
-        if request.uri().path() == EVENTS_PATH {
+        if !can_redirect {
             return (StatusCode::UNAUTHORIZED, "sign in first").into_response();
         }
         let path = return_path(request.uri(), &site.sign_in.callback_path);
@@ -413,13 +651,13 @@ pub(crate) async fn admit_redirect<S: Held>(
             let response = next.run(request).await;
             if is_feed || recheck.passes().await {
                 response
-            } else {
+            } else if can_redirect {
                 begin_redirect(&site, wanted, &headers).await
+            } else {
+                (StatusCode::UNAUTHORIZED, "sign in first").into_response()
             }
         }
-        Admit::No(reason) if request.uri().path() == EVENTS_PATH => {
-            (StatusCode::UNAUTHORIZED, reason).into_response()
-        }
+        Admit::No(reason) if !can_redirect => (StatusCode::UNAUTHORIZED, reason).into_response(),
         Admit::No(_) => {
             let path = return_path(request.uri(), &site.sign_in.callback_path);
             begin_redirect(&site, path, &headers).await
@@ -487,6 +725,7 @@ pub(crate) async fn callback<S: Held>(
     let taken = pending_id
         .as_deref()
         .and_then(|id| site.pending.take(id, site.sessions.now()));
+    let clear = clear_pending_cookie(&site.sign_in);
     let Some((pending, return_path)) = taken else {
         let mut response = redirect_error(
             &site.log,
@@ -494,26 +733,28 @@ pub(crate) async fn callback<S: Held>(
             "this sign-in link has expired or was already used; \
              go back to the page you wanted and sign in again",
         );
-        response.headers_mut().append(
-            header::SET_COOKIE,
-            clear_pending_cookie(&site.sign_in)
-                .parse()
-                .expect("a cookie this page made"),
-        );
+        append_header(&mut response, site.log.as_ref(), header::SET_COOKIE, &clear);
         return response;
     };
     match site.gate.finish_redirect(&query, pending).await {
         SignIn::Admitted(holder) => {
             let session_id = site.sessions.start(holder);
-            let mut response =
-                (StatusCode::SEE_OTHER, [(header::LOCATION, return_path)]).into_response();
+            let mut response = StatusCode::SEE_OTHER.into_response();
+            append_header(
+                &mut response,
+                site.log.as_ref(),
+                header::LOCATION,
+                &return_path,
+            );
             for cookie in [
                 session_cookie(&site.sign_in, &session_id, site.sessions.lifetime()),
-                clear_pending_cookie(&site.sign_in),
+                clear,
             ] {
-                response.headers_mut().append(
+                append_header(
+                    &mut response,
+                    site.log.as_ref(),
                     header::SET_COOKIE,
-                    cookie.parse().expect("a cookie this page made"),
+                    &cookie,
                 );
             }
             response
@@ -521,12 +762,7 @@ pub(crate) async fn callback<S: Held>(
         SignIn::Refused(_reason) => {
             log_failure(&site.log, "callback", "refused");
             let mut response = redirect_error(&site.log, StatusCode::UNAUTHORIZED, SIGN_IN_FAILED);
-            response.headers_mut().append(
-                header::SET_COOKIE,
-                clear_pending_cookie(&site.sign_in)
-                    .parse()
-                    .expect("a cookie this page made"),
-            );
+            append_header(&mut response, site.log.as_ref(), header::SET_COOKIE, &clear);
             response
         }
     }
@@ -536,6 +772,7 @@ pub(crate) async fn callback<S: Held>(
 /// sends them on the round trip at once. A change, so it needs the
 /// form token, as signing out on the key page does.
 pub(crate) async fn logout_redirect(
+    State(log): State<Arc<dyn Log>>,
     State(forms): State<Arc<dyn crate::viewing::Forms>>,
     headers: HeaderMap,
     change: Result<crate::change::Change<crate::change::NoFields>, Response>,
@@ -559,15 +796,9 @@ pub(crate) async fn logout_redirect(
             forms.sign_out(id);
         }
     }
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::LOCATION, "/".to_string()),
-            (
-                header::SET_COOKIE,
-                clear_session_cookie(forms.session_cookie_name(), forms.cookie_secure()),
-            ),
-        ],
-    )
-        .into_response()
+    let cleared = clear_session_cookie(forms.session_cookie_name(), forms.cookie_secure());
+    let mut response = StatusCode::SEE_OTHER.into_response();
+    append_header(&mut response, log.as_ref(), header::LOCATION, "/");
+    append_header(&mut response, log.as_ref(), header::SET_COOKIE, &cleared);
+    response
 }

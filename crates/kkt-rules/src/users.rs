@@ -37,6 +37,9 @@ impl Users for Rules {
                 .write(move |store, swarm| {
                     require_org(store, swarm, operator.as_ref(), &org)?;
                     let time = at.to_text();
+                    // User IDs are server-wide and drawn by the product from injected
+                    // randomness, never taken from a caller (`kkt_api_admin::Users`),
+                    // so the refusal names no org.
                     if !store.insert_user(&org, &user, &time, run_id)? {
                         return Err(RuleError::invalid("the user already exists"));
                     }

@@ -24,7 +24,9 @@ pub(crate) fn require_org(
     Ok(())
 }
 
-/// Swarm IDs are server-wide. Check and insert in the same write.
+/// Swarm IDs are server-wide and drawn by the product from injected
+/// randomness, never taken from a caller (`kkt_api_admin::Orgs`), so the
+/// refusal names no org. Check and insert in the same write.
 pub(crate) fn insert_new_swarm(
     store: &Writer<'_>,
     org: &OrgId,

@@ -521,11 +521,12 @@ async fn user_announcement_can_be_saved_by_self_or_an_admin_in_scope() {
 }
 
 #[tokio::test]
-async fn duplicate_swarm_ids_are_refused_without_exposing_their_org() {
+async fn duplicate_product_chosen_ids_are_refused_server_wide_without_naming_an_org() {
     let (db, rules) = product_rules().await;
     let main = OrgId::main();
     let other_org = OrgId::new("org_other");
     let other_swarm = SwarmId::new("sw_other");
+    let other_user = UserId::new("user_other");
     let server = operator(Scope::Server, Permission::Change);
     rules
         .create_org(
@@ -536,11 +537,12 @@ async fn duplicate_swarm_ids_are_refused_without_exposing_their_org() {
         .await
         .unwrap();
     rules
-        .create_swarm_in(
-            Actor::Operator(server.clone()),
-            Via("swarms".into()),
+        .create_user(
+            Some(Actor::Operator(server.clone())),
+            Via("users".into()),
             other_org,
-            other_swarm.clone(),
+            other_user.clone(),
+            Some(other_swarm.clone()),
         )
         .await
         .unwrap();
@@ -575,6 +577,19 @@ async fn duplicate_swarm_ids_are_refused_without_exposing_their_org() {
         assert_eq!(direct, RuleError::invalid("the swarm already exists"));
         assert_eq!(personal, direct);
     }
+    for taken in [UserId::main(), other_user] {
+        let duplicate = rules
+            .create_user(
+                Some(admin.clone()),
+                Via("users".into()),
+                main.clone(),
+                taken,
+                Some(SwarmId::new("sw_unused")),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate, RuleError::invalid("the user already exists"));
+    }
     let after = rules
         .changes(&server, Scope::Server, 20, None)
         .await
@@ -583,6 +598,12 @@ async fn duplicate_swarm_ids_are_refused_without_exposing_their_org() {
     assert_eq!(after, before);
     assert!(
         db.read(move |store| store.user_org(&user))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.read(|store| store.org_in(&SwarmId::new("sw_unused")))
             .await
             .unwrap()
             .is_none()
