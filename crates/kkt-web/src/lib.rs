@@ -75,12 +75,14 @@ const WEB_STALE_HOURS: &[u32] = &[1, 2, 6, 24, 72, 168];
 const WEB_STALE_DEFAULT_HOURS: u32 = 24;
 
 /// What every page shares: the gate's forms (for form tokens), whether to
-/// offer a logout button, and the page's settings.
+/// offer a logout button, whether the page offers key-mode avatar controls,
+/// and the page's settings.
 #[derive(Clone)]
 struct Site {
     gate: Arc<dyn Forms>,
     log: Arc<dyn Log>,
     sign_out: bool,
+    avatar_controls: bool,
     settings: Settings,
 }
 
@@ -106,6 +108,7 @@ struct Pages {
     gate: Arc<dyn Forms>,
     log: Arc<dyn Log>,
     sign_out: bool,
+    avatar_controls: bool,
     settings: Settings,
     /// The level this response has read at, for the redirect page's
     /// final recheck. Only sign-in by redirect tracks it.
@@ -124,6 +127,7 @@ impl FromRequestParts<Site> for Pages {
                 gate: site.gate.clone(),
                 log: site.log.clone(),
                 sign_out: site.sign_out,
+                avatar_controls: site.avatar_controls,
                 settings: site.settings,
                 #[cfg(feature = "multi_org")]
                 required_level: parts.extensions.get::<redirect::RequiredLevel>().cloned(),
@@ -177,6 +181,36 @@ impl Pages {
     }
 }
 
+/// The page routes both [`router`] and [`router_with_redirect`] serve.
+fn shared_pages() -> Router<Site> {
+    Router::new()
+        .route("/", get(index))
+        .route("/channels/create", post(create_channel))
+        .route("/channels/{id}", get(channel))
+        .route("/channels/{id}/messages", get(earlier_messages))
+        .route("/channels/{id}/purpose", post(set_purpose))
+        .route("/channels/{id}/visibility", post(set_visibility))
+        .route("/channels/{id}/members/add", post(add_member))
+        .route("/channels/{id}/members/remove", post(remove_member))
+        .route("/channels/{id}/owner", post(set_owner))
+        .route("/channels/{id}/hide", post(hide_channel))
+        .route("/agents/{handle}", get(agent))
+        .route("/stale-agents", get(stale_agents))
+        .route("/history", get(history))
+        .route(
+            ANNOUNCEMENT_PATH,
+            get(server_announcement).post(save_server_announcement),
+        )
+        // A second address for the page, which bookmarks may hold.
+        .route("/instructions", get(old_announcement_address))
+        .route(
+            lanes::LANES_PATH,
+            get(lanes::lanes).post(lanes::create_lane),
+        )
+        .route("/lanes/{name}", get(lanes::lane).post(lanes::save_lane))
+        .route("/lanes/{name}/retire", post(lanes::retire_lane))
+}
+
 /// The web page. Every route checks the `Host` against `hosts`. `gate` is
 /// asked who is viewing every page and the event stream, given the session
 /// the request presents, and each viewer reads and changes `api` in the
@@ -209,38 +243,14 @@ pub fn router<S: Held>(
         gate: forms.clone(),
         log: log.clone(),
         sign_out: sign_in_required,
+        avatar_controls: true,
         settings,
     };
-    let pages = Router::new()
-        .route("/", get(index))
-        .route("/channels/create", post(create_channel))
-        .route("/channels/{id}", get(channel))
-        .route("/channels/{id}/messages", get(earlier_messages))
-        .route("/channels/{id}/purpose", post(set_purpose))
-        .route("/channels/{id}/visibility", post(set_visibility))
-        .route("/channels/{id}/members/add", post(add_member))
-        .route("/channels/{id}/members/remove", post(remove_member))
-        .route("/channels/{id}/owner", post(set_owner))
-        .route("/channels/{id}/hide", post(hide_channel))
-        .route("/agents/{handle}", get(agent))
+    let pages = shared_pages()
         .route("/agents/{handle}/hide", post(hide_agent))
         .route("/agents/{handle}/recovery-code", post(new_recovery_code))
-        .route("/stale-agents", get(stale_agents))
         .route("/stale-agents/hide", post(hide_stale_agents))
-        .route("/history", get(history))
         .route(sign_in::EVENTS_PATH, get(events))
-        .route(
-            ANNOUNCEMENT_PATH,
-            get(server_announcement).post(save_server_announcement),
-        )
-        // A second address for the page, which bookmarks may hold.
-        .route("/instructions", get(old_announcement_address))
-        .route(
-            lanes::LANES_PATH,
-            get(lanes::lanes).post(lanes::create_lane),
-        )
-        .route("/lanes/{name}", get(lanes::lane).post(lanes::save_lane))
-        .route("/lanes/{name}/retire", post(lanes::retire_lane))
         .route_layer(middleware::from_fn_with_state(viewing, viewing::admit::<S>))
         .with_state(state.clone());
     let site = if sign_in_required {
@@ -262,10 +272,11 @@ pub fn router<S: Held>(
 }
 
 /// The web page behind sign-in by redirect, for a product built on
-/// the shared crates whose people sign in through a provider. The
-/// pages, their HTML and their routes are the ones [`router`] serves;
-/// the differences are how a viewer gets in and how long an answer is
-/// trusted:
+/// the shared crates whose people sign in through a provider. It
+/// serves the shared pages of [`router`], leaving out hiding avatars
+/// and issuing recovery codes, which a product governs itself; the
+/// other differences are how a viewer gets in and how long an answer
+/// is trusted:
 ///
 /// - There is no key form and no `/login`. A viewer the gate does not
 ///   admit is sent on the gate's redirect round trip, and back to the
@@ -311,37 +322,11 @@ pub fn router_with_redirect<S: Held>(
         gate: forms.clone(),
         log: log.clone(),
         sign_out: true,
+        avatar_controls: false,
         settings,
     };
-    let pages = Router::new()
-        .route("/", get(index))
-        .route("/channels/create", post(create_channel))
-        .route("/channels/{id}", get(channel))
-        .route("/channels/{id}/messages", get(earlier_messages))
-        .route("/channels/{id}/purpose", post(set_purpose))
-        .route("/channels/{id}/visibility", post(set_visibility))
-        .route("/channels/{id}/members/add", post(add_member))
-        .route("/channels/{id}/members/remove", post(remove_member))
-        .route("/channels/{id}/owner", post(set_owner))
-        .route("/channels/{id}/hide", post(hide_channel))
-        .route("/agents/{handle}", get(agent))
-        .route("/agents/{handle}/hide", post(hide_agent))
-        .route("/agents/{handle}/recovery-code", post(new_recovery_code))
-        .route("/stale-agents", get(stale_agents))
-        .route("/stale-agents/hide", post(hide_stale_agents))
-        .route("/history", get(history))
+    let pages = shared_pages()
         .route(sign_in::EVENTS_PATH, get(events_with_recheck))
-        .route(
-            ANNOUNCEMENT_PATH,
-            get(server_announcement).post(save_server_announcement),
-        )
-        .route("/instructions", get(old_announcement_address))
-        .route(
-            lanes::LANES_PATH,
-            get(lanes::lanes).post(lanes::create_lane),
-        )
-        .route("/lanes/{name}", get(lanes::lane).post(lanes::save_lane))
-        .route("/lanes/{name}/retire", post(lanes::retire_lane))
         .route_layer(middleware::from_fn_with_state(
             site.clone(),
             redirect::admit_redirect::<S>,
@@ -416,6 +401,7 @@ struct IndexPage {
     window_secs: u64,
     /// The stretches they are counted in, in seconds.
     bucket_secs: u64,
+    avatar_controls: bool,
     sign_out: bool,
     form_token: String,
 }
@@ -450,6 +436,7 @@ struct AgentPage {
     channels: Vec<ChannelInfo>,
     message_count: i64,
     memory: Vec<kkt_api_agent::MemoryEntry>,
+    avatar_controls: bool,
     sign_out: bool,
     form_token: String,
 }
@@ -633,6 +620,7 @@ async fn index(pages: Pages, Query(params): Query<IndexParams>, headers: HeaderM
                     now: o.now,
                     window_secs: WEB_ACTIVITY_WINDOW.as_secs(),
                     bucket_secs: WEB_ACTIVITY_BUCKET.as_secs(),
+                    avatar_controls: pages.avatar_controls,
                     sign_out: pages.sign_out,
                     form_token: pages.form_token(&headers),
                 },
@@ -999,6 +987,7 @@ struct StalePage {
     agents: Vec<StaleAgent>,
     /// What hiding did, when the page follows it.
     outcome: Option<Outcome>,
+    avatar_controls: bool,
     sign_out: bool,
     form_token: String,
 }
@@ -1155,6 +1144,7 @@ async fn stale_page(
                 hours,
                 agents,
                 outcome,
+                avatar_controls: pages.avatar_controls,
                 sign_out: pages.sign_out,
                 form_token: pages.form_token(headers),
             },
@@ -1214,6 +1204,7 @@ async fn agent(pages: Pages, Path(handle): Path<String>, headers: HeaderMap) -> 
                 channels: v.channels,
                 message_count: v.message_count,
                 memory: v.memory,
+                avatar_controls: pages.avatar_controls,
                 sign_out: pages.sign_out,
                 form_token: pages.form_token(&headers),
             },

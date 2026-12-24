@@ -956,10 +956,14 @@ async fn assert_direct_changes(db: &Db, kinds: &[&str]) {
 }
 
 async fn product_rules() -> (Db, Rules) {
-    product_rules_with_clock(Arc::new(FixedClock::new(now()))).await
+    started_rules_with_clock(Arc::new(FixedClock::new(now())), true).await
 }
 
-async fn product_rules_with_clock(clock: Arc<FixedClock>) -> (Db, Rules) {
+async fn core_rules_with_clock(clock: Arc<FixedClock>) -> (Db, Rules) {
+    started_rules_with_clock(clock, false).await
+}
+
+async fn started_rules_with_clock(clock: Arc<FixedClock>, product: bool) -> (Db, Rules) {
     let db = crate::testing::database().unwrap();
     let rules = crate::startup::start_rules(
         NewServerRun {
@@ -978,7 +982,7 @@ async fn product_rules_with_clock(clock: Arc<FixedClock>) -> (Db, Rules) {
             wording: Arc::new(DefaultWording),
         },
         retention(),
-        true,
+        product,
     )
     .await
     .unwrap();

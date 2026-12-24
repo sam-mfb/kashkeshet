@@ -41,8 +41,13 @@ async fn a_hidden_avatar_is_missing_as_a_parent_and_as_an_initiator() {
     let hidden = make_avatar(&product, swarm.clone(), owner.clone(), "hidden-parent").await;
     let visible = make_avatar(&product, swarm.clone(), owner.clone(), "visible-parent").await;
     product
-        .rules
-        .hide_agent(Actor::Operator(admin()), hidden.handle.clone())
+        .atomic
+        .apply(
+            Initiator::Operator(admin()),
+            via("deactivate"),
+            deactivate(&hidden.handle),
+            Box::new(|_, _| Ok(())),
+        )
         .await
         .unwrap();
 

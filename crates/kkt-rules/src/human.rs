@@ -202,6 +202,11 @@ impl Rules {
     /// never again. A revoked agent cannot be reclaimed, so gets none.
     pub async fn new_recovery_code(&self, operator: &Operator, handle: String) -> Result<String> {
         self.may(operator, Permission::IssueRecoveryCodes, Scope::Swarm)?;
+        if self.inner.product {
+            return Err(RuleError::invalid(
+                "recovery codes are not issued on a product",
+            ));
+        }
         let code = auth::recovery_code(self.inner.deps.entropy.as_ref());
         let hash = auth::hash_token(&code);
         let operator = operator.clone();

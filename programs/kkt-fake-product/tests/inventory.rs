@@ -35,10 +35,11 @@
 mod client;
 
 use client::{Answer, Client, Event};
-use kkt_api_agent::SwarmId;
+use kkt_api_admin::{AtomicChange, Initiator, Via};
+use kkt_api_agent::{Scope, SwarmId};
 use kkt_clock::Clock;
 use kkt_clock_system::SystemClock;
-use kkt_fake_product::{Bearers, Product, Settings, main, org_of, other, second};
+use kkt_fake_product::{Bearers, Product, Settings, main, operator, org_of, other, second};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -193,7 +194,7 @@ async fn ok(client: &Client, bearer: &str, tool: &str, arguments: Value) -> Valu
 }
 
 /// Seeds `swarm` over HTTP, as its agents and its operator.
-async fn seed(client: &Client, swarm: SwarmId, tag: &'static str) -> Seeded {
+async fn seed(product: &Product, client: &Client, swarm: SwarmId, tag: &'static str) -> Seeded {
     let bearer = Bearers::agents(&swarm);
     // The org's lane, unless another of its swarms made it.
     let admin = Bearers::admin(&swarm);
@@ -305,13 +306,24 @@ async fn seed(client: &Client, swarm: SwarmId, tag: &'static str) -> Seeded {
     )
     .await;
 
-    // The operator hides an agent.
-    let operator = client.sign_in(Bearers::operator(&swarm)).await;
-    let page = format!("/agents/{}", a3.handle);
-    let (status, _) = client
-        .form(&operator, &page, &format!("{page}/hide"), &[])
-        .await;
-    assert_eq!(status, StatusCode::SEE_OTHER, "hid {}", a3.handle);
+    // The product deactivates an avatar.
+    product
+        .rules
+        .atomic
+        .apply(
+            Initiator::Operator(operator(&swarm, Scope::Swarm)),
+            Via("deactivate".into()),
+            AtomicChange::Deactivate {
+                handle: a3.handle.clone(),
+                words: format!(
+                    "The operator hid {} and revoked its access. Its messages are kept.",
+                    a3.handle
+                ),
+            },
+            Box::new(|_, _| Ok(())),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("deactivated {}: {e}", a3.handle));
 
     Seeded {
         swarm,
@@ -758,9 +770,9 @@ async fn nothing_of_one_swarm_reaches_another() {
         feeds.push(client.events(&cookie).await);
     }
     let seeded = [
-        seed(&client, main(), "mainx").await,
-        seed(&client, second(), "secondx").await,
-        seed(&client, other(), "otherx").await,
+        seed(&product, &client, main(), "mainx").await,
+        seed(&product, &client, second(), "secondx").await,
+        seed(&product, &client, other(), "otherx").await,
     ];
 
     // One agent in each swarm waits on its closed channel, and is seen to.
@@ -998,11 +1010,11 @@ async fn run(
     )
     .await;
     let client = Client::new(&product);
-    let own = seed(&client, reader.0.clone(), reader.1).await;
+    let own = seed(&product, &client, reader.0.clone(), reader.1).await;
     let cookie = client.sign_in(Bearers::operator(&own.swarm)).await;
     let mut theirs = Vec::new();
     for (swarm, tag) in foreign {
-        let seeded = seed(&client, swarm.clone(), tag).await;
+        let seeded = seed(&product, &client, swarm.clone(), tag).await;
         theirs.push(seeded.hidden_from(&own));
     }
     let asked = if theirs.is_empty() { probes } else { &theirs };
