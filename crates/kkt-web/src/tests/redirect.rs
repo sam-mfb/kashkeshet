@@ -1080,9 +1080,6 @@ async fn every_write_needs_its_token_and_reads_change_nothing() {
         format!("/channels/{channel}/members/remove"),
         format!("/channels/{channel}/owner"),
         format!("/channels/{channel}/hide"),
-        format!("/agents/{agent}/hide"),
-        format!("/agents/{agent}/recovery-code"),
-        "/stale-agents/hide".to_string(),
         "/announcement".to_string(),
         "/lanes".to_string(),
         "/logout".to_string(),
@@ -1138,6 +1135,107 @@ async fn every_write_needs_its_token_and_reads_change_nothing() {
         before.agents.len(),
         "no agent was hidden"
     );
+}
+
+/// The redirect page neither offers nor serves the key-mode routes that
+/// hide avatars or issue recovery codes, even to a signed-in viewer
+/// presenting a valid form token.
+#[tokio::test]
+async fn avatar_hiding_and_recovery_code_routes_are_absent() {
+    let sources = preview();
+    let sessions = sessions(Access::SignIn);
+    let session = sessions.start("alice".to_string());
+    let token = sessions
+        .form_token(Some(&session))
+        .expect("a live session's form token");
+    let site = router_with_redirect(
+        sources.clone() as Arc<dyn OperatorApi>,
+        AllowedHosts::new(&[]).expect("loopback hosts"),
+        Arc::new(Double::new(Start::ToProvider)),
+        sessions,
+        Arc::new(kkt_log::testing::CapturedLog::default()),
+        Settings::DEFAULT,
+        config(Duration::from_secs(600)),
+    )
+    .expect("sign-in sessions");
+    let operator = kkt_api_sim::preview_viewer().operator;
+    let api = sources.in_swarm_operator(SwarmId::new(PREVIEW_SWARM));
+    let before = api
+        .overview(
+            &operator,
+            crate::WEB_ACTIVITY_WINDOW,
+            crate::WEB_ACTIVITY_BUCKET,
+        )
+        .await
+        .expect("overview");
+    let agent = before
+        .agents
+        .iter()
+        .find(|activity| activity.channels.is_empty())
+        .or_else(|| before.agents.first())
+        .map(|activity| activity.info.handle.clone())
+        .expect("an agent in the preview world");
+
+    for (path, extra) in [
+        (format!("/agents/{agent}/hide"), String::new()),
+        (format!("/agents/{agent}/recovery-code"), String::new()),
+        (
+            "/stale-agents/hide".to_string(),
+            format!("&hours=1&agent_{agent}=yes"),
+        ),
+    ] {
+        let reply = send(
+            &site,
+            post(
+                &path,
+                &[("pro_session", &session)],
+                format!("form_token={token}{extra}"),
+            ),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    for path in [
+        "/".to_string(),
+        format!("/agents/{agent}"),
+        "/stale-agents?hours=1".to_string(),
+    ] {
+        let reply = send(&site, get(&path, &[("pro_session", &session)])).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        for absent in [
+            "/hide\"",
+            "/recovery-code\"",
+            "/stale-agents/hide",
+            "Issue a new recovery code",
+            "Hide agent and revoke access",
+        ] {
+            if absent == "/hide\"" && path.starts_with("/channels/") {
+                continue;
+            }
+            assert!(
+                !reply.body.contains(absent),
+                "{path} must not offer {absent}"
+            );
+        }
+    }
+
+    let after = api
+        .overview(
+            &operator,
+            crate::WEB_ACTIVITY_WINDOW,
+            crate::WEB_ACTIVITY_BUCKET,
+        )
+        .await
+        .expect("overview");
+    let handles = |overview: &kkt_api_operator::Overview| {
+        overview
+            .agents
+            .iter()
+            .map(|activity| activity.info.handle.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(handles(&after), handles(&before), "no agent was hidden");
 }
 
 /// The preview, with a subscription that always fails: for the feed's

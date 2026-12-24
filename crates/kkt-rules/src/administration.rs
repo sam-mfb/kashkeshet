@@ -175,6 +175,11 @@ impl Rules {
     pub async fn hide_agent(&self, actor: Actor, handle: String) -> Result<()> {
         self.may_change(&actor, Scope::Swarm)?;
         let who = self.operator_words(&actor)?;
+        if self.inner.product {
+            return Err(RuleError::invalid(
+                "avatars are deactivated through the product",
+            ));
+        }
         let rules = self.clone();
         let audit = self.change_audit();
         let now = audit.at.to_text();
