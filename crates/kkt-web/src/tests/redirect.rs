@@ -47,6 +47,7 @@ struct Double {
     start: Start,
     after: After,
     asked: Mutex<usize>,
+    started: Mutex<usize>,
     /// With `After::Gone`, admissions from this count on say no.
     no_from: usize,
 }
@@ -57,8 +58,13 @@ impl Double {
             start,
             after: After::Same,
             asked: Mutex::new(0),
+            started: Mutex::new(0),
             no_from: 2,
         }
+    }
+
+    fn started_count(&self) -> usize {
+        *self.started.lock().expect("started count")
     }
 }
 
@@ -112,6 +118,7 @@ impl Gate for Double {
 
 impl RedirectGate for Double {
     fn start_redirect(&self) -> BoxFuture<'_, Redirect> {
+        *self.started.lock().expect("started count") += 1;
         let redirect = match self.start {
             Start::ToProvider => Redirect::To {
                 location: PROVIDER.to_string(),
@@ -146,6 +153,7 @@ fn config(lifetime: Duration) -> RedirectSignIn {
         pending_cookie: "pro_pending".to_string(),
         callback_path: "/auth/callback".to_string(),
         pending_lifetime: lifetime,
+        max_pending: 64,
         secure: false,
     }
 }
@@ -191,6 +199,7 @@ fn build_site(
 struct Reply {
     status: StatusCode,
     location: Option<String>,
+    retry_after: Option<String>,
     cookies: Vec<String>,
     body: String,
 }
@@ -206,6 +215,10 @@ async fn send(site: &Router, request: axum::http::Request<Body>) -> Reply {
         status,
         location: headers
             .get("Location")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string),
+        retry_after: headers
+            .get("Retry-After")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string),
         cookies: headers
@@ -252,9 +265,128 @@ fn open_sessions_are_refused() {
     let Err(error) = refused else {
         panic!("open sessions are refused");
     };
+    assert_eq!(error, RedirectRefused::OpenAccess);
     assert_eq!(
         error.to_string(),
         "the page needs sessions that require sign-in"
+    );
+}
+
+#[test]
+fn redirect_sign_in_settings_are_checked_at_assembly() {
+    let try_build = |sign_in: RedirectSignIn| {
+        router_with_redirect(
+            preview() as Arc<dyn OperatorApi>,
+            AllowedHosts::new(&[]).expect("loopback hosts"),
+            Arc::new(Double::new(Start::ToProvider)),
+            sessions(Access::SignIn),
+            Arc::new(kkt_log::testing::CapturedLog::default()),
+            Settings::DEFAULT,
+            sign_in,
+        )
+    };
+
+    for bad in [
+        "",
+        "bad cookie",
+        "bad;cookie",
+        "bad=cookie",
+        "bad,cookie",
+        "bad\"cookie",
+        "bad\r\ncookie",
+        "non-ascii-é",
+    ] {
+        let mut session = config(Duration::from_secs(600));
+        session.session_cookie = bad.to_string();
+        assert_eq!(
+            try_build(session).err(),
+            Some(RedirectRefused::InvalidCookieName {
+                which: "session_cookie"
+            }),
+            "{bad:?}"
+        );
+        let mut pending = config(Duration::from_secs(600));
+        pending.pending_cookie = bad.to_string();
+        assert_eq!(
+            try_build(pending).err(),
+            Some(RedirectRefused::InvalidCookieName {
+                which: "pending_cookie"
+            }),
+            "{bad:?}"
+        );
+    }
+
+    for prefixed in ["__Host-sess", "__Secure-sess", "__host-sess"] {
+        let mut insecure = config(Duration::from_secs(600));
+        insecure.secure = false;
+        insecure.session_cookie = prefixed.to_string();
+        assert_eq!(
+            try_build(insecure).err(),
+            Some(RedirectRefused::InsecureCookiePrefix {
+                which: "session_cookie"
+            }),
+            "{prefixed}"
+        );
+        let mut secure = config(Duration::from_secs(600));
+        secure.secure = true;
+        secure.session_cookie = prefixed.to_string();
+        assert!(try_build(secure).is_ok(), "{prefixed}");
+    }
+
+    let mut duplicate = config(Duration::from_secs(600));
+    duplicate.pending_cookie = duplicate.session_cookie.clone();
+    assert_eq!(
+        try_build(duplicate).err(),
+        Some(RedirectRefused::DuplicateCookieNames)
+    );
+
+    for bad_path in [
+        "",
+        "auth/callback",
+        "//auth/callback",
+        "/auth//callback",
+        "/auth/callback/",
+        "/auth/callback?x=1",
+        "/auth/callback#frag",
+        "/auth\\callback",
+        "/auth/{id}",
+        "/auth/call back",
+        "/",
+        "/login",
+        "/logout",
+        "/events",
+        "/history",
+        "/announcement",
+        "/instructions",
+        "/lanes",
+        "/stale-agents",
+        "/stale-agents/hide",
+        "/channels/create",
+        "/channels/callback",
+        "/agents/callback",
+        "/lanes/callback",
+    ] {
+        let mut sign_in = config(Duration::from_secs(600));
+        sign_in.callback_path = bad_path.to_string();
+        assert_eq!(
+            try_build(sign_in).err(),
+            Some(RedirectRefused::InvalidCallbackPath),
+            "{bad_path:?}"
+        );
+    }
+
+    let mut zero_lifetime = config(Duration::ZERO);
+    zero_lifetime.max_pending = 8;
+    assert_eq!(
+        try_build(zero_lifetime).err(),
+        Some(RedirectRefused::ZeroPendingLifetime)
+    );
+
+    let mut zero_cap = config(Duration::from_secs(600));
+    zero_cap.max_pending = 0;
+    assert_eq!(
+        try_build(zero_cap).err(),
+        Some(RedirectRefused::ZeroMaxPending)
     );
 }
 
@@ -329,13 +461,21 @@ async fn a_pending_sign_in_is_taken_once_and_not_after_its_lifetime() {
     assert!(!replay.body.contains("name=\"key\""), "no key form");
 
     // And not late: a pending state past its lifetime is refused.
+    let clock = Arc::new(FixedClock::new(start_time()));
+    let timed_sessions = Arc::new(Sessions::new(
+        clock.clone(),
+        Arc::new(SeqEntropy::new(19)),
+        Settings::DEFAULT.session_lifetime,
+        Access::SignIn,
+    ));
     let late = build_site(
         Arc::new(Double::new(Start::ToProvider)),
-        sessions(Access::SignIn),
-        config(Duration::ZERO),
+        timed_sessions,
+        config(Duration::from_secs(60)),
     );
     let start = send(&late, get("/", &[])).await;
     let pending = cookie_value(&start, "pro_pending").expect("a pending ID");
+    clock.advance(kkt_clock::Span::seconds(60));
     let back = send(
         &late,
         get("/auth/callback?code=ok", &[("pro_pending", pending)]),
@@ -1779,4 +1919,153 @@ async fn a_lagged_feed_still_closes_when_its_session_ends() {
         .expect("the feed task");
     assert_eq!(reply.status, StatusCode::OK);
     assert!(!reply.body.contains("event:"), "{}", reply.body);
+}
+
+#[tokio::test]
+async fn only_get_requests_begin_a_pending_sign_in() {
+    let gate = Arc::new(Double::new(Start::ToProvider));
+    let sessions_store = sessions(Access::SignIn);
+    let mut sign_in = config(Duration::from_secs(600));
+    sign_in.max_pending = 1;
+    let site = build_site(gate.clone(), sessions_store.clone(), sign_in.clone());
+
+    for _ in 0..4 {
+        let post_reply = send(&site, post("/channels/create", &[], String::new())).await;
+        assert_eq!(post_reply.status, StatusCode::UNAUTHORIZED);
+        assert!(post_reply.cookies.is_empty());
+        let head = HttpRequest::builder()
+            .method("HEAD")
+            .uri("/history")
+            .header("Host", "localhost")
+            .body(Body::empty())
+            .expect("HEAD request");
+        let head_reply = send(&site, head).await;
+        assert_eq!(head_reply.status, StatusCode::UNAUTHORIZED);
+        assert!(head_reply.cookies.is_empty());
+    }
+    assert_eq!(
+        gate.started_count(),
+        0,
+        "non-GET requests never start a redirect"
+    );
+
+    // Even when a live session loses access during or before a POST, the
+    // POST gets 401 and stores no pending sign-in.
+    let gone_sessions = sessions(Access::SignIn);
+    let session = gone_sessions.start("alice".to_string());
+    let token = gone_sessions
+        .form_token(Some(&session))
+        .expect("a live session's form token");
+    let mut gone_gate = Double::new(Start::ToProvider);
+    gone_gate.after = After::Gone;
+    let gone_gate = Arc::new(gone_gate);
+    let gone_site = build_site(gone_gate.clone(), gone_sessions, sign_in);
+    let during_post = send(
+        &gone_site,
+        post(
+            "/announcement",
+            &[("pro_session", &session)],
+            format!("form_token={token}&text=hello"),
+        ),
+    )
+    .await;
+    assert_eq!(during_post.status, StatusCode::UNAUTHORIZED);
+    assert!(during_post.cookies.is_empty());
+    let after_gone_post = send(
+        &gone_site,
+        post(
+            "/announcement",
+            &[("pro_session", &session)],
+            format!("form_token={token}&text=hello"),
+        ),
+    )
+    .await;
+    assert_eq!(after_gone_post.status, StatusCode::UNAUTHORIZED);
+    assert!(after_gone_post.cookies.is_empty());
+    assert_eq!(gone_gate.started_count(), 0);
+
+    // The single pending slot on `site` is still free for a real GET.
+    let start = send(&site, get("/history", &[])).await;
+    assert_eq!(start.status, StatusCode::SEE_OTHER);
+    assert_eq!(gate.started_count(), 1);
+}
+
+#[tokio::test]
+async fn pending_sign_ins_stop_at_the_cap_with_503_and_retry_after_without_evicting() {
+    let clock = Arc::new(FixedClock::new(start_time()));
+    let timed_sessions = Arc::new(Sessions::new(
+        clock.clone(),
+        Arc::new(SeqEntropy::new(23)),
+        Settings::DEFAULT.session_lifetime,
+        Access::SignIn,
+    ));
+    let gate = Arc::new(Double::new(Start::ToProvider));
+    let mut sign_in = config(Duration::from_secs(60));
+    sign_in.max_pending = 2;
+    let site = build_site(gate.clone(), timed_sessions, sign_in);
+
+    let first = send(&site, get("/history", &[])).await;
+    assert_eq!(first.status, StatusCode::SEE_OTHER);
+    let p1 = cookie_value(&first, "pro_pending")
+        .expect("first pending ID")
+        .to_string();
+
+    clock.advance(kkt_clock::Span::seconds(20));
+    let second = send(&site, get("/lanes", &[])).await;
+    assert_eq!(second.status, StatusCode::SEE_OTHER);
+    let p2 = cookie_value(&second, "pro_pending")
+        .expect("second pending ID")
+        .to_string();
+    assert_eq!(gate.started_count(), 2);
+
+    // At the cap: refused with 503 and Retry-After (40s until `p1` expires),
+    // without calling `start_redirect` or setting a cookie.
+    let busy = send(&site, get("/announcement", &[])).await;
+    assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.retry_after.as_deref(), Some("40"));
+    assert!(busy.cookies.is_empty());
+    assert_eq!(gate.started_count(), 2);
+
+    // Neither `p1` nor `p2` was evicted: `p1` finishes its round trip,
+    // which frees one slot.
+    let finish_p1 = send(
+        &site,
+        get("/auth/callback?code=ok", &[("pro_pending", &p1)]),
+    )
+    .await;
+    assert_eq!(finish_p1.status, StatusCode::SEE_OTHER);
+    assert_eq!(finish_p1.location.as_deref(), Some("/history"));
+
+    clock.advance(kkt_clock::Span::seconds(20));
+    let third = send(&site, get("/announcement", &[])).await;
+    assert_eq!(third.status, StatusCode::SEE_OTHER);
+    let p3 = cookie_value(&third, "pro_pending")
+        .expect("third pending ID")
+        .to_string();
+
+    // Full again (`p2` at t=20s and `p3` at t=40s), so 40s remain until
+    // `p2` expires at t=80s; advancing to t=80s prunes `p2` and keeps
+    // `p3` (age 40s) alive.
+    let busy_again = send(&site, get("/", &[])).await;
+    assert_eq!(busy_again.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy_again.retry_after.as_deref(), Some("40"));
+
+    clock.advance(kkt_clock::Span::seconds(40));
+    let fourth = send(&site, get("/", &[])).await;
+    assert_eq!(fourth.status, StatusCode::SEE_OTHER);
+
+    let expired_p2 = send(
+        &site,
+        get("/auth/callback?code=ok", &[("pro_pending", &p2)]),
+    )
+    .await;
+    assert_eq!(expired_p2.status, StatusCode::BAD_REQUEST);
+
+    let finish_p3 = send(
+        &site,
+        get("/auth/callback?code=ok", &[("pro_pending", &p3)]),
+    )
+    .await;
+    assert_eq!(finish_p3.status, StatusCode::SEE_OTHER);
+    assert_eq!(finish_p3.location.as_deref(), Some("/announcement"));
 }

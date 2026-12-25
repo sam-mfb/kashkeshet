@@ -10,6 +10,27 @@ a name. A named section's page starts with a line `# vX.Y.Z: name`; an
 unnamed one's starts with its notes. A release candidate `vX.Y.Z-rc.N` uses
 the section for `X.Y.Z`.
 
+## 2.0.1
+
+### For crates that depend on kkt's crates by git
+
+The changes below apply only when the optional `multi_org` feature is enabled
+(no product uses 2.0.0's `multi_org` surface yet; released `kkt` installs are
+unaffected).
+
+- **`kkt-web` and `kkt-server` (`multi_org`).** `RedirectSignIn` gains a
+  required `max_pending: usize` field capping how many pending redirect
+  sign-ins a listener keeps at once, and `router_with_redirect` validates
+  `RedirectSignIn`'s cookie names, `callback_path`, `pending_lifetime`, and
+  `max_pending` along with `sessions.access()`. `router_with_redirect` now
+  returns `Result<Router, RedirectRefused>` in place of `OpenAccess` (whose
+  open-session case is `RedirectRefused::OpenAccess`), and
+  `kkt_server::ProductRefused::Page` wraps `kkt_web::RedirectRefused`.
+  `RedirectGate` documents that the gate itself must tie the callback to the
+  `pending` state of that sign-in, and `kkt_api_admin::{Orgs, Users}`
+  documents that org, swarm, and user IDs are server-wide values drawn by the
+  product from injected randomness rather than taken from callers.
+
 ## 2.0.0
 
 ### Before you upgrade
