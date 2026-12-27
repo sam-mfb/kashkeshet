@@ -148,8 +148,8 @@ fn take(
 }
 
 /// Makes the guard file, or opens it if another open made it first. It
-/// holds nothing, and only its owner may read or write it (on Unix), as
-/// for kkt's other private files.
+/// holds nothing, and its mode gives permission bits to its owner alone (on
+/// Unix), as for kkt's other private files.
 fn new_guard_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);

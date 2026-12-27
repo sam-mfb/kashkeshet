@@ -1,7 +1,8 @@
 //! General file access on this machine: reading and writing whole files
 //! (a file that may be missing, and a write that replaces a file only once
 //! the new text is whole), listing a folder's file names, making folders,
-//! a folder only its owner can use, renaming and removing, whether a path
+//! a folder with permission bits for its owner alone, narrowing a mode
+//! for its owner, renaming and removing, whether a path
 //! exists or is a file, creating a file only its owner can read,
 //! restricting one to its owner, telling and setting a file's permission
 //! bits, a file's size and the space free on a disk, and absolute and
@@ -15,15 +16,25 @@ use std::path::{Path, PathBuf};
 /// The mode of a file only its owner can read and write.
 #[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
-/// The mode of a folder only its owner can list, enter and change.
+/// The mode of a folder with permission bits for its owner alone.
 #[cfg(unix)]
 const PRIVATE_FOLDER_MODE: u32 = 0o700;
+
+/// What [`Files::limit_mode`] is to find at a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Folder,
+}
 
 /// What [`Files::limit_mode`] found, and did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limited {
     /// Nothing is at the path.
     Missing,
+    /// Something other than the kind asked for is there, a symlink
+    /// included, and was left as it is.
+    OtherKind,
     /// Its mode gave no more than the most allowed.
     Already,
     /// It was this process's user's, with this wider mode, and now has
@@ -171,8 +182,9 @@ impl Files {
         fs::create_dir_all(path)
     }
 
-    /// Makes the folder at `path`, which only its owner can list, enter or
-    /// change (on Unix), in a folder that is there. A folder already at
+    /// Makes the folder at `path`, with permission bits for its owner alone
+    /// (on Unix), in a folder that is there. An access list (ACL) it
+    /// inherits may still let others in. A folder already at
     /// `path` is fine, and is left as it is.
     pub fn create_private_dir(&self, path: &Path) -> io::Result<()> {
         let mut builder = fs::DirBuilder::new();
@@ -187,28 +199,51 @@ impl Files {
         }
     }
 
-    /// Gives the file or folder at `path` the permission bits `most`, if it
-    /// has any bit beyond them and belongs to this process's user (on Unix;
-    /// elsewhere it is [`Limited::Already`]). A symlink is followed.
-    pub fn limit_mode(&self, path: &Path, most: u32) -> io::Result<Limited> {
-        let metadata = match fs::metadata(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Limited::Missing),
-            found => found?,
-        };
+    /// Gives the file or folder at `path`, of the kind `kind`, the
+    /// permission bits `most`, if it has any bit beyond them and belongs to
+    /// this process's user (on Unix; elsewhere it is [`Limited::Already`]).
+    /// It opens what is at `path` without following a symlink, checks its
+    /// kind and owner, and changes its mode through that one open file, so
+    /// what it changes is what it checked. It changes only the mode: an
+    /// access list (ACL) the file has is left as it is.
+    pub fn limit_mode(&self, path: &Path, kind: Kind, most: u32) -> io::Result<Limited> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            let mut options = OpenOptions::new();
+            // No wait on a pipe, and no following a symlink.
+            let mut flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+            if kind == Kind::Folder {
+                flags |= libc::O_DIRECTORY;
+            }
+            options.read(true).custom_flags(flags);
+            let file = match options.open(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Limited::Missing),
+                // A symlink, or not a folder where one was asked for.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                    return Ok(Limited::OtherKind);
+                }
+                opened => opened?,
+            };
+            let metadata = file.metadata()?;
+            let right_kind = match kind {
+                Kind::File => metadata.is_file(),
+                Kind::Folder => metadata.is_dir(),
+            };
+            if !right_kind {
+                return Ok(Limited::OtherKind);
+            }
             // SAFETY: it only reads this process's effective user ID.
             let me = unsafe { libc::geteuid() };
             let found = limit(metadata.mode() & 0o7777, metadata.uid() == me, most);
             if let Limited::Narrowed { .. } = found {
-                fs::set_permissions(path, fs::Permissions::from_mode(most))?;
+                file.set_permissions(fs::Permissions::from_mode(most))?;
             }
             Ok(found)
         }
         #[cfg(not(unix))]
         {
-            let _ = (metadata, most);
+            let _ = (path, kind, most);
             Ok(Limited::Already)
         }
     }
@@ -476,26 +511,37 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn limit_mode_narrows_this_users_files_and_leaves_anothers() {
-        use super::Limited;
+        use super::{Kind, Limited};
         let dir = scratch::Dir::new("files-limit-mode");
         let file = dir.join("guard");
         Files.write(&file, "").expect("written");
         Files.set_mode(&file, 0o644).expect("set mode");
         assert_eq!(
-            Files.limit_mode(&file, 0o600).expect("looked"),
+            Files.limit_mode(&file, Kind::File, 0o600).expect("looked"),
             Limited::Narrowed { was: 0o644 }
         );
         assert_eq!(Files.mode(&file).expect("its mode"), Some(0o600));
         assert_eq!(
-            Files.limit_mode(&file, 0o600).expect("looked"),
+            Files.limit_mode(&file, Kind::File, 0o600).expect("looked"),
             Limited::Already
         );
         assert_eq!(
             Files
-                .limit_mode(&dir.join("missing"), 0o600)
+                .limit_mode(&dir.join("missing"), Kind::File, 0o600)
                 .expect("looked"),
             Limited::Missing
         );
+
+        let folder = dir.join("backups");
+        Files.create_dir_all(&folder).expect("made");
+        Files.set_mode(&folder, 0o755).expect("set mode");
+        assert_eq!(
+            Files
+                .limit_mode(&folder, Kind::Folder, 0o700)
+                .expect("looked"),
+            Limited::Narrowed { was: 0o755 }
+        );
+        assert_eq!(Files.mode(&folder).expect("its mode"), Some(0o700));
 
         // A file another user owns, readable by all: the system's.
         // SAFETY: it only reads this process's effective user ID.
@@ -506,10 +552,45 @@ mod tests {
         let theirs = Path::new("/etc/hosts");
         let mode = Files.mode(theirs).expect("its mode").expect("bits");
         assert_eq!(
-            Files.limit_mode(theirs, 0o600).expect("looked"),
+            Files.limit_mode(theirs, Kind::File, 0o600).expect("looked"),
             Limited::NotOwned { mode }
         );
         assert_eq!(Files.mode(theirs).expect("its mode"), Some(mode));
+    }
+
+    /// Something of another kind at the path, a symlink to the right kind
+    /// included, keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn limit_mode_leaves_what_is_not_of_its_kind() {
+        use super::{Kind, Limited};
+        let dir = scratch::Dir::new("files-limit-kind");
+        let file = dir.join("a-file");
+        Files.write(&file, "").expect("written");
+        Files.set_mode(&file, 0o644).expect("set mode");
+        let folder = dir.join("a-folder");
+        Files.create_dir_all(&folder).expect("made");
+        Files.set_mode(&folder, 0o755).expect("set mode");
+        let to_file = dir.join("to-file");
+        std::os::unix::fs::symlink(&file, &to_file).expect("a symlink");
+        let to_folder = dir.join("to-folder");
+        std::os::unix::fs::symlink(&folder, &to_folder).expect("a symlink");
+
+        for (path, kind, most) in [
+            (&file, Kind::Folder, 0o700),
+            (&folder, Kind::File, 0o600),
+            (&to_file, Kind::File, 0o600),
+            (&to_folder, Kind::Folder, 0o700),
+        ] {
+            assert_eq!(
+                Files.limit_mode(path, kind, most).expect("looked"),
+                Limited::OtherKind,
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(Files.mode(&file).expect("its mode"), Some(0o644));
+        assert_eq!(Files.mode(&folder).expect("its mode"), Some(0o755));
     }
 
     #[cfg(unix)]

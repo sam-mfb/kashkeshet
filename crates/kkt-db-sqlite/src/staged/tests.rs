@@ -1140,7 +1140,8 @@ fn any_number_of_opens_share_the_guard() {
     copy_database(&db.path, &copy, Duration::ZERO).expect("a backup");
 }
 
-/// The guard file holds nothing, and only its owner may read or write it.
+/// The guard file holds nothing, and its mode gives its owner alone any
+/// permission bits.
 /// One already there keeps its mode.
 #[test]
 fn a_new_guard_file_is_its_owners_alone() {

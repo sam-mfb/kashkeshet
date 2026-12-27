@@ -26,14 +26,18 @@ the section for `X.Y.Z`.
 
 ### Changes for existing installs
 
-- **Only the server's user can list its upgrade backups.** The
-  `upgrade-backups` folder an upgrade makes is now created at mode 0700, and
-  the database's `.guard` file at 0600, as for kkt's other private files.
-  In 2.0.0 they were 0755 and 0644, subject to the umask; the backups inside
-  were already 0600. A folder or guard file an earlier kkt left with a wider
-  mode is narrowed to 0700 or 0600 the next time kkt uses it, if the user
-  running kkt owns it, and the log says so; one another user owns is left
-  as it is, with a warning. Before starting 2.0.1, `chmod 700
+- **The upgrade backups folder and the guard file give other users no
+  permission bits.** The `upgrade-backups` folder an upgrade makes is now
+  created at mode 0700, and the database's `.guard` file at 0600, as for
+  kkt's other private files. In 2.0.0 they were 0755 and 0644, subject to
+  the umask; the backups inside were already 0600. A folder or guard file
+  an earlier kkt left with a wider mode is narrowed to 0700 or 0600 the
+  next time kkt uses it (a start, a local command or `kkt backup`), if the
+  user running kkt owns it, and the log says so; one another user owns, or
+  something that is not a folder or file of that name, is left as it is.
+  kkt changes only the mode bits: an access list (ACL) on them, which macOS
+  can give a new file from its folder, may still let other users in, and
+  is left as it is. Before starting 2.0.1, `chmod 700
   upgrade-backups` and `chmod 600 kkt.db.guard` beside the database narrow
   them by hand.
   ([#757](https://github.com/sam-mfb/kashkeshet/issues/757))

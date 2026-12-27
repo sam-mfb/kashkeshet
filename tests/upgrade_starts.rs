@@ -387,6 +387,38 @@ async fn wider_modes_left_by_an_earlier_kkt_are_narrowed_when_next_used() {
     assert_eq!(mode(&guard), 0o600);
 }
 
+/// A file at the backups folder's name is not kkt's folder: its mode is
+/// left as it is, and the backup refuses it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_at_the_backups_folders_name_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = Install::new("backups-file");
+    std::fs::write(install.folder(), "the operator's").expect("a file");
+    std::fs::set_permissions(install.folder(), std::fs::Permissions::from_mode(0o644))
+        .expect("set mode");
+
+    let mut list = Command::new(KKT);
+    list.args(["agent", "list", "--db"])
+        .arg(&install.db)
+        .own_home(&install.home);
+    let out = within(list.output()).await.expect("run kkt");
+    let said = String::from_utf8_lossy(&out.stderr);
+
+    assert!(!out.status.success(), "{said}");
+    assert!(!said.contains("changed the mode"), "{said}");
+    let mode = std::fs::metadata(install.folder())
+        .expect("still there")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o644);
+    assert_eq!(
+        std::fs::read(install.folder()).expect("its text"),
+        b"the operator's"
+    );
+}
+
 /// Killed while it upgrades, a start leaves its backup; the next one makes
 /// its own and removes that one, which holds the same.
 #[tokio::test]
