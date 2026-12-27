@@ -404,6 +404,82 @@ async fn signing_out_closes_an_idle_feed() {
     }
 }
 
+/// A tab whose session another tab signed out learns it when its feed
+/// drops: the page's script asks `/events` with `HEAD` whether it is
+/// still let in, and on `401` says it is signed out and reloads, which
+/// lands on `/login`. While the session is live the same question is
+/// answered `200`, so the script leaves the feed to reconnect. A drop
+/// while a check runs asks again once it is answered, since that answer
+/// may be from before the session ended.
+#[tokio::test]
+async fn a_tab_signed_out_elsewhere_goes_to_sign_in() {
+    let live = sessions(Access::SignIn);
+    let session = live.start("bob".to_string());
+    let site = signed_in_site(live.clone(), preview());
+
+    let (status, page) = get_as(&site, "/", Some(&session)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, on_error) = page
+        .split_once("  source.onerror = () => {")
+        .expect("the feed's error handler");
+    let on_error = on_error.split_once("\n  };").expect("its end").0;
+    assert!(on_error.contains("checkSignedIn();"), "{on_error}");
+    let check = crate::testing::script_function(&page, "checkSignedIn");
+    for part in [
+        r#"fetch("/events", { method: "HEAD", cache: "no-store" })"#,
+        "if (checking) { checkAgain = true; return; }",
+        "if (res.status !== 401) return;",
+        "source.close();",
+        r#"setStatus("down", "signed out");"#,
+        "location.reload();",
+        "if (checkAgain) { checkAgain = false; checkSignedIn(); }",
+    ] {
+        assert!(check.contains(part), "{part} in {check}");
+    }
+
+    let head = |session: String| {
+        let site = site.clone();
+        async move {
+            let response = site
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("HEAD")
+                        .uri("/events")
+                        .header("Host", "localhost")
+                        .header("Cookie", format!("kkt_session={session}"))
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            response.status()
+        }
+    };
+    assert_eq!(head(session.clone()).await, StatusCode::OK);
+    sign_out(&site, &live, &session).await;
+    assert_eq!(head(session.clone()).await, StatusCode::UNAUTHORIZED);
+    let response = site
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/")
+                .header("Host", "localhost")
+                .header("Cookie", format!("kkt_session={session}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert!(response.status().is_redirection(), "{}", response.status());
+    assert_eq!(
+        response
+            .headers()
+            .get("Location")
+            .and_then(|l| l.to_str().ok()),
+        Some("/login")
+    );
+}
+
 /// A notice ready at the same moment as sign-out is not delivered:
 /// once the session has ended, its feed yields nothing more, whether
 /// the stream was parked waiting or has not been polled yet.

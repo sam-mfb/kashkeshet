@@ -1867,6 +1867,35 @@ async fn a_failed_subscription_is_checked_before_its_error_is_sent() {
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.body);
 }
 
+/// The page's script asks `/events` with `HEAD` whether its viewer is
+/// still let in when the feed drops. Behind sign-in by redirect, the
+/// answer is `200` while the session is live and `401` once it has
+/// ended, and the question never begins a sign-in.
+#[tokio::test]
+async fn asking_whether_a_feed_is_let_in_begins_no_sign_in() {
+    let sessions = sessions(Access::SignIn);
+    let session = sessions.start("alice".to_string());
+    let site = build_site(
+        Arc::new(Double::new(Start::ToProvider)),
+        sessions.clone(),
+        config(Duration::from_secs(600)),
+    );
+    let head = |cookies: &[(&str, &str)]| {
+        let mut request = get("/events", cookies);
+        *request.method_mut() = axum::http::Method::HEAD;
+        request
+    };
+    let live = send(&site, head(&[("pro_session", &session)])).await;
+    assert_eq!(live.status, StatusCode::OK);
+    sessions.end(&session);
+    for cookies in [&[("pro_session", session.as_str())][..], &[]] {
+        let ended = send(&site, head(cookies)).await;
+        assert_eq!(ended.status, StatusCode::UNAUTHORIZED);
+        assert!(ended.cookies.is_empty(), "{:?}", ended.cookies);
+        assert_eq!(ended.location, None);
+    }
+}
+
 /// A watch made after its session ended finishes at once: the end is
 /// state a watch reads, not only an event it might miss.
 #[tokio::test]
