@@ -12,6 +12,13 @@ the section for `X.Y.Z`.
 
 ## 2.0.1
 
+### Fixed
+
+- **The web page no longer remembers every signed-out session for the life
+  of the server.** A session's end is now kept only while an open live feed
+  of that session watches for it. Signing out with a session ID that no
+  feed watches keeps nothing (#760).
+
 ### Under the hood
 
 - **Tests that probe an unlistened loopback port no longer race with parallel tests.** Instead of binding `127.0.0.1:0` and dropping the listener—whose ephemeral port a concurrent test on macOS could take before the probe ran—they choose a closed system port below the OS ephemeral range (#758).
