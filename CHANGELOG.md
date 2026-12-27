@@ -31,6 +31,11 @@ unaffected).
   documents that org, swarm, and user IDs are server-wide values drawn by the
   product from injected randomness rather than taken from callers.
 
+### Upgrade performance
+
+- Upgrades check copied memory entries, lane versions, avatars and lanes by
+  indexed keys, speeding up checks on databases with many rows.
+
 ## 2.0.0
 
 ### Before you upgrade
