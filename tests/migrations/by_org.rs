@@ -317,7 +317,6 @@ async fn a_v1_1_0_database_moves_to_the_main_org_with_every_row() {
     }
 }
 
-/// The database file at `path`, as kkt opens it.
 /// The steps SQLite takes to check the copied memory entries, measured
 /// against the same migration with only that check omitted.
 async fn memory_check_steps(entries_per_avatar: usize, check_memory: bool) -> u64 {
@@ -377,6 +376,7 @@ async fn the_memory_migration_check_cost_grows_with_the_number_of_entries() {
     );
 }
 
+/// The database file at `path`, as kkt opens it.
 fn file(path: &Path) -> SqlitePlace {
     SqlitePlace::new(path, Options::DEFAULT).adopting(kkt_rules::legacy("too old".into()))
 }
