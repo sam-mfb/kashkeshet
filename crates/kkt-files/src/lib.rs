@@ -1,7 +1,8 @@
 //! General file access on this machine: reading and writing whole files
 //! (a file that may be missing, and a write that replaces a file only once
 //! the new text is whole), listing a folder's file names, making folders,
-//! renaming and removing, whether a path exists or is a file, creating a file only its owner can read,
+//! a folder only its owner can use, renaming and removing, whether a path
+//! exists or is a file, creating a file only its owner can read,
 //! restricting one to its owner, telling and setting a file's permission
 //! bits, a file's size and the space free on a disk, and absolute and
 //! canonical paths. A caller
@@ -14,6 +15,9 @@ use std::path::{Path, PathBuf};
 /// The mode of a file only its owner can read and write.
 #[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
+/// The mode of a folder only its owner can list, enter and change.
+#[cfg(unix)]
+const PRIVATE_FOLDER_MODE: u32 = 0o700;
 
 /// The machine's files.
 pub struct Files;
@@ -141,6 +145,22 @@ impl Files {
     /// Makes the folder at `path` and any folders above it that are missing.
     pub fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         fs::create_dir_all(path)
+    }
+
+    /// Makes the folder at `path`, which only its owner can list, enter or
+    /// change (on Unix), in a folder that is there. A folder already at
+    /// `path` is fine, and is left as it is.
+    pub fn create_private_dir(&self, path: &Path) -> io::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(PRIVATE_FOLDER_MODE);
+        }
+        match builder.create(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+            made => made,
+        }
     }
 
     /// Moves the file at `from` to `to`, replacing any file there.
@@ -385,6 +405,31 @@ mod tests {
             .expect("made");
         Files.write(&path, "x").expect("written");
         assert!(Files.exists(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_folder_is_its_owners_alone_and_one_there_is_kept() {
+        let dir = scratch::Dir::new("files-private-folder");
+        let made = dir.join("made");
+        Files.create_private_dir(&made).expect("made");
+        assert_eq!(Files.mode(&made).expect("its mode"), Some(0o700));
+        Files.create_private_dir(&made).expect("made again");
+
+        let there = dir.join("there");
+        Files.create_dir_all(&there).expect("made");
+        Files.set_mode(&there, 0o755).expect("set mode");
+        Files.create_private_dir(&there).expect("kept");
+        assert_eq!(Files.mode(&there).expect("its mode"), Some(0o755));
+
+        let file = dir.join("file");
+        Files.write(&file, "x").expect("written");
+        assert!(Files.create_private_dir(&file).is_err());
+        assert!(
+            Files
+                .create_private_dir(&dir.join("missing").join("deeper"))
+                .is_err()
+        );
     }
 
     #[test]

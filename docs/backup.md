@@ -67,7 +67,9 @@ supports `flock`. If the server reports that locks are unsupported, move
 the database to a local disk. Leave the database's `.guard` file in place.
 
 On startup, the server backs up the old database to `upgrade-backups`
-beside the database file. It then migrates a separate copy in
+beside the database file. It makes that folder so only its own user can
+list it (mode 0700), and the `.guard` file so only that user can read it
+(0600); a folder or guard file already there keeps its mode. It then migrates a separate copy in
 `<database>.staging`, checks it and puts it at the original database path.
 The server begins answering requests after the upgrade finishes. The server
 log shows the backup path and when the migration starts and finishes.

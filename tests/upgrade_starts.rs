@@ -330,6 +330,22 @@ async fn denied_starts(entry: &str, on_folder: bool) {
     assert_eq!(install.messages(), held);
 }
 
+/// The backups folder an upgrade makes, and the database's guard file, are
+/// their owner's alone, as kkt's other private files are.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upgrade_makes_its_backups_folder_and_guard_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = Install::new("private");
+    let mode = |path: &Path| std::fs::metadata(path).expect("made").permissions().mode() & 0o777;
+
+    install.serves(Path::new(KKT), &install.db).await;
+
+    assert_eq!(install.names(|_| true).len(), 1);
+    assert_eq!(mode(&install.folder()), 0o700);
+    assert_eq!(mode(&install.db.with_file_name("kkt.db.guard")), 0o600);
+}
+
 /// Killed while it upgrades, a start leaves its backup; the next one makes
 /// its own and removes that one, which holds the same.
 #[tokio::test]

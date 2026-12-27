@@ -125,15 +125,7 @@ fn take(
     lock: fn(&File) -> Result<(), TryLockError>,
 ) -> io::Result<Option<Guard>> {
     let (file, made) = match open.open(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound && make => (
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?,
-            true,
-        ),
+        Err(e) if e.kind() == ErrorKind::NotFound && make => (new_guard_file(path)?, true),
         opened => (opened?, false),
     };
     match lock(&file) {
@@ -147,6 +139,24 @@ fn take(
         }
     }
 }
+
+/// Makes the guard file, or opens it if another open made it first. It
+/// holds nothing, and only its owner may read or write it (on Unix), as
+/// for kkt's other private files.
+fn new_guard_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(GUARD_MODE);
+    }
+    options.open(path)
+}
+
+/// The mode a new guard file is made with.
+#[cfg(unix)]
+const GUARD_MODE: u32 = 0o600;
 
 #[expect(
     clippy::disallowed_methods,

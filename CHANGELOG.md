@@ -24,6 +24,16 @@ the section for `X.Y.Z`.
   not, it shows "signed out" and reloads, which goes to the login page.
   Before, it went quiet until reloaded by hand (#759).
 
+### Changes for existing installs
+
+- **Only the server's user can list its upgrade backups.** The
+  `upgrade-backups` folder an upgrade makes is now created at mode 0700, and
+  the database's `.guard` file at 0600, as for kkt's other private files.
+  In 2.0.0 they were 0755 and 0644, subject to the umask; the backups inside
+  were already 0600. A folder or guard file already there keeps its mode:
+  `chmod 700 upgrade-backups` and `chmod 600 kkt.db.guard` tighten those.
+  ([#757](https://github.com/sam-mfb/kashkeshet/issues/757))
+
 ### Under the hood
 
 - **Tests that probe an unlistened loopback port no longer race with parallel tests.** Instead of binding `127.0.0.1:0` and dropping the listener—whose ephemeral port a concurrent test on macOS could take before the probe ran—they choose a closed system port below the OS ephemeral range (#758).

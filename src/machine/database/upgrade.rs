@@ -280,6 +280,11 @@ fn back_up(
         to: pending.to.clone(),
         source,
     };
+    // Only its owner may list the backups. One already there is left as it
+    // is.
+    Files
+        .create_private_dir(folder)
+        .map_err(|e| failed(BackupError::file(backup::FileAction::Create, folder, e)))?;
     // Before the new backup, so that what killed starts leave cannot add up.
     match BACKUPS.remove_partial(folder, &database) {
         Ok(tidied) => log_tidied("removed the unfinished backup", tidied, report),

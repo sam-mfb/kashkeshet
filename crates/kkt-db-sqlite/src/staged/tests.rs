@@ -1140,6 +1140,27 @@ fn any_number_of_opens_share_the_guard() {
     copy_database(&db.path, &copy, Duration::ZERO).expect("a backup");
 }
 
+/// The guard file holds nothing, and only its owner may read or write it.
+/// One already there keeps its mode.
+#[test]
+fn a_new_guard_file_is_its_owners_alone() {
+    let db = Database::new("guard-mode");
+    let mode = || {
+        std::fs::metadata(guard_path(&db.path))
+            .expect("the guard")
+            .mode()
+            & 0o777
+    };
+    drop(db.place().open(&sets()).expect("open"));
+    assert_eq!(mode(), 0o600);
+
+    std::fs::set_permissions(guard_path(&db.path), std::fs::Permissions::from_mode(0o644))
+        .expect("set mode");
+    drop(db.place().open(&sets()).expect("open again"));
+    upgrade(&db.path).expect("upgrade");
+    assert_eq!(mode(), 0o644);
+}
+
 /// A read makes no guard file: not beside a backup, nor beside a database
 /// no open of this version has written, nor where there is no database.
 #[test]
