@@ -357,12 +357,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_is_not_there_is_said_to_be_unreachable() {
-        // A port that was free a moment ago, with nothing listening on it now.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port();
-        let client = Client::new(format!("http://127.0.0.1:{port}/mcp"), None);
+        // A system port below the OS ephemeral range where nothing listens.
+        let address = (9..1024)
+            .chain(1..9)
+            .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .find(|addr| {
+                std::net::TcpStream::connect_timeout(addr, std::time::Duration::from_millis(200))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+            })
+            .expect("an unlistened system port");
+        let client = Client::new(format!("http://{address}/mcp"), None);
         match client.reclaim("amber-falcon", "code").await {
             Err(Failure::Lost(said)) => assert_eq!(
                 said,
