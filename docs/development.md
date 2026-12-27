@@ -46,12 +46,16 @@ decided in `crates/kkt-web/src/toast.rs` and tested there, and `crates/kkt-serve
 checks that the script shows each toast and updates the dashboard with
 each event. `crates/kkt-web/web_script/`
 holds checks that run it in jsdom against a running preview; they need
-Node. Run them after changing the channel page's script:
+Node. Run them after changing the page's script:
 
 ```sh
 cargo run -p kkt-webapp-preview -- --bind 127.0.0.1:7499 --seed 7
 cd crates/kkt-web/web_script && npm ci && node load_previous.mjs http://127.0.0.1:7499
 ```
+
+`signed_out.mjs`, which checks what a tab does once another tab has signed
+out, needs a preview that asks for a key: start it with
+`--access-key-file <file>` and pass the same file as its second argument.
 
 jsdom has no layout, so these check what the page holds, not where things
 are on screen; check that in a browser.

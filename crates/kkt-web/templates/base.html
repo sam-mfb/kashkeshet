@@ -301,10 +301,30 @@ details summary { cursor: pointer; }
 
   const source = new EventSource("/events");
   source.onopen = () => setStatus("live", "live");
-  // A refused stream (the session ended) is closed for good, not retried.
+  // When the stream drops, ask the server whether this viewer is still let
+  // in. A refusal means the session ended, as when another tab signed out:
+  // the page says so and reloads, which goes to sign-in. A request that
+  // fails is a server that cannot be reached, which the status already
+  // shows; the browser keeps trying.
+  let checking = false;
+  function checkSignedIn() {
+    if (checking) return;
+    checking = true;
+    fetch("/events", { method: "HEAD", cache: "no-store" })
+      .then((res) => {
+        if (res.status !== 401) return;
+        source.close();
+        setStatus("down", "signed out");
+        location.reload();
+      })
+      .catch(() => {})
+      .finally(() => { checking = false; });
+  }
+  // A refused stream is closed for good, not retried.
   source.onerror = () => {
     if (source.readyState === EventSource.CLOSED) setStatus("down", "disconnected: reload the page");
     else setStatus("connecting", "reconnecting…");
+    checkSignedIn();
   };
   source.addEventListener("lagged", () => { location.reload(); });
   source.addEventListener("message", (e) => {
