@@ -169,8 +169,8 @@ fn keep_private(path: &Path, kind: Kind, most: u32, report: Report) {
 }
 
 /// What the log says of what [`Files::limit_mode`] found at `path`. The
-/// mode bits are all it changes: an access list (ACL) may still let others
-/// in. Something of another kind is the operation's to refuse.
+/// mode bits are all it sets, and it removes no access list (ACL): with
+/// one, they alone do not say who can use the file. Something of another kind is the operation's to refuse.
 fn privacy_line(
     path: &Path,
     most: u32,
@@ -181,7 +181,7 @@ fn privacy_line(
         Ok(Limited::Narrowed { was }) => Some((
             Level::Info,
             format!(
-                "changed the mode of {} from {was:o} to {most:o}, taking away its group's and others' permission bits (an access list, if it has one, is unchanged)",
+                "changed the mode of {} from {was:o} to {most:o}, taking away its group's and others' permission bits (kkt does not remove an access list; with one, the mode bits alone do not say who can use it)",
                 path.display()
             ),
         )),
@@ -584,7 +584,7 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.contains("an access list, if it has one, is unchanged"),
+            line.contains("kkt does not remove an access list"),
             "{line}"
         );
         let (level, line) =

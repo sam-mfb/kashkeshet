@@ -35,9 +35,9 @@ the section for `X.Y.Z`.
   next time kkt uses it (a start, a local command or `kkt backup`), if the
   user running kkt owns it, and the log says so; one another user owns, or
   something that is not a folder or file of that name, is left as it is.
-  kkt changes only the mode bits: an access list (ACL) on them, which macOS
-  can give a new file from its folder, may still let other users in, and
-  is left as it is. Before starting 2.0.1, `chmod 700
+  kkt sets only the mode bits and does not remove an access list (ACL),
+  which macOS can give a new file from its folder; with one, the mode bits
+  alone do not say who can use the file. Before starting 2.0.1, `chmod 700
   upgrade-backups` and `chmod 600 kkt.db.guard` beside the database narrow
   them by hand.
   ([#757](https://github.com/sam-mfb/kashkeshet/issues/757))

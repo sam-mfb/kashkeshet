@@ -204,8 +204,9 @@ impl Files {
     /// this process's user (on Unix; elsewhere it is [`Limited::Already`]).
     /// It opens what is at `path` without following a symlink, checks its
     /// kind and owner, and changes its mode through that one open file, so
-    /// what it changes is what it checked. It changes only the mode: an
-    /// access list (ACL) the file has is left as it is.
+    /// what it changes is what it checked. It sets only the mode and
+    /// removes no access list (ACL); on Linux, setting the mode can change
+    /// an access list's mask.
     pub fn limit_mode(&self, path: &Path, kind: Kind, most: u32) -> io::Result<Limited> {
         #[cfg(unix)]
         {
