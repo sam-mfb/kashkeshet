@@ -67,13 +67,22 @@ On startup, the server backs up the old database to `upgrade-backups`
 beside the database file. It then migrates a separate copy in
 `<database>.staging`, checks it and writes it back into the original
 database file in one SQLite transaction. If the server stops part way
-through, the file holds the old database or the upgraded one, never part
-of each.
+through, the file and the log SQLite keeps beside it (`<database>-wal`)
+hold the old database or the upgraded one, never part of each. Any SQLite
+program that opens the database by its own path reads it whole; one that
+opens it read-only may need to create `<database>-shm` beside it, so its
+directory must be writable. The next start of kkt writes the log into the
+file and finishes the upgrade. Start kkt once, or open the database by its
+own path, before you use a hard link to it: SQLite finds the log by the
+path it was given, so a hard link would read the file without it.
 The server begins answering requests after the upgrade finishes. The server
 log shows the backup path and when the migration starts and finishes.
 
 The upgraded database is in the same file, which keeps its owner, group,
-permissions, access control list (ACL) and other extended attributes.
+permissions, access control list (ACL) and other extended attributes. One
+exception: Linux clears a set-user-ID or set-group-ID bit on a file that is
+written to. kkt sets the bits back when the upgrade finishes, but not if the
+upgrade is interrupted while it writes into the file.
 
 kkt refuses an upgrade it could not finish before it makes a backup or a
 copy. It opens the database file for writing. Then, using only the name of
@@ -86,9 +95,11 @@ or `delete_child`), or where the file or its directory is marked immutable
 or append-only (`chflags` on macOS, `chattr` on Linux). The error says
 what to change. Change it, let kkt upgrade, then change it back.
 
-kkt can always remove the files an upgrade makes, whatever ACL they were
-given or their directory has, and it touches nothing beside the database
-but the staging folder's name. If something there cannot be removed even
+kkt can always remove the files an upgrade makes in its staging folder,
+whatever ACL they were given or their directory has. Beside the database
+it touches only the staging folder's name, and SQLite makes and removes
+the write-back's log (`<database>-wal`) as it does for any database in WAL
+mode; the database's directory must let it, as it must for kkt to serve. If something there cannot be removed even
 so, every start stops, and its error names it, the ACL entry that denies
 it where there is one, and how to remove it. A start killed between
 making its check file at `<database>.staging` and writing kkt's mark in it

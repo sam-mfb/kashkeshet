@@ -761,18 +761,26 @@ impl SqlitePlace {
     /// write-back commits, nothing else is written to the original's main
     /// file: an error leaves it with the same rows, and says it was not
     /// changed. The write-back is one transaction of SQLite's in WAL mode.
-    /// If the process ends at any point, the file with its log is the old
-    /// database with every commit, or the upgraded one, for any program
-    /// that opens it, read-only or not; the next open through this crate
-    /// writes the log into the file and removes the unfinished copy.
-    /// Nothing of the old database is ever put back beside it.
+    /// A database in a rollback journal mode is put in WAL mode first, by
+    /// one write of the two header bytes that say so. If the process ends
+    /// at any point, the file with its log is the old database with every
+    /// commit, or the upgraded one, for any program that opens it by this
+    /// path, read-only or not (a read-only open may have to create the
+    /// `-shm` beside it). The next open through this crate writes the log
+    /// into the file and removes the unfinished copy; while another program
+    /// keeps the log from being written, it is refused and the copy stays.
+    /// SQLite finds the log by the path it is given, so the database must
+    /// be opened by its own path, as this crate does, before a hard link to
+    /// it is used. Nothing of the old database is ever put back beside it.
     ///
     /// The upgrade needs file locks (`flock`). Where the file system has
     /// none, it is refused before anything is written, though the database
     /// still opens as usual.
     ///
     /// It is the same file, with the same owner, permissions, access list
-    /// (ACL) and other extended attributes; none is returned. A database
+    /// (ACL) and other extended attributes; none is returned. A set-user-ID
+    /// or set-group-ID bit, which a write clears, is set back only if the
+    /// upgrade finishes. A database
     /// that could not be written to, one marked immutable or append-only or
     /// whose permissions or access list deny it, is refused before anything
     /// is made. The folder needs room for a second copy of the database and

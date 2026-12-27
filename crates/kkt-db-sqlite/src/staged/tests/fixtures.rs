@@ -636,7 +636,8 @@ pub fn run_child() {
             if role == "reading" {
                 conn.execute_batch("BEGIN").expect("begin");
             }
-            conn.query_row("SELECT count(*) FROM notes", [], |_| Ok(()))
+            // The old database or the new: either has this.
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
                 .expect("read");
             hold();
         }

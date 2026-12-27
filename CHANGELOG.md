@@ -21,16 +21,28 @@ the section for `X.Y.Z`.
   SQLite found the database malformed; a hard link kept the old file. Now
   the checked copy is written back into the same file in one SQLite
   transaction, so a waiting program gets the upgraded database, and a hard
-  link names it. If the upgrade stops part way, the file is the old
-  database or the upgraded one, as before. The file keeps its owner,
-  permissions, ACL and other attributes because it is the same file. An
-  upgrade now needs write access to the database file, and no longer needs
-  permission to delete it. The write-back goes through a log beside the
+  link names it. A database in a rollback journal mode is put in WAL mode
+  first, by one write of its header. If the upgrade stops part way, the
+  file with its log is the old database or the upgraded one, as before, for
+  2.0.0 and 1.1.0 too; the next start finishes it, and while another
+  program keeps the log open, each start stops and says so. After an
+  interrupted upgrade, start kkt once before you use a hard link to the
+  database, since SQLite finds the log only by the database's own path.
+  The file keeps its owner, permissions, ACL and other attributes because
+  it is the same file (a set-user-ID or set-group-ID bit, which Linux
+  clears on a write, is set back only when the upgrade finishes). An upgrade now needs write access to the database
+  file, and no longer needs permission to delete it. The write-back goes through a log beside the
   database, so the upgrade needs more free space at its peak: allow about 4
   times the combined size of the database file and its WAL, against 3
   before. ([#753](https://github.com/sam-mfb/kashkeshet/issues/753))
 
 ### For crates that depend on kkt's crates by git
+
+- **`kkt-db-sqlite`.** `StepError` gains `LogKept`: an interrupted upgrade's
+  log could not be written into the database because another program has
+  it open. An exhaustive `match` on `StepError` needs an arm for it.
+  `AttributeNotKept` and `StepError::Access` stay, but the staged upgrade no
+  longer returns them.
 
 The changes below apply only when the optional `multi_org` feature is enabled
 (no product uses 2.0.0's `multi_org` surface yet; released `kkt` installs are

@@ -31,9 +31,9 @@ use std::time::Duration;
 const SETTLE: [Point; 3] = [Point::LogFound, Point::Settling, Point::Settled];
 /// The points after those and before SQLite opens the original again.
 const STAGE: [Point; 3] = [Point::Copied, Point::Upgraded, Point::Synced];
-/// The point while the copy is written back into the original, before the
-/// commit.
-const WRITE: [Point; 1] = [Point::WritingBack];
+/// The points while the copy is written back into the original, before
+/// the commit.
+const WRITE: [Point; 2] = [Point::InWal, Point::WritingBack];
 /// The points after the copy was committed into the original.
 const PUBLISH: [Point; 2] = [Point::Committed, Point::WrittenBack];
 
@@ -1432,37 +1432,119 @@ fn an_upgrade_killed_at_any_point_leaves_the_old_database_or_the_new() {
     }
 }
 
-/// A program that does not know the guard, and was killed or stopped for
-/// good, may leave an upgrade killed while it wrote the copy back. What is
-/// left is read as kkt 2.0.0 reads it: its open clears the staging folder
-/// away, leaving the database and its log, and reads it without writing
-/// to it. Before the commit that is the old database; after it, the new.
+/// An upgrade killed while it wrote the copy back leaves what older
+/// releases read, from a database in WAL mode or in a rollback journal
+/// mode, which the upgrade puts in WAL mode first. kkt 2.0.0's open clears
+/// the staging folder away, leaving the database and its log, and checks
+/// it without writing to it; kkt 1.1.0 opens it as SQLite does, read and
+/// write. Before the commit each finds the old database; after it, the new.
 #[test]
-fn a_write_back_killed_leaves_a_database_kkt_2_0_0_reads() {
-    for point in WRITE.into_iter().chain(PUBLISH) {
-        let db = Database::new(&format!("kill-2.0.0-{point:?}"));
+fn a_write_back_killed_leaves_a_database_older_releases_read() {
+    for rollback in [false, true] {
+        for point in WRITE.into_iter().chain(PUBLISH) {
+            let case = format!("{point:?}-rollback-{rollback}");
+            let db = Database::new(&format!("kill-older-{case}"));
+            if rollback {
+                in_delete_mode(&db);
+            }
 
-        let status = db.upgrade_killed_at(&format!("{point:?}"));
-        assert_eq!(status.signal(), Some(libc::SIGKILL), "{point:?}");
+            let status = db.upgrade_killed_at(&format!("{point:?}"));
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{case}");
 
-        assert_eq!(db.file("-wal").exists(), point != Point::WrittenBack);
-        assert!(!db.file("-shm").exists(), "{point:?}");
-        assert!(!db.file("-journal").exists(), "{point:?}");
-        std::fs::remove_dir_all(staging_path(&db.path)).expect("clear the folder away");
-        let new = PUBLISH.contains(&point);
-        let table = if new { "notes_v2" } else { "notes" };
-        let read: i64 = crate::open::read_only(&db.path)
-            .expect("open read-only")
-            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-            .unwrap_or_else(|e| panic!("{point:?}: {e}"));
-        assert_eq!(read, (IN_MAIN + IN_LOG) as i64, "{point:?}");
-        drop(db.place().open(&sets()).expect("open"));
-        if new {
-            db.assert_upgraded();
-        } else {
-            db.assert_old();
+            assert_eq!(
+                db.file("-wal").exists(),
+                point == Point::WritingBack || point == Point::Committed,
+                "{case}"
+            );
+            assert!(!db.file("-shm").exists(), "{case}");
+            assert!(!db.file("-journal").exists(), "{case}");
+            std::fs::remove_dir_all(staging_path(&db.path)).expect("clear the folder away");
+            let new = PUBLISH.contains(&point);
+            let table = if new { "notes_v2" } else { "notes" };
+            let read: i64 = crate::open::read_only(&db.path)
+                .expect("open read-only")
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(read, (IN_MAIN + IN_LOG) as i64, "{case}");
+            let check: String = Connection::open(&db.path)
+                .and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get(0)))
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(check, "ok", "{case}");
+            if new {
+                db.assert_upgraded();
+            } else {
+                db.assert_old();
+            }
         }
     }
+}
+
+/// SQLite writes the committed log into the main file page by page, so an
+/// upgrade killed in that checkpoint leaves a main file with some pages
+/// new and the rest old. Through the database's own name SQLite finds the
+/// log, which holds every page of the new database, and the next open
+/// finishes it. (A hard link does not find the log, which is named for the
+/// database's path: the documentation says to start kkt once first.)
+#[test]
+fn a_checkpoint_cut_short_is_finished_through_the_databases_name() {
+    for written in ["page 1", "half"] {
+        let db = Database::new(&format!("checkpoint-{written}"));
+        db.upgrade_killed_at(&format!("{:?}", Point::Committed));
+        // What the whole checkpoint would write, from a copy of both files.
+        let look = kkt_scratch::Dir::new(&format!("staged-checkpoint-look-{written}"));
+        let copy = look.join("kkt.db");
+        std::fs::copy(&db.path, &copy).expect("copy the main file");
+        std::fs::copy(db.file("-wal"), look.join("kkt.db-wal")).expect("copy the log");
+        drop(
+            Connection::open(&copy)
+                .and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))),
+        );
+        let new = std::fs::read(&copy).expect("the new main file");
+        let page = usize::from(u16::from_be_bytes([new[16], new[17]]));
+        let pages = match written {
+            "page 1" => 1,
+            _ => new.len() / page / 2,
+        };
+        {
+            use std::io::Write;
+            let mut main = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&db.path)
+                .expect("the main file");
+            main.write_all(&new[..pages * page])
+                .expect("part of the checkpoint");
+        }
+
+        db.recover_by_opening();
+
+        let check: String = Connection::open(&db.path)
+            .and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get(0)))
+            .expect("check");
+        assert_eq!(check, "ok", "{written}");
+        db.assert_upgraded();
+    }
+}
+
+/// While another program has the database open after an interrupted
+/// write-back, the log may not be written into the main file. The staging
+/// folder, which says an upgrade is unfinished, stays, and each open stops
+/// until the log is written.
+#[test]
+fn a_recovery_keeps_its_mark_while_a_reader_keeps_the_log() {
+    let db = Database::new("recovery-reader");
+    db.upgrade_killed_at(&format!("{:?}", Point::Committed));
+    let reader = db.held_by("reading");
+
+    let opened = db.place().open(&sets()).map(drop);
+
+    assert!(
+        matches!(&opened, Err(DbError::Backend(m)) if m.contains("cannot be written into it yet")),
+        "{opened:?}"
+    );
+    assert!(staging_path(&db.path).exists(), "the mark went");
+    drop(reader);
+    db.recover_by_opening();
+    db.assert_upgraded();
 }
 
 /// A program that does not know the guard and waits for SQLite's locks

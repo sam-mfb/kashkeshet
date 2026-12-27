@@ -19,7 +19,9 @@
 //! 4. Upgrade the copy, in rollback journal (DELETE) mode.
 //! 5. Sync the copy.
 //! 6. Write the copy back into the original file, as one transaction of
-//!    SQLite's on it in WAL mode ([`write_back`]). The commit is the moment
+//!    SQLite's on it in WAL mode ([`write_back`]), first putting it in WAL
+//!    mode by one write of its header if it is in a rollback journal mode
+//!    ([`into_wal`]). The commit is the moment
 //!    the upgrade is made. The original keeps its owner, permissions,
 //!    access list and attributes, as it is the same file.
 //! 7. Remove the folder.
@@ -34,9 +36,13 @@
 //! only one, and it is the new database's: until its commit SQLite reads
 //! past it, and after the commit it holds the new pages. So after an abrupt
 //! exit the main file with its log is a whole database, the old one or the
-//! new, to this crate and to any other program, read-only or not. What is
-//! left to do is to write that log into the main file and remove the folder
-//! ([`recover`]). A log found beside the database later was made later, by
+//! new, to this crate and to any other program that opens it by this path,
+//! read-only or not (a read-only open may have to create the `-shm`). A
+//! hard link does not find the log, so a kill in the checkpoint that writes
+//! it into the main file leaves the file whole only by this path until the
+//! next open. What is left to do is to write that log into the main file
+//! and remove the folder ([`recover`]), which waits for any other program
+//! that keeps it from doing so. A log found beside the database later was made later, by
 //! a program that used it, and is SQLite's to deal with.
 //!
 //! A program that waits for the lock during the write-back gets it once the
@@ -146,6 +152,13 @@ pub enum StepError {
     /// Each time a log was written into the main file, another was there.
     #[error("another program keeps writing {}", .0.display())]
     LogKeepsComing(PathBuf),
+    /// An interrupted upgrade's log could not be written into the database,
+    /// because another program has it open.
+    #[error(
+        "another program has {} open, so the log an interrupted upgrade left beside it cannot be written into it yet; stop the programs that use the database, then start again",
+        .0.display()
+    )]
+    LogKept(PathBuf),
     /// What was just made for the copy might be open to others.
     #[error("could not keep others out of {}: {source}", path.display())]
     NotPrivate {
@@ -502,6 +515,8 @@ pub(crate) enum Point {
     Copied,
     Upgraded,
     Synced,
+    /// The original's header says WAL mode, with nothing else changed.
+    InWal,
     /// Part of the copy is in the original's log, uncommitted.
     WritingBack,
     /// The write-back is committed in the original's log, and not yet
@@ -873,11 +888,18 @@ fn refused_by_access(
 /// An upgrade stopped while it wrote its copy back left the write-back's
 /// log beside the database. SQLite writes what it committed into the main
 /// file and drops the rest, as any program that opens the database does,
-/// before the folder goes: the folder is what says to come back.
+/// before the folder goes: the folder is what says to come back. While
+/// another program has the database open and the log cannot be written,
+/// the folder stays and this fails, so each open stops until it is.
 pub(crate) fn recover(db: &Path) -> Result<(), StepError> {
     if unfinished(db)? {
         if is_kkts_folder(db)? && holds_log(db)? {
             write_log_into_main(db, &mut |_| Ok(()))?;
+            // Another program has the database open, and the log may hold
+            // the write-back: the folder stays until the log is written.
+            if holds_log(db)? {
+                return Err(StepError::LogKept(db.to_path_buf()));
+            }
         }
         remove_staging(db, Known::ByMark)?;
     }
@@ -1040,7 +1062,7 @@ fn upgrade_at(
     let mut made = false;
     let copy = staging_path(db).join(COPY);
     let written = stage(db, &original, work, at, &mut made)
-        .and_then(|()| write_back(db, &copy, at).map_err(|e| (UpgradeStep::Publish, e)));
+        .and_then(|()| write_back(db, &original, &copy, at).map_err(|e| (UpgradeStep::Publish, e)));
     // If the write-back opened the database, closing its connection ended
     // these locks already, as closing any descriptor for the file does.
     drop(original);
@@ -1227,14 +1249,24 @@ fn finish(copy: &Path) -> Result<(), StepError> {
 /// is gone. It holds the log's index in its own memory (exclusive locking
 /// mode), so that it makes no `-shm` beside the database.
 ///
+/// A database in a rollback journal mode is put in WAL mode first by
+/// [`into_wal`], through `original`, the upgrade's own descriptor for it.
+///
 /// An error here means the commit was not made. Once it is, what is left
 /// is returned for the caller to finish: the database is upgraded whether
 /// that succeeds or not.
-fn write_back(db: &Path, copy: &Path, at: At) -> Result<Result<(), StepError>, StepError> {
+fn write_back(
+    db: &Path,
+    original: &File,
+    copy: &Path,
+    at: At,
+) -> Result<Result<(), StepError>, StepError> {
     // Read from the path, so that no descriptor for the file is opened.
     let permissions = std::fs::metadata(db)
         .map_err(|e| StepError::file("look at", db, e))?
         .permissions();
+    into_wal(db, original)?;
+    at(Point::InWal)?;
     let mut into = Connection::open_with_flags_and_vfs(
         db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1298,9 +1330,47 @@ fn write_back(db: &Path, copy: &Path, at: At) -> Result<Result<(), StepError>, S
         .and_then(|()| keep_mode(db, &permissions)))
 }
 
+/// The two bytes of a database's header that say its journal mode: 1 and 1
+/// for a rollback journal, 2 and 2 for WAL (SQLite's file format, "File
+/// format version numbers").
+const JOURNAL_MODE_AT: u64 = 18;
+const ROLLBACK: [u8; 2] = [1, 1];
+const WAL_MODE: [u8; 2] = [2, 2];
+
+/// Puts the database in WAL mode, if it is in a rollback journal mode, by
+/// writing those two bytes in one write and syncing it. SQLite's own switch
+/// commits the same change through a rollback journal, which a program
+/// killed before it removes the journal leaves hot: a read-only open, as
+/// kkt 2.0.0 checks a database with, then refuses the database. Here the
+/// file is the old database in one mode or the other, with nothing beside
+/// it, at every moment. Nothing else has the file open: SQLite's locks are
+/// held, and no log is beside it.
+fn into_wal(db: &Path, original: &File) -> Result<(), StepError> {
+    let failed = |e| StepError::file("put in WAL mode", db, e);
+    let mut file = original;
+    let mut mode = [0; 2];
+    file.seek(SeekFrom::Start(JOURNAL_MODE_AT))
+        .and_then(|_| file.read_exact(&mut mode))
+        .map_err(failed)?;
+    match mode {
+        WAL_MODE => Ok(()),
+        ROLLBACK => file
+            .seek(SeekFrom::Start(JOURNAL_MODE_AT))
+            .and_then(|_| file.write_all(&WAL_MODE))
+            .and_then(|()| file.sync_data())
+            .map_err(failed),
+        other => Err(StepError::Database(DbError::Backend(format!(
+            "{} does not say a journal mode SQLite knows ({other:?})",
+            db.display()
+        )))),
+    }
+}
+
 /// Gives the database back the mode it had, if writing to it took some
 /// away: a write by a process that is not the system's administrator
 /// clears the set-user-ID bit, and the set-group-ID bit with group execute.
+/// An upgrade killed in its checkpoint loses them, as the documentation
+/// says: nothing records the old mode for the next open.
 fn keep_mode(db: &Path, was: &std::fs::Permissions) -> Result<(), StepError> {
     let now = std::fs::metadata(db).map_err(|e| StepError::file("look at", db, e))?;
     if now.permissions() == *was {
