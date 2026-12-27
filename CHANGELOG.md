@@ -19,6 +19,32 @@ the section for `X.Y.Z`.
   of that session watches for it. Signing out with a session ID that no
   feed watches keeps nothing (#760).
 
+- **An upgrade refuses, before its backup, a database another program has
+  open or that has another name.** 2.0.0 refused a database another
+  program held, such as a `sqlite3` shell, only after backing it up, and
+  upgraded a database with a hard link, which left the other name with the
+  old database. Now the check before the backup refuses both, says which
+  and what to stop or remove, and leaves the database's folder as it found
+  it: no backup, no guard file it did not find, and no `-wal` or `-shm`.
+  The check sees a program through SQLite's locks. kkt 1.1.0 and 2.0 keep
+  their databases in WAL mode, where a connection holds a lock for as long
+  as it is open, once it has read the database. A connection opened that
+  has not read it yet holds none, and neither does an idle connection to a
+  database in a rollback journal (DELETE) mode, such as a backup copy kkt
+  has not opened yet; the check does not see those. Nor can it see a
+  program that starts during the upgrade, or one waiting with a busy
+  timeout: keep every program that uses the database stopped until the
+  upgrade finishes (#753).
+
+- **An upgrade refuses, before its backup, a database it could not
+  replace.** A database owned by another user (unless kkt runs as root),
+  one mounted on its own (such as a single file mounted into a container),
+  or one whose owner, mode or access list a new file in its folder could
+  not be given, was refused only after the backup and the whole migration,
+  which a restarting service repeated on every start. Now the check before
+  the backup refuses it, says why, and leaves the folder as it found it
+  (#756).
+
 - **A web page tab signed out from another tab now says so.** When its live
   feed drops, the page asks the server whether it is still signed in. If
   not, it shows "signed out" and reloads, which goes to the login page.

@@ -53,16 +53,32 @@ others.
 ## Before an upgrade
 
 Stop any other server or command using the database before starting an
-upgrade. Keep them stopped until the new server is ready. The server refuses
-to upgrade a database it finds in use, but it cannot tell a program that
-is waiting for it, such as an SQLite client with a busy timeout. If one
-waits through the upgrade, it can then write `-wal` and `-shm` files for
-the old database file beside the new one, and SQLite finds the database
+upgrade. Keep them stopped until the new server is ready. The upgrade puts
+a new file at the database's name, and before its backup it refuses if one
+of these holds. A refusal leaves the database's folder as it found it: no
+backup, no `.guard` file it did not find, and no `-wal` or `-shm` file.
+
+- another program has the database open, as SQLite's locks show. kkt keeps
+  its databases in WAL mode, where a connection that has read the database
+  holds a lock for as long as it is open, such as a `sqlite3` shell that
+  has run a query. A connection that has not read the database yet holds
+  none, and neither does an idle connection to a database in a rollback
+  journal (DELETE) mode, such as a backup copy kkt has not opened yet, so
+  the upgrade does not see those;
+- the database has more than one name (a hard link), since the other names
+  would keep the old file;
+- the database is mounted on its own, such as a single file mounted into a
+  container, since nothing can be renamed over it;
+- the database belongs to another user, unless kkt runs as root, or a new
+  file in its folder cannot be given its owner, mode or access list.
+
+The upgrade cannot see a program that starts while it runs, or one that
+waits for the database, such as an SQLite client with a busy timeout. If
+one waits through the upgrade, it can then write `-wal` and `-shm` files
+for the old database file beside the new one, and SQLite finds the database
 malformed. If kkt reports a malformed database after an upgrade, stop
 every program that uses it, restore the backup that upgrade made (see
-[Restoring](#restoring)), and upgrade again. The upgrade replaces the
-database file, so a hard link to it keeps the old file, not the upgraded
-one. An upgrade needs a filesystem that
+[Restoring](#restoring)), and upgrade again. An upgrade needs a filesystem that
 supports `flock`. If the server reports that locks are unsupported, move
 the database to a local disk. Leave the database's `.guard` file in place.
 

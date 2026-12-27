@@ -419,6 +419,151 @@ async fn a_file_at_the_backups_folders_name_keeps_its_mode() {
     );
 }
 
+/// What an upgrade can touch beside the database, with what each holds:
+/// the database, its guard, SQLite's files, the staging folder and the
+/// backups folder.
+fn upgrade_files(install: &Install) -> BTreeMap<PathBuf, Vec<u8>> {
+    let folder = install.db.parent().expect("a folder");
+    everything(folder)
+        .into_iter()
+        .filter(|(path, _)| {
+            let first = path
+                .strip_prefix(folder)
+                .expect("in the folder")
+                .components()
+                .next()
+                .expect("a name")
+                .as_os_str()
+                .to_string_lossy()
+                .into_owned();
+            first.starts_with("kkt.db") || first == "upgrade-backups"
+        })
+        .collect()
+}
+
+/// Runs three starts that must each be refused, saying `says`, before
+/// their backup, and checks that each left what an upgrade can touch as it
+/// was before the first: no backup, staging folder, guard file or file of
+/// SQLite's that was not there.
+async fn refused_before_backup(install: &Install, says: &str) {
+    let before = upgrade_files(install);
+    for _ in 0..3 {
+        let said = install.fails().await;
+        assert!(said.contains(says), "{said}");
+        assert!(said.contains("the database was not changed"), "{said}");
+        assert!(!said.contains("backed up the database"), "{said}");
+        assert!(!said.contains("guard file"), "{said}");
+        assert!(
+            upgrade_files(install) == before,
+            "a start left something: {:?}",
+            upgrade_files(install).keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A `sqlite3` shell that has read the database holds it open. Each start
+/// says so and stops before its backup; once the shell has gone, the next
+/// start upgrades it.
+#[tokio::test]
+async fn a_database_another_program_has_open_stops_each_start_before_its_backup() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let install = Install::new("held-by-sqlite3");
+    let started = Command::new("sqlite3")
+        .arg(&install.db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(mut shell) = started else {
+        eprintln!("SKIPPED: no sqlite3 command here");
+        return;
+    };
+    let mut input = shell.stdin.take().expect("its input");
+    input
+        .write_all(b"SELECT count(*) FROM messages;\n")
+        .await
+        .expect("ask the shell");
+    let mut output = BufReader::new(shell.stdout.take().expect("its output")).lines();
+    let held: i64 = within(output.next_line())
+        .await
+        .expect("read its answer")
+        .expect("an answer")
+        .parse()
+        .expect("a count");
+
+    refused_before_backup(&install, "another program has the database open").await;
+
+    drop(input);
+    within(shell.wait()).await.expect("the shell's end");
+    install.serves(Path::new(KKT), &install.db).await;
+    assert_eq!(install.names(|_| true).len(), 1);
+    assert_eq!(install.messages(), held);
+}
+
+/// The rename would leave another name with the old database: each start
+/// says so and stops before its backup.
+#[tokio::test]
+async fn a_database_with_another_name_stops_each_start_before_its_backup() {
+    let install = Install::new("hard-link");
+    let other = install.db.with_file_name("other-name.db");
+    std::fs::hard_link(&install.db, &other).expect("a hard link");
+
+    refused_before_backup(&install, "has 2 names (hard links)").await;
+    // A guard file that was there stays, and nothing else is made.
+    std::fs::write(install.db.with_file_name("kkt.db.guard"), "").expect("a guard file");
+    refused_before_backup(&install, "has 2 names (hard links)").await;
+
+    std::fs::remove_file(&other).expect("remove the other name");
+    install.serves(Path::new(KKT), &install.db).await;
+    assert_eq!(install.names(|_| true).len(), 1);
+}
+
+/// A database mounted on its own, as a single file mounted into a
+/// container is, cannot be renamed over: the start says so before its
+/// backup. It runs in a mount namespace of its own, where this system lets
+/// a user make one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_database_mounted_on_its_own_stops_a_start_before_its_backup() {
+    let install = Install::new("mounted");
+    let source = install.home.join("elsewhere.db");
+    std::fs::rename(&install.db, &source).expect("move the database");
+    std::fs::write(&install.db, "").expect("a file to mount on");
+    let allowed = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "true"])
+        .output()
+        .await;
+    if !allowed.as_ref().is_ok_and(|out| out.status.success()) {
+        eprintln!("SKIPPED: this system lets no user make a mount namespace: {allowed:?}");
+        return;
+    }
+    let before = std::fs::read(&source).expect("the database");
+    let files = upgrade_files(&install);
+
+    let mut start = Command::new("unshare");
+    start
+        .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+        .arg(r#"mount --bind "$1" "$2" && exec "$3" serve --no-access-key --bind 127.0.0.1:0 --db "$2""#)
+        .args(["sh"])
+        .args([&source, &install.db])
+        .arg(KKT)
+        .own_home(&install.home);
+    let out = within(start.output()).await.expect("run kkt");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("is mounted on its own"), "{said}");
+    assert!(said.contains("the database was not changed"), "{said}");
+    assert!(!said.contains("backed up the database"), "{said}");
+    assert!(install.names(|_| true).is_empty(), "{said}");
+    assert!(std::fs::read(&source).expect("the database") == before);
+    assert!(upgrade_files(&install) == files, "the start left something");
+}
+
 /// Killed while it upgrades, a start leaves its backup; the next one makes
 /// its own and removes that one, which holds the same.
 #[tokio::test]

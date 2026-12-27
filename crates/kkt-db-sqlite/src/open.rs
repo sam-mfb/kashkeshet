@@ -5,7 +5,7 @@ use crate::Options;
 use crate::adopt::{adopt, adopt_steps};
 use crate::conn::{SqliteConnection, db_error, index_words};
 use crate::guard::{Guard, IfMissing, Locking};
-use crate::staged::{self, AttributeNotKept, UpgradeError};
+use crate::staged::{self, AttributeNotKept, StepError, UpgradeError};
 use crate::{MANAGED, ddl, replacement, sql};
 use kkt_db::Legacy;
 use kkt_db::{
@@ -594,12 +594,25 @@ impl UpgradeLock {
     }
 
     /// Refuses, before anything is made, an upgrade whose new file could not
-    /// take the database's place: the database, or its folder, is marked
-    /// immutable or append-only, or its access list (ACL) denies replacing
-    /// it. [`UpgradeLock::upgrade`] checks this too, first; this is for a
-    /// program that does more before the upgrade, such as a backup.
+    /// take the database's place: another program has the database open
+    /// ([`UpgradeError::InUse`]), it has more than one name, it is mounted
+    /// on its own, it belongs to another user, a new file in its folder
+    /// cannot be given its owner, mode and access list (ACL), the database
+    /// or its folder is marked immutable or append-only, or an access list
+    /// denies replacing it. [`UpgradeLock::upgrade`] checks this too, first;
+    /// this is for a program that does more before the upgrade, such as a
+    /// backup. A program that opens the database after the check is found
+    /// when the upgrade itself starts, if it holds SQLite's locks then.
     pub fn check(&self) -> Result<(), UpgradeError> {
         staged::check(&self.locked)
+    }
+
+    /// Lets the database go after [`UpgradeLock::check`] refused the
+    /// upgrade, leaving its folder as the lock found it: the guard file is
+    /// removed, while it is still held, if this lock made it. The reads and
+    /// the check before it make nothing else there.
+    pub fn refused(self) -> Result<(), StepError> {
+        self.locked.refused()
     }
 
     /// As [`copy_database`], to the new file `to`.
@@ -682,7 +695,7 @@ impl SqlitePlace {
 
     /// The caller holds the guard.
     fn adoption_guarded(&self) -> Result<Option<i64>, DbError> {
-        let conn = read_only(&self.path)?;
+        let conn = recorded_reader(&self.path)?;
         match found(&conn, self.legacy.as_ref())? {
             Found::Adopt(_) => conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -822,7 +835,7 @@ impl SqlitePlace {
 
     /// The caller holds the guard.
     fn pending_plans_guarded(&self, plans: &[Plan]) -> Result<Vec<Upgrade>, DbError> {
-        let conn = read_only(&self.path)?;
+        let conn = recorded_reader(&self.path)?;
         let adoption = plan_adoption(&conn, self.legacy.as_ref())?;
         kkt_db::pending_plans(&recorded_versions(&conn, plans, adoption)?)
     }
@@ -1000,6 +1013,54 @@ impl SqlitePlace {
             conn: &Mutex::new(conn),
         }
         .pending(sets)
+    }
+}
+
+/// A connection for reading what the database at `path` records, which
+/// makes no file beside it. SQLite makes a `-wal` and a `-shm` for a
+/// read-only connection to a database in WAL mode when they are missing,
+/// so where the main file holds the whole database (WAL mode, and no
+/// `-wal` that holds anything) it is read alone, as an immutable file.
+/// Otherwise it is opened read-only, with the files already beside it; a
+/// `-wal` that holds data with no `-shm` beside it, which only a removed
+/// `-shm` leaves, is the one case in which SQLite makes one.
+fn recorded_reader(path: &std::path::Path) -> Result<Connection, DbError> {
+    if in_wal_mode(path)? && !log_holds_data(path)? {
+        immutable(path)
+    } else {
+        read_only(path)
+    }
+}
+
+/// Whether the header of the database file at `path` says WAL mode: its
+/// read and write versions, bytes 18 and 19, are 2. A file too short to
+/// say is not.
+fn in_wal_mode(path: &std::path::Path) -> Result<bool, DbError> {
+    use std::io::Read;
+    let mut header = [0; 20];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut header));
+    match read {
+        Ok(()) => Ok(header[18..20] == [2, 2]),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(DbError::Backend(format!(
+            "could not read {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Whether a `-wal` beside the database at `path` holds anything.
+fn log_holds_data(path: &std::path::Path) -> Result<bool, DbError> {
+    // SQLite's files sit beside the file it opens, with symlinks followed.
+    let real = crate::guard::real_path(path).map_err(|e| DbError::Backend(e.to_string()))?;
+    let log = staged::beside(&real, "-wal");
+    match std::fs::metadata(&log) {
+        Ok(found) => Ok(found.len() > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(DbError::Backend(format!(
+            "could not look at {}: {e}",
+            log.display()
+        ))),
     }
 }
 

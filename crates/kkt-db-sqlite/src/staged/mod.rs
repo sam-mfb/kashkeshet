@@ -5,7 +5,10 @@
 //!
 //! 1. Take the guard exclusive ([`crate::guard`]), and clear away an upgrade
 //!    left unfinished. Then refuse, before anything is made, a database
-//!    that the upgraded copy could not take the place of ([`check`]).
+//!    that the upgraded copy could not take the place of ([`check`]): one
+//!    another program has open, as SQLite's locks show, one with more than
+//!    one name, one mounted on its own, one of another user's, or one whose
+//!    owner, mode or access list a new file in its folder cannot be given.
 //! 2. Make the main file the whole database. If a log beside it holds
 //!    anything, SQLite opens the original, as any program would: it undoes
 //!    an unfinished transaction, writes the log into the main file and
@@ -43,6 +46,7 @@
 //! locks on it.
 
 mod access;
+mod rename;
 #[cfg(test)]
 mod tests;
 
@@ -139,6 +143,31 @@ pub enum StepError {
         .0.display()
     )]
     Fixed(PathBuf),
+    /// The database has more than one name, and the others would keep the
+    /// old file.
+    #[error(
+        "{} has {links} names (hard links), and an upgrade gives only this one the new database, so the others would keep the old one; remove the other names (find / -xdev -samefile {} lists them), then upgrade",
+        path.display(), path.display()
+    )]
+    Linked { path: PathBuf, links: u64 },
+    /// The database is mounted on its own, so no file can be renamed over
+    /// it.
+    #[error(
+        "{} is mounted on its own (such as a single file mounted into a container), and an upgrade must put a new file in its place, which a mount does not allow; mount the folder that holds it instead, then upgrade",
+        .0.display()
+    )]
+    Mounted(PathBuf),
+    /// The database belongs to another user, whom the upgraded file could
+    /// not be given.
+    #[error(
+        "{} belongs to user {owner}, and kkt runs as user {user}, so the upgraded file could not be given its owner; run kkt as the database's owner, or give the database to kkt's user, then upgrade",
+        path.display()
+    )]
+    OtherOwner {
+        path: PathBuf,
+        owner: u32,
+        user: u32,
+    },
     /// The database's permissions or access list, or its folder's, do not
     /// let this process replace it.
     #[error(transparent)]
@@ -386,7 +415,7 @@ pub enum UpgradeError {
     GuardHeld,
     /// Another process holds SQLite's locks on this file.
     #[error(
-        "another program has the database open (it holds a lock on {}); stop it first; the database was not changed",
+        "another program has the database open (it holds a lock on {}); stop every program that uses the database, such as another kkt, the sqlite3 command or a backup tool, then start kkt again; the database was not changed",
         .0.display()
     )]
     InUse(PathBuf),
@@ -747,7 +776,13 @@ fn check_at(
             return Err(refused(StepError::Fixed(path.to_path_buf())));
         }
     }
-    let original = File::open(db).map_err(|e| refused(StepError::file("open", db, e)))?;
+    let look = |path: &Path| {
+        std::fs::metadata(path).map_err(|e| refused(StepError::file("look at", path, e)))
+    };
+    rename::check(db, &look(db)?, &look(folder(db))?).map_err(refused)?;
+    // Open for writing, to take SQLite's locks, as the upgrade does. They
+    // last until the check returns.
+    let original = lock_original(db)?;
     let mut made = Made::Nothing;
     let tried = try_replacing(db, &original, &mut made, at);
     // Something already at the name is not this check's to remove.
@@ -817,16 +852,12 @@ fn try_replacing(
     secure_folder(&staging)?;
     mark_folder(&staging)?;
     let (target, over) = (staging.join(CHECK), staging.join(CHECK_OVER));
+    // Given the original's owner, mode and access list, as the copy is.
     let listed = new_private_file(&target)?;
-    if access::has_list(original).map_err(|source| StepError::Access {
+    access::keep(original, &listed).map_err(|source| StepError::Access {
         path: db.to_path_buf(),
         source,
-    })? {
-        access::give_list(original, &listed).map_err(|source| StepError::Access {
-            path: db.to_path_buf(),
-            source,
-        })?;
-    }
+    })?;
     drop(listed);
     drop(new_private_file(&over)?);
     std::fs::rename(&over, &target).map_err(refused("rename", over.clone()))
@@ -952,7 +983,15 @@ pub(crate) struct Locked {
     db: PathBuf,
     /// Whether [`check`] has passed.
     checked: AtomicBool,
-    _guard: Guard,
+    guard: Guard,
+}
+
+impl Locked {
+    /// Lets the database go after a refused check, removing the guard file
+    /// if this lock made it.
+    pub(crate) fn refused(self) -> Result<(), StepError> {
+        self.guard.remove_made()
+    }
 }
 
 /// Step 1.
@@ -975,7 +1014,7 @@ pub(crate) fn lock(path: &Path, locking: Locking) -> Result<Locked, UpgradeError
     Ok(Locked {
         db,
         checked: AtomicBool::new(false),
-        _guard: guard,
+        guard,
     })
 }
 
