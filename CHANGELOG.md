@@ -15,9 +15,9 @@ the section for `X.Y.Z`.
 ### Fixed
 
 - **The web page no longer remembers every signed-out session for the life
-  of the server.** It keeps a signed-out session only until its lifetime
-  from sign-in is over, and signing out with a session ID that is not live
-  keeps nothing (#760).
+  of the server.** A session's end is now kept only while an open live feed
+  of that session watches for it. Signing out with a session ID that no
+  feed watches keeps nothing (#760).
 
 ### Under the hood
 

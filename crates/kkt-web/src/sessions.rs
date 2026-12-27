@@ -6,7 +6,8 @@
 use kkt_clock::{Clock, Time};
 use kkt_entropy::Entropy;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 /// Characters in a web session ID, from the 36-character alphabet: about
@@ -58,33 +59,30 @@ pub struct Sessions<T> {
     /// ended, such as an open live feed, which must close at once
     /// rather than at its next notice.
     ended: tokio::sync::broadcast::Sender<[u8; 32]>,
-    /// The hash of each live session that has been ended, with when it
-    /// started: the state a watch reads as well as the tells it hears,
-    /// so a watch made after the end, and a tell lost to lag, still see
-    /// it. An entry is kept only while its session could otherwise still
-    /// be live, until its lifetime from sign-in is over; ending an ID
-    /// that names no live session tells watchers but keeps nothing.
-    ended_so_far: Arc<Mutex<HashMap<[u8; 32], Time>>>,
+    /// The end of each live session that has watches, shared with
+    /// them: the state a watch reads as well as the tells it hears, so
+    /// a tell lost to lag still leaves the end seen. An entry lasts only
+    /// while a watch holds it, and is dropped at the next watch or end
+    /// after the last one goes.
+    watched: Mutex<HashMap<[u8; 32], Weak<AtomicBool>>>,
 }
 
 /// A watch for one session's end, made by [`Sessions::session_end`].
 /// It finishes when that session has ended (or when the sessions go
 /// away); other sessions' ends do not finish it. The end is state,
-/// not only an event: a session that ended before the watch was made,
-/// and an end the watch's tells fell behind on, both finish it.
+/// not only an event: a watch made for a session that is not live
+/// starts ended, and an end the watch's tells fell behind on still
+/// finishes it.
 pub struct SessionEnd {
     wanted: [u8; 32],
     watch: tokio::sync::broadcast::Receiver<[u8; 32]>,
-    ended_so_far: Arc<Mutex<HashMap<[u8; 32], Time>>>,
+    ended: Arc<AtomicBool>,
 }
 
 impl SessionEnd {
     /// Whether the watched session has ended.
     pub fn is_ended(&self) -> bool {
-        self.ended_so_far
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&self.wanted)
+        self.ended.load(Ordering::SeqCst)
     }
 
     /// Finishes once the watched session has ended.
@@ -125,7 +123,7 @@ impl<T: Held> Sessions<T> {
             access,
             live: Mutex::new(HashMap::new()),
             ended: tokio::sync::broadcast::channel(16).0,
-            ended_so_far: Arc::new(Mutex::new(HashMap::new())),
+            watched: Mutex::new(HashMap::new()),
         }
     }
 
@@ -154,8 +152,6 @@ impl<T: Held> Sessions<T> {
         let now = self.clock.now();
         let mut live = self.live();
         live.retain(|_, s| self.within_lifetime(s, now));
-        self.ended_so_far()
-            .retain(|_, started| self.lives_at(*started, now));
         live.insert(
             hash(&id),
             Started {
@@ -203,30 +199,50 @@ impl<T: Held> Sessions<T> {
 
     /// Ends the session with ID `id`, if there is one. Watchers of
     /// that session ([`Sessions::session_end`]) are told at once.
-    /// Ended sessions whose lifetime is over are forgotten.
     pub fn end(&self, id: &str) {
         let key = hash(id);
-        let now = self.clock.now();
-        let removed = self.live().remove(&key);
-        let mut ended_so_far = self.ended_so_far();
-        ended_so_far.retain(|_, started| self.lives_at(*started, now));
-        if let Some(session) = removed
-            && self.within_lifetime(&session, now)
         {
-            ended_so_far.insert(key, session.started);
+            // The session table's lock is held while its watches are
+            // told, so no watch can be made for it in between.
+            let mut live = self.live();
+            live.remove(&key);
+            let mut watched = self.watched();
+            watched.retain(|_, end| end.strong_count() > 0);
+            if let Some(end) = watched.remove(&key).and_then(|end| end.upgrade()) {
+                end.store(true, Ordering::SeqCst);
+            }
         }
-        drop(ended_so_far);
         // No watcher listening is not a failure: the end is kept above.
         let _ = self.ended.send(key);
     }
 
     /// A watch that finishes when the session with ID `id` is ended
-    /// with [`Sessions::end`].
+    /// with [`Sessions::end`]. A session that is not live (never
+    /// issued, signed out or expired) has ended already.
     pub fn session_end(&self, id: &str) -> SessionEnd {
+        let key = hash(id);
+        let watch = self.ended.subscribe();
+        let now = self.clock.now();
+        let live = self.live();
+        let ended = if live.get(&key).is_some_and(|s| self.within_lifetime(s, now)) {
+            let mut watched = self.watched();
+            watched.retain(|_, end| end.strong_count() > 0);
+            match watched.get(&key).and_then(Weak::upgrade) {
+                Some(end) => end,
+                None => {
+                    let end = Arc::new(AtomicBool::new(false));
+                    watched.insert(key, Arc::downgrade(&end));
+                    end
+                }
+            }
+        } else {
+            Arc::new(AtomicBool::new(true))
+        };
+        drop(live);
         SessionEnd {
-            wanted: hash(id),
-            watch: self.ended.subscribe(),
-            ended_so_far: self.ended_so_far.clone(),
+            wanted: key,
+            watch,
+            ended,
         }
     }
 
@@ -265,23 +281,9 @@ impl<T: Held> Sessions<T> {
     }
 
     fn within_lifetime(&self, session: &Started<T>, now: Time) -> bool {
-        self.lives_at(session.started, now)
-    }
-
-    /// Whether a session that started at `started` is within its
-    /// lifetime at `now`.
-    fn lives_at(&self, started: Time, now: Time) -> bool {
         // A clock that moved backwards gives a negative age, counted as zero.
-        let age = (now - started).to_std().unwrap_or(Duration::ZERO);
+        let age = (now - session.started).to_std().unwrap_or(Duration::ZERO);
         age < self.lifetime
-    }
-
-    /// The ended sessions watches read, which stay usable after a panic
-    /// elsewhere, as the session table does.
-    fn ended_so_far(&self) -> MutexGuard<'_, HashMap<[u8; 32], Time>> {
-        self.ended_so_far
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The session table. Each change to it is a single insert or removal,
@@ -289,6 +291,13 @@ impl<T: Held> Sessions<T> {
     /// after one.
     fn live(&self) -> MutexGuard<'_, HashMap<[u8; 32], Started<T>>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The ends shared with watches, which stay usable after a panic
+    /// elsewhere, as the session table does. Taken only while the
+    /// session table's lock is held.
+    fn watched(&self) -> MutexGuard<'_, HashMap<[u8; 32], Weak<AtomicBool>>> {
+        self.watched.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -409,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn ending_an_id_with_no_live_session_keeps_nothing() {
+    fn ending_ids_with_no_watch_keeps_nothing() {
         let (clock, sessions) = sessions(60, Access::SignIn);
         for i in 0..100 {
             sessions.end(&format!("made-up-{i}"));
@@ -417,36 +426,66 @@ mod tests {
         let expired = sessions.start("web");
         clock.advance(Span::seconds(60));
         sessions.end(&expired);
-        assert!(sessions.ended_so_far().is_empty());
+        let signed_out = sessions.start("web");
+        sessions.end(&signed_out);
+        assert!(sessions.watched().is_empty());
     }
 
     #[test]
-    fn an_ended_session_is_kept_until_its_lifetime_is_over() {
-        let (clock, sessions) = sessions(60, Access::SignIn);
+    fn an_end_is_kept_only_while_a_watch_holds_it() {
+        let (_, sessions) = sessions(60, Access::SignIn);
         let id = sessions.start("web");
-        clock.advance(Span::seconds(10));
+        let first = sessions.session_end(&id);
+        let second = sessions.session_end(&id);
+        assert_eq!(sessions.watched().len(), 1);
+        drop(first);
+        sessions.end("made-up");
+        assert_eq!(sessions.watched().len(), 1);
+        assert!(!second.is_ended());
+        drop(second);
+        sessions.end("made-up");
+        assert!(sessions.watched().is_empty());
+        // The session is still live; a new watch shares a new end.
+        let third = sessions.session_end(&id);
         sessions.end(&id);
-        let watch = sessions.session_end(&id);
-        assert!(watch.is_ended());
-        // Another end within the lifetime keeps it.
-        clock.advance(Span::seconds(49));
-        sessions.end("made-up");
-        assert!(watch.is_ended());
-        // The next end after the lifetime forgets it.
-        clock.advance(Span::seconds(1));
-        sessions.end("made-up");
-        assert!(sessions.ended_so_far().is_empty());
+        assert!(third.is_ended());
+        assert!(sessions.watched().is_empty());
     }
 
     #[test]
-    fn starting_a_session_forgets_ended_ones_past_their_lifetime() {
+    fn a_watch_for_a_session_that_is_not_live_starts_ended() {
         let (clock, sessions) = sessions(60, Access::SignIn);
-        let id = sessions.start("web");
-        sessions.end(&id);
-        assert_eq!(sessions.ended_so_far().len(), 1);
+        assert!(sessions.session_end("never-issued").is_ended());
+        let signed_out = sessions.start("web");
+        sessions.end(&signed_out);
+        assert!(sessions.session_end(&signed_out).is_ended());
+        let expired = sessions.start("web");
         clock.advance(Span::seconds(60));
-        sessions.start("web");
-        assert!(sessions.ended_so_far().is_empty());
+        assert!(sessions.session_end(&expired).is_ended());
+        assert!(sessions.watched().is_empty());
+    }
+
+    /// A watch whose tells fell behind still sees its session's end,
+    /// however long after the session's lifetime it looks: a feed in
+    /// key mode has no other check, and must not run on after signing
+    /// out.
+    #[test]
+    fn a_lagged_watch_sees_its_end_after_the_lifetime() {
+        let (clock, sessions) = sessions(60, Access::SignIn);
+        let id = sessions.start("web");
+        let mut watch = sessions.session_end(&id);
+        clock.advance(Span::seconds(59));
+        sessions.end(&id);
+        clock.advance(Span::seconds(1));
+        for _ in 0..40 {
+            let other = sessions.start("web");
+            sessions.end(&other);
+        }
+        assert!(watch.is_ended());
+        assert!(
+            futures::FutureExt::now_or_never(watch.ended()).is_some(),
+            "the end is seen despite the lag"
+        );
     }
 
     #[test]
