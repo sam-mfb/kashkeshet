@@ -65,6 +65,13 @@ pub(crate) fn guard_path(db: &Path) -> PathBuf {
     beside(db, GUARD)
 }
 
+/// The guard file of the database at `db`, beside the file SQLite opens
+/// for it (symlinks followed): for a program that looks after its mode.
+/// It may not be there yet.
+pub fn guard_file(db: &Path) -> Result<PathBuf, StepError> {
+    real_path(db).map(|real| guard_path(&real))
+}
+
 /// What the guard file's name adds to the database's.
 pub(crate) const GUARD: &str = ".guard";
 
@@ -125,15 +132,7 @@ fn take(
     lock: fn(&File) -> Result<(), TryLockError>,
 ) -> io::Result<Option<Guard>> {
     let (file, made) = match open.open(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound && make => (
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?,
-            true,
-        ),
+        Err(e) if e.kind() == ErrorKind::NotFound && make => (new_guard_file(path)?, true),
         opened => (opened?, false),
     };
     match lock(&file) {
@@ -147,6 +146,24 @@ fn take(
         }
     }
 }
+
+/// Makes the guard file, or opens it if another open made it first. It
+/// holds nothing, and its mode gives permission bits to its owner alone (on
+/// Unix), as for kkt's other private files.
+fn new_guard_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(GUARD_MODE);
+    }
+    options.open(path)
+}
+
+/// The mode a new guard file is made with.
+#[cfg(unix)]
+const GUARD_MODE: u32 = 0o600;
 
 #[expect(
     clippy::disallowed_methods,

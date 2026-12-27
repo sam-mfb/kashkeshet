@@ -39,6 +39,7 @@ mod tests;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use guard::guard_file;
 #[cfg(any(test, feature = "testing"))]
 pub use open::MemoryPlace;
 pub use open::{CreateError, SqlitePlace, UpgradeLock, copy_database};

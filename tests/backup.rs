@@ -289,6 +289,45 @@ async fn a_backups_about_file_records_the_highest_message_id() {
     );
 }
 
+/// A guard file an earlier kkt made with a wider mode is narrowed before a
+/// backup copies the database, since the copy holds the guard, and the
+/// backup says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backup_narrows_a_wider_guard_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, db) = messaged_home("guard-mode").await;
+    let guard = db.with_file_name(format!(
+        "{}.guard",
+        db.file_name().expect("a name").to_string_lossy()
+    ));
+    std::fs::write(&guard, "").expect("a guard file");
+    std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o644)).expect("set mode");
+    let folder = home.join("backups");
+
+    let (success, text) = finish(kkt(
+        &home,
+        &[
+            "backup",
+            &folder.display().to_string(),
+            "--db",
+            &db.display().to_string(),
+        ],
+    ))
+    .await;
+
+    assert!(success, "{text}");
+    let mode = std::fs::metadata(&guard)
+        .expect("the guard")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let real = guard.canonicalize().expect("the guard");
+    let line = format!("changed the mode of {} from 644 to 600", real.display());
+    assert_eq!(text.matches(&line).count(), 1, "{text}");
+}
+
 /// The highest ID `kkt backup` records for `db`, from a home of its own.
 async fn recorded_highest(home: &scratch::Dir, db: &Path, folder: &str) -> String {
     let folder = home.join(folder);
