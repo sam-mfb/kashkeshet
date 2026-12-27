@@ -58,11 +58,13 @@ pub struct Sessions<T> {
     /// ended, such as an open live feed, which must close at once
     /// rather than at its next notice.
     ended: tokio::sync::broadcast::Sender<[u8; 32]>,
-    /// The hash of every session ended so far: the state a watch
-    /// reads as well as the tells it hears, so a watch made after the
-    /// end, and a tell lost to lag, still see it. Kept for the run,
-    /// like the sessions themselves.
-    ended_so_far: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
+    /// The hash of each live session that has been ended, with when it
+    /// started: the state a watch reads as well as the tells it hears,
+    /// so a watch made after the end, and a tell lost to lag, still see
+    /// it. An entry is kept only while its session could otherwise still
+    /// be live, until its lifetime from sign-in is over; ending an ID
+    /// that names no live session tells watchers but keeps nothing.
+    ended_so_far: Arc<Mutex<HashMap<[u8; 32], Time>>>,
 }
 
 /// A watch for one session's end, made by [`Sessions::session_end`].
@@ -73,7 +75,7 @@ pub struct Sessions<T> {
 pub struct SessionEnd {
     wanted: [u8; 32],
     watch: tokio::sync::broadcast::Receiver<[u8; 32]>,
-    ended_so_far: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
+    ended_so_far: Arc<Mutex<HashMap<[u8; 32], Time>>>,
 }
 
 impl SessionEnd {
@@ -82,7 +84,7 @@ impl SessionEnd {
         self.ended_so_far
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&self.wanted)
+            .contains_key(&self.wanted)
     }
 
     /// Finishes once the watched session has ended.
@@ -123,9 +125,7 @@ impl<T: Held> Sessions<T> {
             access,
             live: Mutex::new(HashMap::new()),
             ended: tokio::sync::broadcast::channel(16).0,
-            ended_so_far: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::HashSet::new(),
-            )),
+            ended_so_far: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -154,6 +154,8 @@ impl<T: Held> Sessions<T> {
         let now = self.clock.now();
         let mut live = self.live();
         live.retain(|_, s| self.within_lifetime(s, now));
+        self.ended_so_far()
+            .retain(|_, started| self.lives_at(*started, now));
         live.insert(
             hash(&id),
             Started {
@@ -201,13 +203,20 @@ impl<T: Held> Sessions<T> {
 
     /// Ends the session with ID `id`, if there is one. Watchers of
     /// that session ([`Sessions::session_end`]) are told at once.
+    /// Ended sessions whose lifetime is over are forgotten.
     pub fn end(&self, id: &str) {
         let key = hash(id);
-        self.live().remove(&key);
-        self.ended_so_far
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key);
+        let now = self.clock.now();
+        let removed = self.live().remove(&key);
+        let mut ended_so_far = self.ended_so_far();
+        ended_so_far.retain(|_, started| self.lives_at(*started, now));
+        if let Some(session) = removed
+            && self.within_lifetime(&session, now)
+        {
+            ended_so_far.insert(key, session.started);
+        }
+        drop(ended_so_far);
+        // No watcher listening is not a failure: the end is kept above.
         let _ = self.ended.send(key);
     }
 
@@ -256,9 +265,23 @@ impl<T: Held> Sessions<T> {
     }
 
     fn within_lifetime(&self, session: &Started<T>, now: Time) -> bool {
+        self.lives_at(session.started, now)
+    }
+
+    /// Whether a session that started at `started` is within its
+    /// lifetime at `now`.
+    fn lives_at(&self, started: Time, now: Time) -> bool {
         // A clock that moved backwards gives a negative age, counted as zero.
-        let age = (now - session.started).to_std().unwrap_or(Duration::ZERO);
+        let age = (now - started).to_std().unwrap_or(Duration::ZERO);
         age < self.lifetime
+    }
+
+    /// The ended sessions watches read, which stay usable after a panic
+    /// elsewhere, as the session table does.
+    fn ended_so_far(&self) -> MutexGuard<'_, HashMap<[u8; 32], Time>> {
+        self.ended_so_far
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The session table. Each change to it is a single insert or removal,
@@ -383,6 +406,47 @@ mod tests {
         assert!(!sessions.form_token_matches(None, ""));
         let (_, restarted) = sessions_with_seed(3600, Access::Open, 8);
         assert_ne!(restarted.form_token(None), Some(token));
+    }
+
+    #[test]
+    fn ending_an_id_with_no_live_session_keeps_nothing() {
+        let (clock, sessions) = sessions(60, Access::SignIn);
+        for i in 0..100 {
+            sessions.end(&format!("made-up-{i}"));
+        }
+        let expired = sessions.start("web");
+        clock.advance(Span::seconds(60));
+        sessions.end(&expired);
+        assert!(sessions.ended_so_far().is_empty());
+    }
+
+    #[test]
+    fn an_ended_session_is_kept_until_its_lifetime_is_over() {
+        let (clock, sessions) = sessions(60, Access::SignIn);
+        let id = sessions.start("web");
+        clock.advance(Span::seconds(10));
+        sessions.end(&id);
+        let watch = sessions.session_end(&id);
+        assert!(watch.is_ended());
+        // Another end within the lifetime keeps it.
+        clock.advance(Span::seconds(49));
+        sessions.end("made-up");
+        assert!(watch.is_ended());
+        // The next end after the lifetime forgets it.
+        clock.advance(Span::seconds(1));
+        sessions.end("made-up");
+        assert!(sessions.ended_so_far().is_empty());
+    }
+
+    #[test]
+    fn starting_a_session_forgets_ended_ones_past_their_lifetime() {
+        let (clock, sessions) = sessions(60, Access::SignIn);
+        let id = sessions.start("web");
+        sessions.end(&id);
+        assert_eq!(sessions.ended_so_far().len(), 1);
+        clock.advance(Span::seconds(60));
+        sessions.start("web");
+        assert!(sessions.ended_so_far().is_empty());
     }
 
     #[test]
