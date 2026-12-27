@@ -25,7 +25,7 @@ async fn the_store_keeps_swarms_and_orgs_apart_on_sqlite() {
 /// channel has `busy` messages and whose two quiet ones have five each.
 async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
     use kkt_api_agent::{
-        Audit, NewChannel, Operator, Permission, Permissions, Position, ReadQuery, Scope,
+        Actor, Audit, NewChannel, Operator, Permission, Permissions, Position, ReadQuery, Scope,
         SearchQuery, UserId, WaitQuery,
     };
     use std::sync::{Arc, atomic::Ordering};
@@ -51,6 +51,16 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
         .await
         .expect("authenticate");
     let silent = rules.register().await.expect("register").handle;
+    let operator = Operator::new(
+        Permissions::of(
+            &[Permission::Read, Permission::Change],
+            Scope::Server,
+            UserId::main(),
+            None,
+        ),
+        Audit::CommandLine,
+    );
+    let actor = Actor::Operator(operator.clone());
     let mut channels = Vec::new();
     for name in ["quiet", "still", "busy"] {
         let new = NewChannel {
@@ -59,7 +69,20 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
             purpose: None,
             members: vec![],
         };
-        channels.push(rules.create_channel(&me, new).await.expect("channel").id);
+        let made = if name == "busy" {
+            rules
+                .create_channel_as_operator(
+                    actor.clone(),
+                    NewChannel {
+                        members: vec![me.handle.clone()],
+                        ..new
+                    },
+                )
+                .await
+        } else {
+            rules.create_channel(&me, new).await
+        };
+        channels.push(made.expect("channel").id);
     }
     let [quiet, still, crowded] = &channels[..] else {
         unreachable!("three channels")
@@ -77,10 +100,6 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
         newest = sent.id;
     }
 
-    let operator = Operator::new(
-        Permissions::of(&[Permission::Read], Scope::Server, UserId::main(), None),
-        Audit::CommandLine,
-    );
     let read = |channel: &String, position| ReadQuery {
         channel_id: channel.clone(),
         position,
@@ -131,6 +150,39 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
         ..read(crowded, Position::Latest)
     };
     count!("from a silent avatar, busy", rules.read(&me, from_silent));
+    let from_operator = ReadQuery {
+        from_agent: Some("operator".into()),
+        ..read(crowded, Position::Latest)
+    };
+    steps.store(0, Ordering::Relaxed);
+    let page = rules
+        .read(&me, from_operator.clone())
+        .await
+        .expect("operator messages");
+    taken.push(("from the operator, busy", steps.load(Ordering::Relaxed)));
+    let [message] = page.messages.as_slice() else {
+        panic!("expected one operator message: {:?}", page.messages);
+    };
+    assert_eq!(message.agent, "operator");
+    assert_eq!(message.channel_id, *crowded);
+    assert_eq!(page.more, None);
+    for position in [
+        Position::After(message.id - 1),
+        Position::Before(message.id + 1),
+    ] {
+        let page = rules
+            .read(
+                &me,
+                ReadQuery {
+                    position,
+                    ..from_operator.clone()
+                },
+            )
+            .await
+            .expect("operator messages in range");
+        assert_eq!(page.messages.as_slice(), std::slice::from_ref(message));
+        assert_eq!(page.more, None);
+    }
     count!("one message", rules.get_message(&me, newest));
     count!("recent activity", rules.activity(&me, newest - 5));
     count!(
@@ -153,6 +205,35 @@ async fn steps_of_reads(busy: usize) -> Vec<(&'static str, u64)> {
     );
     count!("a rare word", rules.search(&me, search()));
     count!("the front page", rules.overview(&operator, hour, hour));
+
+    // Two newer operator messages in another channel fill the sender
+    // window of a one-message read. The older match must still be found.
+    for name in ["later", "latest"] {
+        rules
+            .create_channel_as_operator(
+                actor.clone(),
+                NewChannel {
+                    name: name.into(),
+                    open: true,
+                    purpose: None,
+                    members: vec![],
+                },
+            )
+            .await
+            .expect("an operator message in another channel");
+    }
+    let page = rules
+        .read(
+            &me,
+            ReadQuery {
+                limit: 1,
+                ..from_operator
+            },
+        )
+        .await
+        .expect("operator messages in the requested channel");
+    assert_eq!(page.messages.as_slice(), std::slice::from_ref(message));
+    assert_eq!(page.more, None);
     taken
 }
 
@@ -170,6 +251,9 @@ async fn a_read_costs_the_same_however_many_messages_the_swarm_has() {
 
     let (few, many) = (steps_of_reads(FEW).await, steps_of_reads(MANY).await);
     for (&(name, few), &(_, many)) in few.iter().zip(&many) {
+        if name == "from the operator, busy" {
+            eprintln!("{name}: {few} steps with {FEW} messages, {many} with {MANY}");
+        }
         let allowed = match name {
             "the front page" => (MANY - FEW) as u64 * FRONT_PAGE_STEPS_A_MESSAGE,
             // How a search's index is laid out varies with what is in it.

@@ -58,6 +58,10 @@ const EXCERPT: Excerpt = Excerpt {
     words: 12,
 };
 
+/// The most operator-message keys a sender-index probe reads, independent
+/// of the server's configured page size.
+const OPERATOR_PROBE_LIMIT: usize = 21;
+
 fn eq(column: &'static str, value: impl Into<Value>) -> Condition {
     Condition::Eq(col(column), value.into())
 }
@@ -190,6 +194,18 @@ fn message_from_row(r: &Row) -> StoreResult<Message> {
 
 fn messages_select() -> Select {
     Select::new("messages_v2", message_fields())
+}
+
+fn message_range(select: Select, range: MessageRange) -> Select {
+    match range {
+        MessageRange::After(id) => select
+            .filter(Condition::Gt(col("number"), id.into()))
+            .order(Sort::asc(col("number"))),
+        MessageRange::Before(id) => select
+            .filter(Condition::Lt(col("number"), id.into()))
+            .order(Sort::desc(col("number"))),
+        MessageRange::Latest => select.order(Sort::desc(col("number"))),
+    }
 }
 
 /// A row is in `swarm`.
@@ -998,20 +1014,49 @@ impl Reader<'_> {
         range: MessageRange,
         n: usize,
     ) -> StoreResult<Vec<Message>> {
-        let select = messages_select()
-            .filter(eq("channel_id", channel_id))
-            .filter(in_swarm(swarm))
-            .filter(self.sent_by_any(swarm, from_agent)?);
-        let select = match range {
-            MessageRange::After(id) => select
-                .filter(Condition::Gt(col("number"), id.into()))
-                .order(Sort::asc(col("number"))),
-            MessageRange::Before(id) => select
-                .filter(Condition::Lt(col("number"), id.into()))
-                .order(Sort::desc(col("number"))),
-            MessageRange::Latest => select.order(Sort::desc(col("number"))),
+        let numbers = if from_agent == Some(OPERATOR) {
+            self.operator_numbers(swarm, channel_id, range, n)?
+        } else {
+            None
         };
+        let filter = if let Some(numbers) = numbers {
+            // The numbers already match the channel and author in this read.
+            Condition::OneOf(col("number"), numbers)
+        } else {
+            eq("channel_id", channel_id).and(self.sent_by_any(swarm, from_agent)?)
+        };
+        let select = message_range(
+            messages_select().filter(in_swarm(swarm)).filter(filter),
+            range,
+        );
         rows(self.select(&select.limit(limit(n)))?, message_from_row)
+    }
+
+    /// Tries the sender index first when the operator's messages may be
+    /// sparse in a busy channel. A short probe exhausts the swarm's range.
+    /// Operator messages in other channels can fill the probe before it
+    /// finds enough matches. In that case the caller runs the original
+    /// channel query after reading at most [`OPERATOR_PROBE_LIMIT`] extra
+    /// index entries.
+    fn operator_numbers(
+        &self,
+        swarm: &SwarmId,
+        channel_id: &str,
+        range: MessageRange,
+        n: usize,
+    ) -> StoreResult<Option<Vec<Value>>> {
+        let select = Select::columns("messages_v2", &["number", "channel_id"])
+            .filter(in_swarm(swarm))
+            .filter(Condition::IsNull(col("agent_id")));
+        let cap = n.min(OPERATOR_PROBE_LIMIT);
+        let candidates = self.select(&message_range(select, range).limit(limit(cap)))?;
+        let mut numbers = Vec::new();
+        for row in &candidates {
+            if row.get::<String>(1)? == channel_id {
+                numbers.push(row.values()[0].clone());
+            }
+        }
+        Ok((candidates.len() < cap || numbers.len() == n).then_some(numbers))
     }
 
     /// Up to `limit` messages `filter` covers, oldest first.
