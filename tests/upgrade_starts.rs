@@ -417,6 +417,123 @@ async fn a_file_at_the_backups_folders_name_keeps_its_mode() {
         std::fs::read(install.folder()).expect("its text"),
         b"the operator's"
     );
+/// Runs three starts that must each be refused, saying `says`, before
+/// their backup, and checks that none changed anything on disk.
+async fn refused_before_backup(install: &Install, says: &str) {
+    let mut first = None;
+    for _ in 0..3 {
+        let said = install.fails().await;
+        assert!(said.contains(says), "{said}");
+        assert!(said.contains("the database was not changed"), "{said}");
+        assert!(!said.contains("backed up the database"), "{said}");
+        assert!(install.names(|_| true).is_empty(), "{said}");
+        let now = everything(&install.home);
+        assert!(!now.keys().any(|path| name(path).contains(".staging")));
+        assert!(
+            first.get_or_insert(now.clone()) == &now,
+            "a start left something"
+        );
+    }
+}
+
+/// A `sqlite3` shell that has read the database holds it open. Each start
+/// says so and stops before its backup; once the shell has gone, the next
+/// start upgrades it.
+#[tokio::test]
+async fn a_database_another_program_has_open_stops_each_start_before_its_backup() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let install = Install::new("held-by-sqlite3");
+    let started = Command::new("sqlite3")
+        .arg(&install.db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(mut shell) = started else {
+        eprintln!("SKIPPED: no sqlite3 command here");
+        return;
+    };
+    let mut input = shell.stdin.take().expect("its input");
+    input
+        .write_all(b"SELECT count(*) FROM messages;\n")
+        .await
+        .expect("ask the shell");
+    let mut output = BufReader::new(shell.stdout.take().expect("its output")).lines();
+    let held: i64 = within(output.next_line())
+        .await
+        .expect("read its answer")
+        .expect("an answer")
+        .parse()
+        .expect("a count");
+
+    refused_before_backup(&install, "another program has the database open").await;
+
+    drop(input);
+    within(shell.wait()).await.expect("the shell's end");
+    install.serves(Path::new(KKT), &install.db).await;
+    assert_eq!(install.names(|_| true).len(), 1);
+    assert_eq!(install.messages(), held);
+}
+
+/// The rename would leave another name with the old database: each start
+/// says so and stops before its backup.
+#[tokio::test]
+async fn a_database_with_another_name_stops_each_start_before_its_backup() {
+    let install = Install::new("hard-link");
+    let other = install.db.with_file_name("other-name.db");
+    std::fs::hard_link(&install.db, &other).expect("a hard link");
+
+    refused_before_backup(&install, "has 2 names (hard links)").await;
+
+    std::fs::remove_file(&other).expect("remove the other name");
+    install.serves(Path::new(KKT), &install.db).await;
+    assert_eq!(install.names(|_| true).len(), 1);
+}
+
+/// A database mounted on its own, as a single file mounted into a
+/// container is, cannot be renamed over: the start says so before its
+/// backup. It runs in a mount namespace of its own, where this system lets
+/// a user make one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_database_mounted_on_its_own_stops_a_start_before_its_backup() {
+    let install = Install::new("mounted");
+    let source = install.home.join("elsewhere.db");
+    std::fs::rename(&install.db, &source).expect("move the database");
+    std::fs::write(&install.db, "").expect("a file to mount on");
+    let allowed = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "true"])
+        .output()
+        .await;
+    if !allowed.as_ref().is_ok_and(|out| out.status.success()) {
+        eprintln!("SKIPPED: this system lets no user make a mount namespace: {allowed:?}");
+        return;
+    }
+    let before = std::fs::read(&source).expect("the database");
+
+    let mut start = Command::new("unshare");
+    start
+        .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+        .arg(r#"mount --bind "$1" "$2" && exec "$3" serve --no-access-key --bind 127.0.0.1:0 --db "$2""#)
+        .args(["sh"])
+        .args([&source, &install.db])
+        .arg(KKT)
+        .own_home(&install.home);
+    let out = within(start.output()).await.expect("run kkt");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("is mounted on its own"), "{said}");
+    assert!(said.contains("the database was not changed"), "{said}");
+    assert!(!said.contains("backed up the database"), "{said}");
+    assert!(install.names(|_| true).is_empty(), "{said}");
+    assert!(std::fs::read(&source).expect("the database") == before);
+    let left = everything(&install.home);
+    assert!(!left.keys().any(|path| name(path).contains(".staging")));
 }
 
 /// Killed while it upgrades, a start leaves its backup; the next one makes

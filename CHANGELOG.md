@@ -19,6 +19,24 @@ the section for `X.Y.Z`.
   of that session watches for it. Signing out with a session ID that no
   feed watches keeps nothing (#760).
 
+- **An upgrade refuses, before its backup, a database another program has
+  open or that has another name.** 2.0.0 refused a database another
+  program held, such as a `sqlite3` shell, only after backing it up, and
+  upgraded a database with a hard link, which left the other name with the
+  old database. Now the check before the backup refuses both, says which
+  and what to stop or remove, and changes nothing on disk. kkt still cannot
+  see a program that starts during the upgrade, or one waiting with a busy
+  timeout: keep every program that uses the database stopped until the
+  upgrade finishes (#753).
+
+- **An upgrade refuses, before its backup, a database it could not
+  replace.** A database owned by another user (unless kkt runs as root),
+  one mounted on its own (such as a single file mounted into a container),
+  or one whose owner, mode or access list a new file in its folder could
+  not be given, was refused only after the backup and the whole migration,
+  which a restarting service repeated on every start. Now the check before
+  the backup refuses it, says why, and changes nothing on disk (#756).
+
 - **A web page tab signed out from another tab now says so.** When its live
   feed drops, the page asks the server whether it is still signed in. If
   not, it shows "signed out" and reloads, which goes to the login page.

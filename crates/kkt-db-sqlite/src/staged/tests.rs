@@ -1869,3 +1869,90 @@ fn copies_of_an_unchanged_database_are_identical() {
 fn child() {
     fixtures::run_child();
 }
+
+/// The names in the database's folder, to show that a refused check made
+/// nothing there.
+fn names_beside(db: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(db.parent().expect("a folder"))
+        .expect("list the folder")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The check before an upgrade refuses a database another program has open,
+/// before the caller backs it up, and makes nothing.
+#[test]
+fn the_check_refuses_a_database_another_program_has_open() {
+    for holding in ["idle", "reading", "read-only", "like-1.1.0"] {
+        let db = Database::new(&format!("check-held-{holding}"));
+        let holder = db.held_by(holding);
+        let lock = db.place().lock_for_upgrade().expect("lock");
+        let (before, names) = (db.bytes(), names_beside(&db.path));
+
+        let err = lock.check().expect_err("refused");
+
+        assert!(matches!(err, UpgradeError::InUse(_)), "{holding}: {err}");
+        assert!(err.unchanged(), "{holding}");
+        let said = err.to_string();
+        assert!(
+            said.contains("stop every program that uses the database"),
+            "{said}"
+        );
+        assert!(db.bytes() == before, "{holding}: the original changed");
+        assert_eq!(names_beside(&db.path), names, "{holding}");
+        drop(holder);
+        lock.check().expect("checked once it has gone");
+    }
+}
+
+/// A hard link would keep the old file after the rename: the check refuses
+/// it and makes nothing, and the upgrade goes ahead once it has gone.
+#[test]
+fn the_check_refuses_a_database_with_another_name() {
+    let db = Database::new("check-linked");
+    db.close_cleanly();
+    let other = db.path.with_file_name("other-name.db");
+    std::fs::hard_link(&db.path, &other).expect("a hard link");
+    let lock = db.place().lock_for_upgrade().expect("lock");
+    let (before, names) = (db.bytes(), names_beside(&db.path));
+
+    let err = lock.check().expect_err("refused");
+
+    assert!(
+        matches!(
+            &err,
+            UpgradeError::NotChanged {
+                step: UpgradeStep::Check,
+                source: StepError::Linked { links: 2, .. },
+            }
+        ),
+        "{err}"
+    );
+    assert!(err.unchanged());
+    assert!(db.bytes() == before, "the original changed");
+    assert_eq!(names_beside(&db.path), names);
+    let (one, two) = (
+        std::fs::metadata(&db.path).expect("the database"),
+        std::fs::metadata(&other).expect("the other name"),
+    );
+    assert_eq!(one.ino(), two.ino(), "still one file");
+    // The upgrade itself checks too.
+    assert!(matches!(
+        lock.upgrade(|_| Ok(())),
+        Err(UpgradeError::NotChanged {
+            source: StepError::Linked { .. },
+            ..
+        })
+    ));
+
+    std::fs::remove_file(&other).expect("remove the other name");
+    lock.check().expect("checked once it has one name");
+}

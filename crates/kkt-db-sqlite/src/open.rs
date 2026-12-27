@@ -594,10 +594,15 @@ impl UpgradeLock {
     }
 
     /// Refuses, before anything is made, an upgrade whose new file could not
-    /// take the database's place: the database, or its folder, is marked
-    /// immutable or append-only, or its access list (ACL) denies replacing
-    /// it. [`UpgradeLock::upgrade`] checks this too, first; this is for a
-    /// program that does more before the upgrade, such as a backup.
+    /// take the database's place: another program has the database open
+    /// ([`UpgradeError::InUse`]), it has more than one name, it is mounted
+    /// on its own, it belongs to another user, a new file in its folder
+    /// cannot be given its owner, mode and access list (ACL), the database
+    /// or its folder is marked immutable or append-only, or an access list
+    /// denies replacing it. [`UpgradeLock::upgrade`] checks this too, first;
+    /// this is for a program that does more before the upgrade, such as a
+    /// backup. A program that opens the database after the check is found
+    /// when the upgrade itself starts, if it holds SQLite's locks then.
     pub fn check(&self) -> Result<(), UpgradeError> {
         staged::check(&self.locked)
     }
