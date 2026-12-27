@@ -408,7 +408,9 @@ async fn signing_out_closes_an_idle_feed() {
 /// drops: the page's script asks `/events` with `HEAD` whether it is
 /// still let in, and on `401` says it is signed out and reloads, which
 /// lands on `/login`. While the session is live the same question is
-/// answered `200`, so the script leaves the feed to reconnect.
+/// answered `200`, so the script leaves the feed to reconnect. A drop
+/// while a check runs asks again once it is answered, since that answer
+/// may be from before the session ended.
 #[tokio::test]
 async fn a_tab_signed_out_elsewhere_goes_to_sign_in() {
     let live = sessions(Access::SignIn);
@@ -425,10 +427,12 @@ async fn a_tab_signed_out_elsewhere_goes_to_sign_in() {
     let check = crate::testing::script_function(&page, "checkSignedIn");
     for part in [
         r#"fetch("/events", { method: "HEAD", cache: "no-store" })"#,
+        "if (checking) { checkAgain = true; return; }",
         "if (res.status !== 401) return;",
         "source.close();",
         r#"setStatus("down", "signed out");"#,
         "location.reload();",
+        "if (checkAgain) { checkAgain = false; checkSignedIn(); }",
     ] {
         assert!(check.contains(part), "{part} in {check}");
     }
