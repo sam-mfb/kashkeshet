@@ -54,12 +54,17 @@ others.
 
 Stop any other server or command using the database before starting an
 upgrade. Keep them stopped until the new server is ready. The upgrade puts
-a new file at the database's name, and before its backup it refuses, and
-changes nothing, if:
+a new file at the database's name, and before its backup it refuses if one
+of these holds. A refusal leaves the database's folder as it found it: no
+backup, no `.guard` file it did not find, and no `-wal` or `-shm` file.
 
-- another program has the database open, as SQLite's locks show (a
-  connection to a database in WAL mode holds them for as long as it is
-  open, such as a `sqlite3` shell that has read it);
+- another program has the database open, as SQLite's locks show. kkt keeps
+  its databases in WAL mode, where a connection that has read the database
+  holds a lock for as long as it is open, such as a `sqlite3` shell that
+  has run a query. A connection that has not read the database yet holds
+  none, and neither does an idle connection to a database in a rollback
+  journal (DELETE) mode, such as a backup copy kkt has not opened yet, so
+  the upgrade does not see those;
 - the database has more than one name (a hard link), since the other names
   would keep the old file;
 - the database is mounted on its own, such as a single file mounted into a

@@ -3,9 +3,14 @@
 //! makes it if it is missing; every open holds it shared until the database
 //! is closed, and a staged upgrade holds it
 //! exclusive, so neither starts while the other runs. It is a file of its
-//! own because an upgrade replaces the database file. It is never removed:
-//! a process that opened it before the removal and one that made it again
-//! would hold different locks.
+//! own because an upgrade replaces the database file. A process that opened
+//! it before a removal and one that made it again would hold different
+//! locks, so each process, once it has locked the file, checks that the
+//! file is still at the guard's name, and tries again if not. It is removed
+//! only by an upgrade whose check refused it, and only if that upgrade made
+//! it, while it still holds it ([`Guard::remove_made`]), so that a refusal
+//! leaves the folder as it found it. A process of an older kkt does not
+//! check, and could hold a guard removed in that moment.
 //!
 //! An open that finds an unfinished upgrade finishes it first, under the
 //! exclusive guard, before SQLite sees the database.
@@ -27,7 +32,10 @@ const BETWEEN_TRIES: Duration = Duration::from_millis(10);
 
 /// The guard, held until this value is dropped.
 pub(crate) struct Guard {
-    _file: File,
+    file: File,
+    path: PathBuf,
+    /// Whether this process made the file.
+    made: bool,
 }
 
 /// What an open does when there is no guard file.
@@ -123,8 +131,10 @@ pub(crate) fn unsupported(e: &io::Error) -> bool {
 }
 
 /// Opens the guard file with `open`, making it if `make`, and locks it with
-/// `lock`; `None` if another process holds it. Where there are no such
-/// locks, a file made here is removed again, since it guards nothing.
+/// `lock`; `None` if another process holds it, or the file was removed or
+/// replaced before it was locked, for the caller to try again. Where there
+/// are no such locks, a file made here is removed again, since it guards
+/// nothing.
 fn take(
     path: &Path,
     open: &OpenOptions,
@@ -136,7 +146,12 @@ fn take(
         opened => (opened?, false),
     };
     match lock(&file) {
-        Ok(()) => Ok(Some(Guard { _file: file })),
+        Ok(()) if !still_there(&file, path)? => Ok(None),
+        Ok(()) => Ok(Some(Guard {
+            file,
+            path: path.to_path_buf(),
+            made,
+        })),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => {
             if made && unsupported(&e) {
@@ -165,6 +180,27 @@ fn new_guard_file(path: &Path) -> io::Result<File> {
 #[cfg(unix)]
 const GUARD_MODE: u32 = 0o600;
 
+/// Whether `path` names `file`: not removed or replaced since it was
+/// opened.
+fn still_there(file: &File, path: &Path) -> io::Result<bool> {
+    let named = match std::fs::metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        named => named?,
+    };
+    Ok(same_file(&file.metadata()?, &named))
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "a short, bounded wait for another process's lock, inside a blocking open that has no Clock; SQLite's busy timeout waits the same way"
@@ -185,6 +221,22 @@ fn locking_failed(path: &Path, source: io::Error) -> StepError {
 }
 
 impl Guard {
+    /// Removes the guard file, while it is still held, if this process made
+    /// it, then lets it go. For an upgrade refused before it made anything,
+    /// so that the folder is as it found it. Missing is fine.
+    pub(crate) fn remove_made(self) -> Result<(), StepError> {
+        if self.made {
+            match std::fs::remove_file(&self.path) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(StepError::file("remove", &self.path, e));
+                }
+                _ => {}
+            }
+        }
+        drop(self.file);
+        Ok(())
+    }
+
     /// The guard exclusive, or `None` if it is still held after the wait.
     /// `db` is a [`real_path`].
     pub(crate) fn exclusive(db: &Path, locking: Locking) -> Result<Option<Guard>, StepError> {
@@ -256,5 +308,49 @@ impl Guard {
             pause();
         }
         Err(GuardError::Upgrading)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Guard, Locking, guard_path, still_there};
+
+    /// A guard file removed or replaced after a process opened it is not
+    /// the guard any more.
+    #[test]
+    fn a_guard_file_is_the_one_still_at_its_name() {
+        let dir = kkt_scratch::Dir::new("guard-still-there");
+        let path = dir.join("kkt.db.guard");
+        std::fs::write(&path, "").expect("a guard file");
+        let opened = std::fs::File::open(&path).expect("open it");
+        assert!(still_there(&opened, &path).expect("look"));
+
+        std::fs::remove_file(&path).expect("remove it");
+        assert!(!still_there(&opened, &path).expect("look"));
+        std::fs::write(&path, "").expect("another at its name");
+        assert!(!still_there(&opened, &path).expect("look"));
+    }
+
+    /// Only a guard this process made is removed after a refusal.
+    #[test]
+    fn a_refusal_removes_only_a_guard_it_made() {
+        let dir = kkt_scratch::Dir::new("guard-remove-made");
+        let db = dir.join("kkt.db");
+        std::fs::write(&db, "").expect("a database file");
+        let db = db.canonicalize().expect("its real path");
+
+        let made = Guard::exclusive(&db, Locking::SYSTEM)
+            .expect("take")
+            .expect("free");
+        assert!(guard_path(&db).exists());
+        made.remove_made().expect("remove");
+        assert!(!guard_path(&db).exists());
+
+        std::fs::write(guard_path(&db), "").expect("a guard file there before");
+        let found = Guard::exclusive(&db, Locking::SYSTEM)
+            .expect("take")
+            .expect("free");
+        found.remove_made().expect("let go");
+        assert!(guard_path(&db).exists());
     }
 }

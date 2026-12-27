@@ -983,7 +983,15 @@ pub(crate) struct Locked {
     db: PathBuf,
     /// Whether [`check`] has passed.
     checked: AtomicBool,
-    _guard: Guard,
+    guard: Guard,
+}
+
+impl Locked {
+    /// Lets the database go after a refused check, removing the guard file
+    /// if this lock made it.
+    pub(crate) fn refused(self) -> Result<(), StepError> {
+        self.guard.remove_made()
+    }
 }
 
 /// Step 1.
@@ -1006,7 +1014,7 @@ pub(crate) fn lock(path: &Path, locking: Locking) -> Result<Locked, UpgradeError
     Ok(Locked {
         db,
         checked: AtomicBool::new(false),
-        _guard: guard,
+        guard,
     })
 }
 

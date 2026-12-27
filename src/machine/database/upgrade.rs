@@ -261,6 +261,12 @@ async fn upgrade(
     let database = named(path).map_err(refused)?;
     // A database that cannot be upgraded gets no backup.
     if let Err(source) = locked.check() {
+        if let Err(e) = locked.refused() {
+            report.log(
+                Level::Warn,
+                format_args!("could not remove the guard file this start made: {e}"),
+            );
+        }
         return Err(OpenError::Upgrade {
             report,
             upgrade: pending,

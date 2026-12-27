@@ -417,21 +417,46 @@ async fn a_file_at_the_backups_folders_name_keeps_its_mode() {
         std::fs::read(install.folder()).expect("its text"),
         b"the operator's"
     );
+}
+
+/// What an upgrade can touch beside the database, with what each holds:
+/// the database, its guard, SQLite's files, the staging folder and the
+/// backups folder.
+fn upgrade_files(install: &Install) -> BTreeMap<PathBuf, Vec<u8>> {
+    let folder = install.db.parent().expect("a folder");
+    everything(folder)
+        .into_iter()
+        .filter(|(path, _)| {
+            let first = path
+                .strip_prefix(folder)
+                .expect("in the folder")
+                .components()
+                .next()
+                .expect("a name")
+                .as_os_str()
+                .to_string_lossy()
+                .into_owned();
+            first.starts_with("kkt.db") || first == "upgrade-backups"
+        })
+        .collect()
+}
+
 /// Runs three starts that must each be refused, saying `says`, before
-/// their backup, and checks that none changed anything on disk.
+/// their backup, and checks that each left what an upgrade can touch as it
+/// was before the first: no backup, staging folder, guard file or file of
+/// SQLite's that was not there.
 async fn refused_before_backup(install: &Install, says: &str) {
-    let mut first = None;
+    let before = upgrade_files(install);
     for _ in 0..3 {
         let said = install.fails().await;
         assert!(said.contains(says), "{said}");
         assert!(said.contains("the database was not changed"), "{said}");
         assert!(!said.contains("backed up the database"), "{said}");
-        assert!(install.names(|_| true).is_empty(), "{said}");
-        let now = everything(&install.home);
-        assert!(!now.keys().any(|path| name(path).contains(".staging")));
+        assert!(!said.contains("guard file"), "{said}");
         assert!(
-            first.get_or_insert(now.clone()) == &now,
-            "a start left something"
+            upgrade_files(install) == before,
+            "a start left something: {:?}",
+            upgrade_files(install).keys().collect::<Vec<_>>()
         );
     }
 }
@@ -484,6 +509,9 @@ async fn a_database_with_another_name_stops_each_start_before_its_backup() {
     std::fs::hard_link(&install.db, &other).expect("a hard link");
 
     refused_before_backup(&install, "has 2 names (hard links)").await;
+    // A guard file that was there stays, and nothing else is made.
+    std::fs::write(install.db.with_file_name("kkt.db.guard"), "").expect("a guard file");
+    refused_before_backup(&install, "has 2 names (hard links)").await;
 
     std::fs::remove_file(&other).expect("remove the other name");
     install.serves(Path::new(KKT), &install.db).await;
@@ -510,6 +538,7 @@ async fn a_database_mounted_on_its_own_stops_a_start_before_its_backup() {
         return;
     }
     let before = std::fs::read(&source).expect("the database");
+    let files = upgrade_files(&install);
 
     let mut start = Command::new("unshare");
     start
@@ -532,8 +561,7 @@ async fn a_database_mounted_on_its_own_stops_a_start_before_its_backup() {
     assert!(!said.contains("backed up the database"), "{said}");
     assert!(install.names(|_| true).is_empty(), "{said}");
     assert!(std::fs::read(&source).expect("the database") == before);
-    let left = everything(&install.home);
-    assert!(!left.keys().any(|path| name(path).contains(".staging")));
+    assert!(upgrade_files(&install) == files, "the start left something");
 }
 
 /// Killed while it upgrades, a start leaves its backup; the next one makes
