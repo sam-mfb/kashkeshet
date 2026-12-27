@@ -19,6 +19,30 @@ const PRIVATE_FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
 const PRIVATE_FOLDER_MODE: u32 = 0o700;
 
+/// What [`Files::limit_mode`] found, and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limited {
+    /// Nothing is at the path.
+    Missing,
+    /// Its mode gave no more than the most allowed.
+    Already,
+    /// It was this process's user's, with this wider mode, and now has
+    /// the most allowed.
+    Narrowed { was: u32 },
+    /// It is another user's, with this wider mode, and was left as it is.
+    NotOwned { mode: u32 },
+}
+
+/// What to do with a file of permission bits `mode`, owned by this
+/// process's user or not, which may have at most the bits `most`.
+fn limit(mode: u32, owned: bool, most: u32) -> Limited {
+    match (mode & !most == 0, owned) {
+        (true, _) => Limited::Already,
+        (false, true) => Limited::Narrowed { was: mode },
+        (false, false) => Limited::NotOwned { mode },
+    }
+}
+
 /// The machine's files.
 pub struct Files;
 
@@ -160,6 +184,32 @@ impl Files {
         match builder.create(path) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
             made => made,
+        }
+    }
+
+    /// Gives the file or folder at `path` the permission bits `most`, if it
+    /// has any bit beyond them and belongs to this process's user (on Unix;
+    /// elsewhere it is [`Limited::Already`]). A symlink is followed.
+    pub fn limit_mode(&self, path: &Path, most: u32) -> io::Result<Limited> {
+        let metadata = match fs::metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Limited::Missing),
+            found => found?,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // SAFETY: it only reads this process's effective user ID.
+            let me = unsafe { libc::geteuid() };
+            let found = limit(metadata.mode() & 0o7777, metadata.uid() == me, most);
+            if let Limited::Narrowed { .. } = found {
+                fs::set_permissions(path, fs::Permissions::from_mode(most))?;
+            }
+            Ok(found)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (metadata, most);
+            Ok(Limited::Already)
         }
     }
 
@@ -405,6 +455,61 @@ mod tests {
             .expect("made");
         Files.write(&path, "x").expect("written");
         assert!(Files.exists(&path));
+    }
+
+    #[test]
+    fn a_mode_beyond_the_most_is_narrowed_only_for_its_owner() {
+        use super::{Limited, limit};
+        assert_eq!(limit(0o600, true, 0o600), Limited::Already);
+        assert_eq!(limit(0o400, false, 0o600), Limited::Already);
+        assert_eq!(limit(0o644, true, 0o600), Limited::Narrowed { was: 0o644 });
+        assert_eq!(
+            limit(0o755, false, 0o700),
+            Limited::NotOwned { mode: 0o755 }
+        );
+        assert_eq!(
+            limit(0o2700, true, 0o700),
+            Limited::Narrowed { was: 0o2700 }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limit_mode_narrows_this_users_files_and_leaves_anothers() {
+        use super::Limited;
+        let dir = scratch::Dir::new("files-limit-mode");
+        let file = dir.join("guard");
+        Files.write(&file, "").expect("written");
+        Files.set_mode(&file, 0o644).expect("set mode");
+        assert_eq!(
+            Files.limit_mode(&file, 0o600).expect("looked"),
+            Limited::Narrowed { was: 0o644 }
+        );
+        assert_eq!(Files.mode(&file).expect("its mode"), Some(0o600));
+        assert_eq!(
+            Files.limit_mode(&file, 0o600).expect("looked"),
+            Limited::Already
+        );
+        assert_eq!(
+            Files
+                .limit_mode(&dir.join("missing"), 0o600)
+                .expect("looked"),
+            Limited::Missing
+        );
+
+        // A file another user owns, readable by all: the system's.
+        // SAFETY: it only reads this process's effective user ID.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: the system's administrator owns the system's files");
+            return;
+        }
+        let theirs = Path::new("/etc/hosts");
+        let mode = Files.mode(theirs).expect("its mode").expect("bits");
+        assert_eq!(
+            Files.limit_mode(theirs, 0o600).expect("looked"),
+            Limited::NotOwned { mode }
+        );
+        assert_eq!(Files.mode(theirs).expect("its mode"), Some(mode));
     }
 
     #[cfg(unix)]

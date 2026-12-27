@@ -69,7 +69,9 @@ the database to a local disk. Leave the database's `.guard` file in place.
 On startup, the server backs up the old database to `upgrade-backups`
 beside the database file. It makes that folder so only its own user can
 list it (mode 0700), and the `.guard` file so only that user can read it
-(0600); a folder or guard file already there keeps its mode. It then migrates a separate copy in
+(0600). A folder or guard file an earlier version left with a wider mode is
+narrowed when kkt next uses it, if kkt's user owns it, and the log says so;
+one another user owns is left as it is, with a warning. It then migrates a separate copy in
 `<database>.staging`, checks it and puts it at the original database path.
 The server begins answering requests after the upgrade finishes. The server
 log shows the backup path and when the migration starts and finishes.

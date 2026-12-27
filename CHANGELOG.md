@@ -30,8 +30,12 @@ the section for `X.Y.Z`.
   `upgrade-backups` folder an upgrade makes is now created at mode 0700, and
   the database's `.guard` file at 0600, as for kkt's other private files.
   In 2.0.0 they were 0755 and 0644, subject to the umask; the backups inside
-  were already 0600. A folder or guard file already there keeps its mode:
-  `chmod 700 upgrade-backups` and `chmod 600 kkt.db.guard` tighten those.
+  were already 0600. A folder or guard file an earlier kkt left with a wider
+  mode is narrowed to 0700 or 0600 the next time kkt uses it, if the user
+  running kkt owns it, and the log says so; one another user owns is left
+  as it is, with a warning. Before starting 2.0.1, `chmod 700
+  upgrade-backups` and `chmod 600 kkt.db.guard` beside the database narrow
+  them by hand.
   ([#757](https://github.com/sam-mfb/kashkeshet/issues/757))
 
 ### Under the hood

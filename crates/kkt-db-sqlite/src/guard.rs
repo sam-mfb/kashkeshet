@@ -65,6 +65,13 @@ pub(crate) fn guard_path(db: &Path) -> PathBuf {
     beside(db, GUARD)
 }
 
+/// The guard file of the database at `db`, beside the file SQLite opens
+/// for it (symlinks followed): for a program that looks after its mode.
+/// It may not be there yet.
+pub fn guard_file(db: &Path) -> Result<PathBuf, StepError> {
+    real_path(db).map(|real| guard_path(&real))
+}
+
 /// What the guard file's name adds to the database's.
 pub(crate) const GUARD: &str = ".guard";
 

@@ -12,7 +12,7 @@ use kkt_backup::{self as backup, BackupError, Backups, Tidied, UnfinishedBackups
 use kkt_backup_os::OsBackups;
 use kkt_clock::Clock;
 use kkt_db_sqlite::UpgradeError;
-use kkt_files::Files;
+use kkt_files::{Files, Limited};
 use kkt_log::{Level, Log};
 use kkt_log_tracing::TracingLog;
 use kkt_provenance::Build;
@@ -122,19 +122,60 @@ pub async fn open(
     clock: &dyn Clock,
     report: Report,
 ) -> Result<Db, OpenError> {
+    match kkt_db_sqlite::guard_file(path) {
+        Ok(guard) => keep_private(&guard, PRIVATE_FILE, report),
+        Err(e) => report.log(
+            Level::Warn,
+            format_args!("could not find the database's guard file to check its mode: {e}"),
+        ),
+    }
     match database::pending_upgrade(path)? {
         Some(found) => {
             let keep = keep()?;
             let folder = backup::upgrade_backup_folder(path)?;
+            keep_private(&folder, PRIVATE_FOLDER, report);
             upgrade(path, &folder, found, keep, clock, report).await?;
         }
         None if matches!(report, Report::Server) => {
             let folder = backup::upgrade_backup_folder(path)?;
+            keep_private(&folder, PRIVATE_FOLDER, report);
             settle_earlier(path, &folder, report);
         }
         None => {}
     }
     Ok(database::open(path)?)
+}
+
+/// The most a guard file's mode, and the backups folder's, may give.
+const PRIVATE_FILE: u32 = 0o600;
+const PRIVATE_FOLDER: u32 = 0o700;
+
+/// Narrows the mode of the guard file or the backups folder at `path`,
+/// which an earlier kkt made wider, to `most`, if this user owns it, and
+/// says so; warns of one another user owns. A guess at privacy, so a
+/// failure stops nothing.
+fn keep_private(path: &Path, most: u32, report: Report) {
+    match Files.limit_mode(path, most) {
+        Ok(Limited::Missing | Limited::Already) => {}
+        Ok(Limited::Narrowed { was }) => report.log(
+            Level::Info,
+            format_args!(
+                "changed the mode of {} from {was:o} to {most:o}, so that only its owner can use it",
+                path.display()
+            ),
+        ),
+        Ok(Limited::NotOwned { mode }) => report.log(
+            Level::Warn,
+            format_args!(
+                "{} has mode {mode:o} and belongs to another user, so kkt left it as it is; its owner can run chmod {most:o} on it",
+                path.display()
+            ),
+        ),
+        Err(e) => report.log(
+            Level::Warn,
+            format_args!("could not check the mode of {}: {e}", path.display()),
+        ),
+    }
 }
 
 /// For a start with nothing to upgrade: takes the marks off the backups of
@@ -280,8 +321,8 @@ fn back_up(
         to: pending.to.clone(),
         source,
     };
-    // Only its owner may list the backups. One already there is left as it
-    // is.
+    // Only its owner may list the backups. One already there was narrowed
+    // when the open began.
     Files
         .create_private_dir(folder)
         .map_err(|e| failed(BackupError::file(backup::FileAction::Create, folder, e)))?;
