@@ -312,9 +312,14 @@ mod tests {
 
     #[tokio::test]
     async fn tls_says_when_nothing_listens() {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = free.local_addr().expect("address");
-        drop(free);
+        let address = (9..1024)
+            .chain(1..9)
+            .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .find(|addr| {
+                std::net::TcpStream::connect_timeout(addr, std::time::Duration::from_millis(200))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+            })
+            .expect("an unlistened system port");
         let found = prober().tls(&format!("https://{address}/mcp")).await;
         assert_eq!(found, Ok(Tls::NoListener));
     }

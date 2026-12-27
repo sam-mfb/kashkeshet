@@ -966,10 +966,7 @@ async fn a_bad_token_key_or_address_ends_it_with_an_error() {
         text(&output.stderr)
     );
 
-    let free = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("free port")
-        .local_addr()
-        .expect("address");
+    let free = common::serving::unlistened_addr();
     let home = self::home("bad-url");
     let url = format!("http://{free}/mcp");
     let output = finish(watch_at(&url, &home, &me.token, &["--once"])).await;
