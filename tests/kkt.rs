@@ -257,6 +257,33 @@ async fn a_server_in_use_on_every_port_says_why() {
     }
 }
 
+/// An unlistened test address comes from below the OS ephemeral port range,
+/// so no parallel `127.0.0.1:0` listener or outbound connection can take it
+/// while a command probes it (#758).
+#[test]
+fn an_unlistened_address_refuses_connections_outside_the_ephemeral_range() {
+    let addr = serving::unlistened_addr();
+    assert_eq!(addr.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+    assert!(
+        addr.port() > 0 && addr.port() < 1024,
+        "expected a system port below the ephemeral range, got {addr}"
+    );
+
+    let held: Vec<_> = (0..128)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral bind"))
+        .collect();
+    for listener in &held {
+        assert_ne!(
+            listener.local_addr().expect("listener address").port(),
+            addr.port()
+        );
+    }
+    let refused =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200))
+            .expect_err("nothing listens there");
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
 /// When every port tried is held by another process, the failure keeps each
 /// server's exit status and what it printed, not just the ports.
 #[tokio::test]

@@ -177,9 +177,7 @@ async fn host_refusal_has_a_distinct_fix() {
 
 #[tokio::test]
 async fn unreachable_server_reports_how_to_start_it() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
-    let address = listener.local_addr().expect("address");
-    drop(listener);
+    let address = common::serving::unlistened_addr();
     let checks = diagnostics::inspect(&prober(), &format!("http://{address}/mcp"), None)
         .await
         .expect("inspect");

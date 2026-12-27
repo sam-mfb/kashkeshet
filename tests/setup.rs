@@ -25,7 +25,7 @@ fn temp_home(name: &str) -> scratch::Dir {
 
 /// An address nothing listens on, for a server that is not there.
 fn free_bind() -> String {
-    format!("127.0.0.1:{}", serving::free_port())
+    serving::unlistened_addr().to_string()
 }
 
 fn write_record(home: &Path, text: &str) {
@@ -468,9 +468,7 @@ async fn a_client_machine_is_set_up_from_a_host_and_port() {
 #[tokio::test]
 async fn a_host_and_port_where_nothing_listens_says_so_for_both_schemes() {
     let home = temp_home("host-port-nothing");
-    let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let host_port = free.local_addr().expect("address").to_string();
-    drop(free);
+    let host_port = free_bind();
     let (ok, said) = setup_client(
         &home,
         &host_port,
@@ -1467,9 +1465,7 @@ async fn on_a_client_machine_doctor_has_no_line_about_a_server_here() {
 async fn on_a_client_machine_doctor_at_a_loopback_address_says_it_is_this_machine() {
     let home = temp_home("doctor-client-loopback");
     write_record(&home, CLIENT);
-    let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let url = format!("http://{}/mcp", free.local_addr().expect("address"));
-    drop(free);
+    let url = format!("http://{}/mcp", free_bind());
     let (ok, said) = kkt(&home, &["doctor", "--url", &url]).await;
     assert!(!ok, "{said}");
     assert!(said.contains("problem: server:"), "{said}");
