@@ -1,21 +1,19 @@
-//! Who may use the copy: the same people as may use the original, and
-//! nobody else.
+//! Who may use what the upgrade makes: only this process's user, and what
+//! may keep the upgrade from finishing.
 //!
 //! The mode alone does not say who may read a file. With an access list
 //! (ACL), the mode's group bits are the most that list may give, not what
-//! the owning group may do, so a file given only the mode could be read by
-//! people the list kept out. A new file may also inherit a list from its
-//! folder.
+//! the owning group may do. A new file or folder may inherit a list from
+//! its folder, which is taken away.
 //!
-//! Everything here works on open files and never on a path: closing a
-//! second descriptor for the original would end SQLite's locks on it.
+//! What works on the database works on its path only before SQLite's locks
+//! on it are taken: closing a second descriptor for it would end them.
 
-use super::AttributeNotKept;
 use std::fs::File;
 use std::io;
 use std::path::Path;
 
-/// Why the copy does not have the original's access.
+/// Why a file or folder the upgrade made is not its owner's alone.
 #[derive(Debug, thiserror::Error)]
 pub enum AccessError {
     #[error("could not set its owner and permissions: {0}")]
@@ -36,8 +34,6 @@ type List = Vec<u8>;
 trait Lists {
     /// `None` where there is none, or the disk keeps none.
     fn read(&self, file: &File) -> io::Result<Option<List>>;
-    /// Gives `to` the list of `from`.
-    fn copy(&self, from: &File, to: &File) -> io::Result<()>;
     fn remove(&self, file: &File) -> io::Result<()>;
 }
 
@@ -54,24 +50,11 @@ pub(super) fn only_the_owner(file: &File) -> Result<(), AccessError> {
     }
 }
 
-/// Whether `file` has an access list.
-pub(super) fn has_list(file: &File) -> Result<bool, AccessError> {
-    Ok(system::Lists
-        .read(file)
-        .map_err(AccessError::ReadList)?
-        .is_some())
-}
-
-/// Gives `to`, a file this process made, the access list of `from`.
-pub(super) fn give_list(from: &File, to: &File) -> Result<(), AccessError> {
-    system::Lists.copy(from, to).map_err(AccessError::SetList)
-}
-
 /// Gives `path`, a file or folder this process made, an access list that
 /// lets its owner delete it and says nothing else, in place of any it had.
 /// On macOS an entry on the file itself decides before any of its folder's,
-/// so neither a list kkt copied onto the file nor one on the folder can then
-/// keep it there, and an owner may always change a file's list. Elsewhere a
+/// so neither a list it inherited nor one on the folder can then keep it
+/// there, and an owner may always change a file's list. Elsewhere a
 /// list does not decide who may delete a file. It is not opened. Missing is
 /// fine.
 pub(super) fn let_owner_remove(path: &Path) -> io::Result<()> {
@@ -98,136 +81,9 @@ pub(super) fn fixed(path: &Path) -> io::Result<bool> {
     system::fixed(path)
 }
 
-/// Gives `to` the owner, mode and access list of `from`, checks that it has
-/// them, and gives it the other extended attributes too. Returns those it
-/// could not.
-pub(super) fn keep(from: &File, to: &File) -> Result<Vec<AttributeNotKept>, AccessError> {
-    keep_with(&system::Lists, from, to)
-}
-
-fn keep_with(
-    lists: &impl Lists,
-    from: &File,
-    to: &File,
-) -> Result<Vec<AttributeNotKept>, AccessError> {
-    let as_was = from.metadata().map_err(AccessError::Mode)?;
-    let list = lists.read(from).map_err(AccessError::ReadList)?;
-
-    // A change of owner may drop attributes, and the mode may stop this
-    // process from writing them. The mode also changes a list, so the list
-    // is last.
-    own(to, &as_was).map_err(AccessError::Mode)?;
-    let not_kept = copy_attributes(from, to);
-    to.set_permissions(as_was.permissions())
-        .map_err(AccessError::Mode)?;
-    if lists.read(to).map_err(AccessError::ReadList)? != list {
-        match list {
-            Some(_) => lists.copy(from, to),
-            None => lists.remove(to),
-        }
-        .map_err(AccessError::SetList)?;
-    }
-
-    let now = to.metadata().map_err(AccessError::Mode)?;
-    let same = same_owner_and_mode(&now, &as_was)
-        && lists.read(to).map_err(AccessError::ReadList)? == list;
-    if same {
-        Ok(not_kept)
-    } else {
-        Err(AccessError::Differs)
-    }
-}
-
-#[cfg(unix)]
-fn own(file: &File, as_was: &std::fs::Metadata) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, fchown};
-    let now = file.metadata()?;
-    if (now.uid(), now.gid()) == (as_was.uid(), as_was.gid()) {
-        return Ok(());
-    }
-    fchown(file, Some(as_was.uid()), Some(as_was.gid()))
-}
-
-#[cfg(unix)]
-fn same_owner_and_mode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (a.uid(), a.gid(), a.mode()) == (b.uid(), b.gid(), b.mode())
-}
-
-#[cfg(not(unix))]
-fn own(_: &File, _: &std::fs::Metadata) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn same_owner_and_mode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    a.permissions() == b.permissions()
-}
-
-/// Gives `to` the extended attributes of `from` that decide nothing about
-/// who may use it, and returns those it could not.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn copy_attributes(from: &File, to: &File) -> Vec<AttributeNotKept> {
-    copy_attributes_with(&system::Attributes, from, to)
-}
-
-/// The system's extended attributes.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-trait Attributes {
-    fn names(&self, file: &File) -> io::Result<Vec<std::ffi::CString>>;
-    /// `None` where it has none of that name.
-    fn get(&self, file: &File, name: &std::ffi::CStr) -> io::Result<Option<Vec<u8>>>;
-    fn set(&self, file: &File, name: &std::ffi::CStr, value: &[u8]) -> io::Result<()>;
-    /// Copied with the list, or the system's own for each file.
-    fn kept_apart(&self, name: &std::ffi::CStr) -> bool;
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn copy_attributes_with(
-    attributes: &impl Attributes,
-    from: &File,
-    to: &File,
-) -> Vec<AttributeNotKept> {
-    use std::ffi::CStr;
-    let copy = |name: &CStr| match attributes.get(from, name)? {
-        Some(value) if attributes.get(to, name)?.as_ref() != Some(&value) => {
-            attributes.set(to, name, &value)
-        }
-        _ => Ok(()),
-    };
-    let names = match attributes.names(from) {
-        Ok(names) => names,
-        Err(e) => return vec![AttributeNotKept::Unlisted(e)],
-    };
-    names
-        .into_iter()
-        .filter(|name| !attributes.kept_apart(name))
-        .filter_map(|name| {
-            copy(&name).err().map(|source| AttributeNotKept::One {
-                name: name.to_string_lossy().into_owned(),
-                source,
-            })
-        })
-        .collect()
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn copy_attributes(_: &File, _: &File) -> Vec<AttributeNotKept> {
-    Vec::new()
-}
-
-/// The names in a list the system gives, each ending in a zero byte.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn names_in(list: &[u8]) -> Vec<std::ffi::CString> {
-    list.split_inclusive(|b| *b == 0)
-        .filter_map(|name| std::ffi::CStr::from_bytes_with_nul(name).ok())
-        .map(std::ffi::CStr::to_owned)
-        .collect()
-}
-
 /// What `call` writes: asked for its size first, and again if it has grown
 /// in between.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn sized(call: impl Fn(*mut u8, usize) -> isize) -> io::Result<Vec<u8>> {
     loop {
         let size = length(call(std::ptr::null_mut(), 0))?;
@@ -246,7 +102,7 @@ fn sized(call: impl Fn(*mut u8, usize) -> isize) -> io::Result<Vec<u8>> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn length(returned: isize) -> io::Result<usize> {
     usize::try_from(returned).map_err(|_| io::Error::last_os_error())
 }
@@ -254,8 +110,8 @@ fn length(returned: isize) -> io::Result<usize> {
 /// Linux keeps an access list in an extended attribute.
 #[cfg(target_os = "linux")]
 mod system {
-    use super::{List, names_in, sized};
-    use std::ffi::{CStr, CString};
+    use super::{List, sized};
+    use std::ffi::CStr;
     use std::fs::File;
     use std::io;
     use std::os::fd::AsRawFd;
@@ -263,9 +119,6 @@ mod system {
 
     /// The POSIX list, and the one a file on NFS version 4 has instead.
     const LISTS: [&CStr; 2] = [c"system.posix_acl_access", c"system.nfs4_acl"];
-    /// Signatures over a file's contents and attributes, which would be
-    /// wrong for another file. The system makes its own.
-    const SIGNATURES: [&CStr; 2] = [c"security.ima", c"security.evm"];
 
     pub(super) struct Lists;
 
@@ -281,24 +134,9 @@ mod system {
             Ok((!all.is_empty()).then_some(all))
         }
 
-        fn copy(&self, from: &File, to: &File) -> io::Result<()> {
-            for name in LISTS {
-                match get(from, name)? {
-                    Some(value) => set(to, name, &value)?,
-                    None => remove(to, name)?,
-                }
-            }
-            Ok(())
-        }
-
         fn remove(&self, file: &File) -> io::Result<()> {
             LISTS.into_iter().try_for_each(|name| remove(file, name))
         }
-    }
-
-    /// Copied with the list, or made by the system for each file.
-    pub(super) fn kept_apart(name: &CStr) -> bool {
-        LISTS.contains(&name) || SIGNATURES.contains(&name)
     }
 
     pub(super) fn fixed(path: &Path) -> io::Result<bool> {
@@ -338,24 +176,7 @@ mod system {
         Vec::new()
     }
 
-    pub(super) struct Attributes;
-
-    impl super::Attributes for Attributes {
-        fn names(&self, file: &File) -> io::Result<Vec<CString>> {
-            names(file)
-        }
-        fn get(&self, file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
-            get(file, name)
-        }
-        fn set(&self, file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
-            set(file, name, value)
-        }
-        fn kept_apart(&self, name: &CStr) -> bool {
-            kept_apart(name)
-        }
-    }
-
-    pub(super) fn get(file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
+    fn get(file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
         let read = sized(|buffer, size| {
             // SAFETY: the descriptor is open while `file` is borrowed, the
             // name ends in a zero byte, and at most `size` bytes are
@@ -367,32 +188,6 @@ mod system {
             Err(e) if e.raw_os_error() == Some(libc::ENODATA) || unsupported(&e) => Ok(None),
             Err(e) => Err(e),
         }
-    }
-
-    pub(super) fn names(file: &File) -> io::Result<Vec<CString>> {
-        let read = sized(|buffer, size| {
-            // SAFETY: as in `get`, with no name.
-            unsafe { libc::flistxattr(file.as_raw_fd(), buffer.cast(), size) }
-        });
-        match read {
-            Ok(names) => Ok(names_in(&names)),
-            Err(e) if unsupported(&e) => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub(super) fn set(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
-        // SAFETY: as in `get`; `value` is only read, for its own length.
-        let done = unsafe {
-            libc::fsetxattr(
-                file.as_raw_fd(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-            )
-        };
-        succeeded(done)
     }
 
     /// One that is not there is fine.
@@ -422,7 +217,7 @@ mod system {
 /// macOS has calls of its own for access lists.
 #[cfg(target_os = "macos")]
 mod system {
-    use super::{List, names_in, sized};
+    use super::List;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::fs::File;
     use std::io;
@@ -490,13 +285,6 @@ mod system {
             // One heading line, then a line for each entry.
             let empty = text.trim_ascii() == b"!#acl 1";
             Ok((!empty).then(|| text.to_vec()))
-        }
-
-        fn copy(&self, from: &File, to: &File) -> io::Result<()> {
-            match get_list(from)? {
-                Some(acl) => set_list(to, &acl),
-                None => self.remove(to),
-            }
         }
 
         fn remove(&self, file: &File) -> io::Result<()> {
@@ -606,75 +394,11 @@ mod system {
         )
     }
 
-    pub(super) struct Attributes;
-
-    impl super::Attributes for Attributes {
-        fn names(&self, file: &File) -> io::Result<Vec<CString>> {
-            names(file)
-        }
-        fn get(&self, file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
-            get(file, name)
-        }
-        fn set(&self, file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
-            set(file, name, value)
-        }
-        fn kept_apart(&self, name: &CStr) -> bool {
-            kept_apart(name)
-        }
-    }
-
     pub(super) fn fixed(path: &Path) -> io::Result<bool> {
         use std::os::macos::fs::MetadataExt;
         let flags = std::fs::symlink_metadata(path)?.st_flags();
         let fixed = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND;
         Ok(flags & fixed != 0)
-    }
-
-    /// The attributes that hold the access list and others the system
-    /// keeps for itself.
-    pub(super) fn kept_apart(name: &CStr) -> bool {
-        name.to_bytes().starts_with(b"com.apple.system.")
-    }
-
-    pub(super) fn get(file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
-        let read = sized(|buffer, size| {
-            // SAFETY: the descriptor is open while `file` is borrowed, the
-            // name ends in a zero byte, and at most `size` bytes are
-            // written to `buffer`, which has that many.
-            unsafe { libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), buffer.cast(), size, 0, 0) }
-        });
-        match read {
-            Ok(value) => Ok(Some(value)),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOATTR | libc::ENOTSUP)) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub(super) fn names(file: &File) -> io::Result<Vec<CString>> {
-        let read = sized(|buffer, size| {
-            // SAFETY: as in `get`, with no name.
-            unsafe { libc::flistxattr(file.as_raw_fd(), buffer.cast(), size, 0) }
-        });
-        match read {
-            Ok(names) => Ok(names_in(&names)),
-            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub(super) fn set(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
-        // SAFETY: as in `get`; `value` is only read, for its own length.
-        let done = unsafe {
-            libc::fsetxattr(
-                file.as_raw_fd(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-                0,
-            )
-        };
-        succeeded(done)
     }
 
     fn succeeded(done: c_int) -> io::Result<()> {
@@ -700,10 +424,6 @@ mod system {
             Ok(None)
         }
 
-        fn copy(&self, _: &File, _: &File) -> io::Result<()> {
-            Ok(())
-        }
-
         fn remove(&self, _: &File) -> io::Result<()> {
             Ok(())
         }
@@ -725,6 +445,3 @@ mod system {
         Ok(false)
     }
 }
-
-#[cfg(all(test, unix))]
-mod tests;

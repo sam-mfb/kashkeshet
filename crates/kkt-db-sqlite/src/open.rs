@@ -593,10 +593,10 @@ impl UpgradeLock {
         self.place.adoption_guarded()
     }
 
-    /// Refuses, before anything is made, an upgrade whose new file could not
-    /// take the database's place: the database, or its folder, is marked
-    /// immutable or append-only, or its access list (ACL) denies replacing
-    /// it. [`UpgradeLock::upgrade`] checks this too, first; this is for a
+    /// Refuses, before anything is made, an upgrade that could not be
+    /// written into the database: the database, or its folder, is marked
+    /// immutable or append-only, its permissions or access list (ACL) deny
+    /// writing to it, or its folder's deny making and removing the copy. [`UpgradeLock::upgrade`] checks this too, first; this is for a
     /// program that does more before the upgrade, such as a backup.
     pub fn check(&self) -> Result<(), UpgradeError> {
         staged::check(&self.locked)
@@ -618,8 +618,8 @@ impl UpgradeLock {
     /// after one that succeeded, where migrations already made are not made
     /// again.
     ///
-    /// Returns the extended attributes the new file does not have, for the
-    /// caller to report.
+    /// Returns the extended attributes the upgraded file does not have, for
+    /// the caller to report: none, since it is the same file.
     pub fn upgrade(
         &self,
         upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,
@@ -738,9 +738,9 @@ impl SqlitePlace {
         self.open_plans(plans).map_err(CreateError::Open)
     }
 
-    /// Upgrades the file on a copy, which then takes its place: for an
-    /// upgrade that drops or rebuilds tables, so that nothing short of a
-    /// whole, checked upgrade ever reaches the original. `upgrade` is given
+    /// Upgrades the file on a copy, which is then written back into it:
+    /// for an upgrade that drops or rebuilds tables, so that nothing short
+    /// of a whole, checked upgrade ever reaches the original. `upgrade` is given
     /// the copy as a place with this one's options and legacy adoption, and
     /// must have closed every connection to it when it returns. When this
     /// returns, the upgraded file is closed; open it as usual.
@@ -749,33 +749,35 @@ impl SqlitePlace {
     /// from its start to its end. This crate's own opens keep to that by
     /// themselves. The upgrade also refuses to start while another process
     /// holds SQLite's default locks on the database, and keeps such a
-    /// process out until the end. It cannot see a connection that takes no lock: one opened
+    /// process out until the upgraded database is in the file; one that
+    /// waited for them then reads it. It cannot see a connection that takes no lock: one opened
     /// `immutable=1` or with locking off, an idle one to a file in a
     /// rollback journal mode, or one that has not used the database yet.
     /// Nor can it see a connection of this process made outside this
     /// crate. Those are the operator's to stop.
     ///
     /// Before the copy, SQLite writes what is in the database's log into its
-    /// main file, as it does when a program closes the database. That is all
-    /// that is written to the original: until the copy takes its place, an
-    /// error leaves it with the same rows, and says it was not changed. If
-    /// the process ends at any point, the file in place is the old database
-    /// with every commit, or the upgraded one, for any program that opens
-    /// it; the next open through this crate removes the unfinished copy.
-    /// Nothing is ever put back beside the database, so a backup restored
-    /// over it by then is what opens.
+    /// main file, as it does when a program closes the database. Until the
+    /// write-back commits, nothing else is written to the original's main
+    /// file: an error leaves it with the same rows, and says it was not
+    /// changed. The write-back is one transaction of SQLite's in WAL mode.
+    /// If the process ends at any point, the file with its log is the old
+    /// database with every commit, or the upgraded one, for any program
+    /// that opens it, read-only or not; the next open through this crate
+    /// writes the log into the file and removes the unfinished copy.
+    /// Nothing of the old database is ever put back beside it.
     ///
     /// The upgrade needs file locks (`flock`). Where the file system has
     /// none, it is refused before anything is written, though the database
     /// still opens as usual.
     ///
-    /// The new file has the old one's owner, permissions and access list
-    /// (ACL), or the upgrade is refused. It has the old one's other extended
-    /// attributes too, on Linux and macOS, but for those returned. A database
-    /// that could not be replaced, one marked immutable or append-only or
-    /// whose access list denies it, is refused before anything is made. The folder needs
-    /// room for a second copy of the database and for what upgrading it
-    /// adds.
+    /// It is the same file, with the same owner, permissions, access list
+    /// (ACL) and other extended attributes; none is returned. A database
+    /// that could not be written to, one marked immutable or append-only or
+    /// whose permissions or access list deny it, is refused before anything
+    /// is made. The folder needs room for a second copy of the database and
+    /// for what upgrading it adds, and the database's for a log as large as
+    /// the upgraded database.
     pub fn upgrade_staged(
         &self,
         upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,

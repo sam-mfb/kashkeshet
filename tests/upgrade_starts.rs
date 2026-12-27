@@ -586,7 +586,6 @@ async fn signal(server: &Child, signal: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_start_between_an_upgrade_and_its_pruning_takes_no_mark_off() {
-    use std::os::unix::fs::MetadataExt;
     let install = Install::new("between");
     install.add_messages(3_000, 200);
     let differs = install.earlier("kkt-20200101T000000.000Z-v2.0.0");
@@ -601,8 +600,6 @@ async fn a_start_between_an_upgrade_and_its_pruning_takes_no_mark_off() {
             ))
         })
         .collect();
-    let inode = || std::fs::metadata(&install.db).expect("it").ino();
-    let before = inode();
     let mut first = install.this_version().spawn().expect("start kkt");
     within(async {
         while older[0].exists() {
@@ -613,7 +610,17 @@ async fn a_start_between_an_upgrade_and_its_pruning_takes_no_mark_off() {
     .await;
     signal(&first, "-STOP").await;
     assert!(older[1_999].exists(), "stopped too late");
-    assert_ne!(inode(), before, "the upgrade is not live");
+    // Read as it is, taking no lock and making no file beside it.
+    let upgraded = Connection::open_with_flags(
+        format!("file:{}?immutable=1", install.db.display()),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .and_then(|c| {
+        c.query_row("SELECT count(*) FROM messages_v2", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    });
+    assert!(upgraded.is_ok(), "the upgrade is not live: {upgraded:?}");
 
     // At an address in use, so it ends even if it is let in.
     let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("an address");

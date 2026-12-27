@@ -442,8 +442,10 @@ fn named(path: &Path) -> Result<PathBuf, BackupError> {
         .map_err(|e| BackupError::file(backup::FileAction::Read, path, e))
 }
 
-/// Says so if the disk may not hold the backup and the upgraded copy, which
-/// together take about 3 times the database. A guess, so it stops nothing.
+/// Says so if the disk may not hold what the upgrade makes at once: the
+/// backup, the upgraded copy and the log it is written back through, which
+/// together took 3.8 times a database of a million messages. A guess, so it
+/// stops nothing.
 fn warn_if_space_is_short(path: &Path, report: Report) {
     let mut log_file = path.as_os_str().to_owned();
     log_file.push("-wal");
@@ -466,7 +468,7 @@ fn warn_if_space_is_short(path: &Path, report: Report) {
 /// The bytes an upgrade of a database of `held` bytes needs, when `free` is
 /// less.
 fn space_short(held: u64, free: u64) -> Option<u64> {
-    let needed = held.saturating_mul(3);
+    let needed = held.saturating_mul(4);
     (free < needed).then_some(needed)
 }
 
@@ -573,8 +575,8 @@ mod tests {
     }
 
     #[test]
-    fn space_is_short_below_3_times_the_database() {
-        assert_eq!(space_short(1_000, 3_000), None);
-        assert_eq!(space_short(1_000, 2_999), Some(3_000));
+    fn space_is_short_below_4_times_the_database() {
+        assert_eq!(space_short(1_000, 4_000), None);
+        assert_eq!(space_short(1_000, 3_999), Some(4_000));
     }
 }

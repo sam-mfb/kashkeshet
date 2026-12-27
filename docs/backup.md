@@ -54,43 +54,37 @@ others.
 
 Stop any other server or command using the database before starting an
 upgrade. Keep them stopped until the new server is ready. The server refuses
-to upgrade a database it finds in use, but it cannot tell a program that
-is waiting for it, such as an SQLite client with a busy timeout. If one
-waits through the upgrade, it can then write `-wal` and `-shm` files for
-the old database file beside the new one, and SQLite finds the database
-malformed. If kkt reports a malformed database after an upgrade, stop
-every program that uses it, restore the backup that upgrade made (see
-[Restoring](#restoring)), and upgrade again. The upgrade replaces the
-database file, so a hard link to it keeps the old file, not the upgraded
-one. An upgrade needs a filesystem that
+to upgrade a database it finds in use, and keeps a program that uses
+SQLite's locks out until the upgraded database is in the file. A program
+that waits through the upgrade, such as an SQLite client with a busy
+timeout, then reads the upgraded database. The upgrade writes into the
+database file itself, so a hard link to it names the upgraded database
+too. An upgrade needs a filesystem that
 supports `flock`. If the server reports that locks are unsupported, move
 the database to a local disk. Leave the database's `.guard` file in place.
 
 On startup, the server backs up the old database to `upgrade-backups`
 beside the database file. It then migrates a separate copy in
-`<database>.staging`, checks it and puts it at the original database path.
+`<database>.staging`, checks it and writes it back into the original
+database file in one SQLite transaction. If the server stops part way
+through, the file holds the old database or the upgraded one, never part
+of each.
 The server begins answering requests after the upgrade finishes. The server
 log shows the backup path and when the migration starts and finishes.
 
-The replacement database keeps the original file's owner, group,
-permissions, and access control list (ACL). If kkt cannot preserve and
-verify that access, the upgrade stops before replacing the database.
-The error names the file. Inspect its ACL with `getfacl` or `ls -le` on
-macOS before retrying. On Linux and macOS, kkt also copies other extended
-attributes and warns about any it could not keep.
+The upgraded database is in the same file, which keeps its owner, group,
+permissions, access control list (ACL) and other extended attributes.
 
-The upgraded file must take the original's place, so kkt refuses an
-upgrade it could not finish before it makes a backup or a copy. Using only
-the name of its staging folder (`<database>.staging`), it makes a file
-beside the database and removes it, then makes the staging folder and, in
-it, gives one file the database's ACL and renames another over it, as the
-upgrade will. It refuses where the
-database's ACL denies deleting it (`everyone deny delete`, say, on macOS),
-where its directory's ACL denies adding or deleting files
-(`everyone deny add_file` or `delete_child`), or where the file or its
-directory is marked immutable or append-only (`chflags` on macOS,
-`chattr` on Linux). The error says what to change. Remove the entry or
-flag, let kkt upgrade, then put it back.
+kkt refuses an upgrade it could not finish before it makes a backup or a
+copy. It opens the database file for writing. Then, using only the name of
+its staging folder (`<database>.staging`), it makes a file beside the
+database and removes it, and makes the staging folder and removes it, as
+the upgrade will. It refuses where the database file's permissions or ACL
+deny writing to it (`everyone deny write`, say, on macOS), where its
+directory's ACL denies adding or deleting files (`everyone deny add_file`
+or `delete_child`), or where the file or its directory is marked immutable
+or append-only (`chflags` on macOS, `chattr` on Linux). The error says
+what to change. Change it, let kkt upgrade, then change it back.
 
 kkt can always remove the files an upgrade makes, whatever ACL they were
 given or their directory has, and it touches nothing beside the database
@@ -110,9 +104,12 @@ That includes a folder left by an interrupted upgrade of 2.0.0-rc.1, which
 made no mark, and the empty folder left by a start killed between making
 the folder and writing its mark.
 
-Allow free space for both the backup and the staged upgrade. The server
-warns if available space on the database disk is below about 3 times the
-combined size of the database file and its WAL. The upgraded database file
+Allow free space for the backup, the staged copy, and the log the copy is
+written back through, which SQLite keeps beside the database until the
+upgrade finishes. For a million messages these took 3.8 times the size of
+the database at their peak. The server warns if available space on the
+database disk is below about 4 times the combined size of the database file
+and its WAL. The upgraded database file
 can be about twice its old size, because SQLite keeps the space the old
 tables used and fills it as the database grows. If `upgrade-backups` is on a
 separate disk, check the available space there as well. A backup or upgrade
@@ -121,8 +118,8 @@ If the migration fails, check the log before deciding whether to restore.
 
 These measurements are for the migration on a copy of a generated 1.1.0
 database, using a release build with SQLite in rollback journal mode. Total
-startup also includes making the backup, copying the database and replacing
-the original. For a million messages, the server can take a minute or more
+startup also includes making the backup, copying the database and writing
+the upgraded copy back into the original. For a million messages, the server can take a minute or more
 to start. See [the migration benchmark](https://github.com/sam-mfb/kashkeshet/pull/734).
 
 | Messages | Time to migrate the copy |

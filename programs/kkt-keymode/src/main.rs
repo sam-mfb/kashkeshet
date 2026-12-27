@@ -515,8 +515,9 @@ mod tests {
         first_problem(problems).expect("a problem").rule
     }
 
-    /// An older database is upgraded on a copy, which takes its place: the
-    /// file at its path is then another one. No backup is made.
+    /// An older database is upgraded on a copy, which is written back into
+    /// it: the file at its path is the same one, and holds the upgraded
+    /// database. No backup is made, and the copy is gone.
     #[cfg(unix)]
     #[test]
     fn an_older_database_is_upgraded_on_a_copy_with_no_backup() {
@@ -529,12 +530,13 @@ mod tests {
         let before = file();
 
         drop(super::open(&path).expect("upgrade and open"));
-        let upgraded = file();
-        assert_ne!(upgraded, before);
+        assert_eq!(file(), before);
+        assert!(std::fs::read(&path).expect("the database") != old);
         assert!(!dir.join("upgrade-backups").exists());
+        assert!(!dir.join("kkt.db.staging").exists());
 
         drop(super::open(&path).expect("open again"));
-        assert_eq!(file(), upgraded);
+        assert_eq!(file(), before);
     }
 
     /// The order bad settings are reported in, pinned: given every kind of

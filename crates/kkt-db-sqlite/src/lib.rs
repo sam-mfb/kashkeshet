@@ -18,7 +18,7 @@
 //! Every open of a file holds its guard, a lock on `<database>.guard`,
 //! until the database is closed. An upgrade that cannot be made in place
 //! ([`SqlitePlace::upgrade_staged`]) is made on a copy in
-//! `<database>.staging/`, which then takes the original's place; the next
+//! `<database>.staging/`, which is then written back into the original; the next
 //! open clears away what an interrupted one left.
 
 mod adopt;

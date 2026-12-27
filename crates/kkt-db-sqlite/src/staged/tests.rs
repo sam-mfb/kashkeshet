@@ -29,13 +29,16 @@ use std::time::Duration;
 
 /// The points at which SQLite writes the original's log into it, in order.
 const SETTLE: [Point; 3] = [Point::LogFound, Point::Settling, Point::Settled];
-/// The points after those and before the copy takes the original's place.
+/// The points after those and before SQLite opens the original again.
 const STAGE: [Point; 3] = [Point::Copied, Point::Upgraded, Point::Synced];
-/// The points after the copy took the original's place.
-const PUBLISH: [Point; 2] = [Point::Renamed, Point::Published];
+/// The point while the copy is written back into the original, before the
+/// commit.
+const WRITE: [Point; 1] = [Point::WritingBack];
+/// The points after the copy was committed into the original.
+const PUBLISH: [Point; 2] = [Point::Committed, Point::WrittenBack];
 
 fn every_point() -> impl Iterator<Item = Point> {
-    SETTLE.into_iter().chain(STAGE).chain(PUBLISH)
+    SETTLE.into_iter().chain(STAGE).chain(WRITE).chain(PUBLISH)
 }
 
 fn upgrade(db: &Path) -> Result<(), UpgradeError> {
@@ -849,7 +852,6 @@ fn the_new_file_keeps_the_old_ones_other_attributes() {
 }
 
 /// What the upgrade did, given the work it is to do.
-#[cfg(target_os = "macos")]
 fn refused_without_work(db: &Database) -> UpgradeError {
     let before = (db.bytes(), db.names());
     let mut worked = false;
@@ -869,20 +871,54 @@ fn refused_without_work(db: &Database) -> UpgradeError {
     refused
 }
 
-/// The new file must take the old one's place, which an entry that denies
-/// deleting it forbids. That is known before anything is made, and once the
-/// entry is gone, the upgrade goes ahead.
+/// The upgrade is written into the database file, which its permissions
+/// may forbid. That is known before anything is made, and once they allow
+/// it, the upgrade goes ahead with them as they were.
+#[test]
+fn a_database_that_cannot_be_written_to_is_refused_before_anything_is_made() {
+    // SAFETY: it only reads this process's effective user ID.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: the system's administrator may write to any file");
+        return;
+    }
+    let db = Database::new("read-only-file");
+    std::fs::set_permissions(&db.path, std::fs::Permissions::from_mode(0o440)).expect("set mode");
+
+    for _ in 0..2 {
+        let refused = refused_without_work(&db);
+        assert!(
+            matches!(
+                &refused,
+                UpgradeError::NotChanged {
+                    step: UpgradeStep::Check,
+                    source: StepError::NotReplaceable(_),
+                }
+            ),
+            "{refused}"
+        );
+    }
+
+    std::fs::set_permissions(&db.path, std::fs::Permissions::from_mode(0o640)).expect("set mode");
+    upgrade(&db.path).expect("upgrade");
+    let mode = std::fs::metadata(&db.path).expect("the file").mode();
+    assert_eq!(mode & 0o777, 0o640);
+    db.assert_upgraded();
+}
+
+/// An entry that denies writing to the database is refused the same way,
+/// and said. One that denies deleting it no longer stops an upgrade, which
+/// does not delete it, and stays as it was.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_list_that_denies_replacing_the_database_is_refused_before_anything_is_made() {
-    let db = Database::new("acl-deny-delete");
-    let denied = match lists::deny_delete(&db.path) {
+fn a_list_that_denies_writing_to_the_database_is_refused_before_anything_is_made() {
+    let db = Database::new("acl-deny-write");
+    let denied = match lists::deny("everyone deny write", &db.path) {
         Ok(denied) => denied,
         Err(e) if e.kind() == ErrorKind::Unsupported => {
             lists::skip("access lists (ACLs)", &e);
             return;
         }
-        Err(e) => panic!("deny deleting the database: {e}"),
+        Err(e) => panic!("deny writing to the database: {e}"),
     };
     let listed = lists::of(&db.path);
 
@@ -899,14 +935,17 @@ fn a_list_that_denies_replacing_the_database_is_refused_before_anything_is_made(
             "{refused}"
         );
         let said = refused.to_string();
-        assert!(said.contains("\"everyone deny delete\""), "{said}");
+        assert!(said.contains("\"everyone deny write\""), "{said}");
         assert!(!said.contains("for a folder"), "{said}");
         assert!(said.contains("chmod -a"), "{said}");
         assert_eq!(lists::of(&db.path), listed);
     }
-
     drop(denied);
+
+    let _denied = lists::deny_delete(&db.path).expect("deny deleting the database");
+    let listed = lists::of(&db.path);
     upgrade(&db.path).expect("upgrade");
+    assert_eq!(lists::of(&db.path), listed);
     db.assert_upgraded();
 }
 
@@ -1191,9 +1230,10 @@ fn an_open_during_the_upgrade_is_refused() {
             "{point:?}: {opened:?}"
         );
         // Another program, which ignores the guard but takes SQLite's
-        // default locks, is refused by those from the copy on. What becomes
-        // of one that comes before is `a_program_that_comes_*`.
-        if !SETTLE.contains(&point) {
+        // default locks, is refused by those from the copy on, until the
+        // write-back's connection closes with the new database in the file.
+        // What becomes of one that comes before is `a_program_that_comes_*`.
+        if !SETTLE.contains(&point) && point != Point::WrittenBack {
             let read = Connection::open(&db.path).and_then(|c| {
                 c.busy_timeout(Duration::ZERO)?;
                 c.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
@@ -1390,6 +1430,94 @@ fn an_upgrade_killed_at_any_point_leaves_the_old_database_or_the_new() {
             }
         }
     }
+}
+
+/// A program that does not know the guard, and was killed or stopped for
+/// good, may leave an upgrade killed while it wrote the copy back. What is
+/// left is read as kkt 2.0.0 reads it: its open clears the staging folder
+/// away, leaving the database and its log, and reads it without writing
+/// to it. Before the commit that is the old database; after it, the new.
+#[test]
+fn a_write_back_killed_leaves_a_database_kkt_2_0_0_reads() {
+    for point in WRITE.into_iter().chain(PUBLISH) {
+        let db = Database::new(&format!("kill-2.0.0-{point:?}"));
+
+        let status = db.upgrade_killed_at(&format!("{point:?}"));
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{point:?}");
+
+        assert_eq!(db.file("-wal").exists(), point != Point::WrittenBack);
+        assert!(!db.file("-shm").exists(), "{point:?}");
+        assert!(!db.file("-journal").exists(), "{point:?}");
+        std::fs::remove_dir_all(staging_path(&db.path)).expect("clear the folder away");
+        let new = PUBLISH.contains(&point);
+        let table = if new { "notes_v2" } else { "notes" };
+        let read: i64 = crate::open::read_only(&db.path)
+            .expect("open read-only")
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap_or_else(|e| panic!("{point:?}: {e}"));
+        assert_eq!(read, (IN_MAIN + IN_LOG) as i64, "{point:?}");
+        drop(db.place().open(&sets()).expect("open"));
+        if new {
+            db.assert_upgraded();
+        } else {
+            db.assert_old();
+        }
+    }
+}
+
+/// A program that does not know the guard and waits for SQLite's locks
+/// while the copy is written back gets the new database once they are free,
+/// and its own writes go into it: nothing of the old database is kept
+/// apart from the file, which was the fault of replacing it.
+#[test]
+fn a_program_waiting_during_the_write_back_gets_the_new_database() {
+    let db = Database::new("waiting");
+    let upgrading = db.upgrade_paused_at(Point::WritingBack);
+
+    let waited = std::thread::scope(|s| {
+        let waiting = s.spawn(|| {
+            let conn = Connection::open(&db.path)?;
+            conn.busy_timeout(Duration::from_secs(60))?;
+            conn.execute("INSERT INTO notes_v2 (text) VALUES ('after')", [])?;
+            conn.query_row("SELECT count(*) FROM notes_v2", [], |r| r.get::<_, i64>(0))
+        });
+        fixtures::moment();
+        assert!(!waiting.is_finished(), "it did not wait");
+        assert_eq!(upgrading.resume(), "upgraded");
+        waiting.join().expect("the waiting thread")
+    });
+
+    assert_eq!(
+        waited.expect("it waited, wrote and read"),
+        (IN_MAIN + IN_LOG + 1) as i64
+    );
+    let check: String = Connection::open(&db.path)
+        .expect("open")
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .expect("check");
+    assert_eq!(check, "ok");
+    drop(db.place().open(&sets()).expect("open"));
+    assert_eq!(
+        fixtures::notes(&db.path, "notes_v2").len(),
+        IN_MAIN + IN_LOG + 1
+    );
+}
+
+/// The upgrade is written into the database file itself, so another name
+/// for the file, a hard link, names the upgraded database.
+#[test]
+fn a_hard_link_to_the_database_names_the_upgraded_one() {
+    let db = Database::new("hard-link");
+    let link = db.path.with_file_name("link.db");
+    std::fs::hard_link(&db.path, &link).expect("a hard link");
+    let inode = std::fs::metadata(&db.path).expect("the file").ino();
+
+    upgrade(&db.path).expect("upgrade");
+
+    assert_eq!(std::fs::metadata(&db.path).expect("the file").ino(), inode);
+    assert_eq!(fixtures::notes(&link, "notes_v2").len(), IN_MAIN + IN_LOG);
+    std::fs::remove_file(&link).expect("remove the link");
+    db.assert_upgraded();
 }
 
 #[test]
@@ -1590,7 +1718,7 @@ fn limit_a_program_that_takes_no_lock_is_neither_seen_nor_kept_out() {
     };
     assert_eq!(count("notes"), IN_MAIN as i64);
 
-    let upgrading = db.upgrade_paused_at(Point::Renamed);
+    let upgrading = db.upgrade_paused_at(Point::WrittenBack);
     assert_eq!(count("notes_v2"), (IN_MAIN + IN_LOG) as i64);
 
     assert_eq!(upgrading.resume(), "upgraded");

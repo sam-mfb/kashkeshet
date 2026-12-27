@@ -12,6 +12,24 @@ the section for `X.Y.Z`.
 
 ## 2.0.1
 
+### Changes for existing installs
+
+- **The upgrade writes the upgraded database into the database file itself.**
+  2.0.0 replaced the file with the upgraded copy. A program left waiting for
+  the database during that upgrade, such as an SQLite client with a busy
+  timeout, could then leave files for the old file beside the new one, and
+  SQLite found the database malformed; a hard link kept the old file. Now
+  the checked copy is written back into the same file in one SQLite
+  transaction, so a waiting program gets the upgraded database, and a hard
+  link names it. If the upgrade stops part way, the file is the old
+  database or the upgraded one, as before. The file keeps its owner,
+  permissions, ACL and other attributes because it is the same file. An
+  upgrade now needs write access to the database file, and no longer needs
+  permission to delete it. The write-back goes through a log beside the
+  database, so the upgrade needs more free space at its peak: allow about 4
+  times the combined size of the database file and its WAL, against 3
+  before. ([#753](https://github.com/sam-mfb/kashkeshet/issues/753))
+
 ### For crates that depend on kkt's crates by git
 
 The changes below apply only when the optional `multi_org` feature is enabled
