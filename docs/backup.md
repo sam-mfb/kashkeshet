@@ -53,10 +53,23 @@ others.
 ## Before an upgrade
 
 Stop any other server or command using the database before starting an
-upgrade. Keep them stopped until the new server is ready. The upgrade puts
-a new file at the database's name, and before its backup it refuses if one
-of these holds. A refusal leaves the database's folder as it found it: no
-backup, no `.guard` file it did not find, and no `-wal` or `-shm` file.
+upgrade. Keep them stopped until the new server is ready.
+
+Before the first start of a new version, stop every older kkt program and
+service on the machine, including any that restart on their own: a systemd
+or launchd service, or a Docker container with a restart policy. Disable
+the restart until the new version has started. An older kkt does not take
+part in all of the newer one's checks: it can take an older guard file
+while the new version refuses, and back up and upgrade the database at the
+same time as the new version holds the guard.
+
+The upgrade puts a new file at the database's name, and before its backup
+it refuses if one of these holds. A refusal leaves the database's folder
+as it found it: no backup, no `.guard` file it did not find, and no `-wal`
+or `-shm` file. There is one exception: if the database has a `-wal` file
+holding committed changes and no `-shm` file, a refusal can leave a new
+`-shm` file beside it, of 32 KiB. The committed changes in the `-wal` file
+are kept, and SQLite uses the `-shm` file as its own.
 
 - another program has the database open, as SQLite's locks show. kkt keeps
   its databases in WAL mode, where a connection that has read the database
