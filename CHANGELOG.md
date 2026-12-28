@@ -32,6 +32,12 @@ the section for `X.Y.Z`.
   be left with a new 32 KiB `-shm` file; the committed changes are kept
   (#778).
 
+- **A refused upgrade no longer removes a guard file another start made.**
+  A start that found no `.guard` file and then refused its upgrade could
+  remove a guard file another kkt start had made in the moment between.
+  A start now makes the guard file only if none is there, in one step, so
+  it knows whether the file is its own, and removes only its own (#777).
+
 ### For crates that depend on kkt's crates by git
 
 - **`kkt-api-admin` (`multi_org`).** `UsersRead::user_org` looks up a user
