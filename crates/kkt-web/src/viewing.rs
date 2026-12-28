@@ -18,7 +18,7 @@ use super::sessions::Session;
 use super::sessions::{Held, Sessions};
 use super::sign_in::{EVENTS_PATH, LOGIN_PATH, clear_cookie, session_cookie};
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use futures::future::BoxFuture;
@@ -89,9 +89,12 @@ pub(crate) async fn admit<S: Held>(
             let cleared = clear_cookie(&headers);
             let mut response =
                 crate::sign_in_again_page(viewing.log.as_ref(), reason, LOGIN_PATH.to_string());
-            if let Ok(value) = HeaderValue::from_str(&cleared) {
-                response.headers_mut().append(header::SET_COOKIE, value);
-            }
+            crate::append_header(
+                &mut response,
+                viewing.log.as_ref(),
+                header::SET_COOKIE,
+                &cleared,
+            );
             response
         }
         Admit::Refused(reason) => (StatusCode::FORBIDDEN, reason).into_response(),

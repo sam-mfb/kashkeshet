@@ -14,10 +14,10 @@ use crate::gate::{Admit, Gate, SignIn, SignInRefused, Viewer};
 use crate::sessions::{Access, Held, Session, Sessions};
 use crate::sign_in::{self, EVENTS_PATH, LOGIN_PATH};
 use crate::viewing::ViewerApi;
-use crate::{ANNOUNCEMENT_PATH, ErrorPage, lanes, page};
+use crate::{ANNOUNCEMENT_PATH, ErrorPage, append_header, lanes, page};
 use axum::extract::{Request, State};
 use axum::http::uri::PathAndQuery;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures::future::BoxFuture;
@@ -451,25 +451,6 @@ fn log_failure(log: &Arc<dyn Log>, step: &'static str, kind: &'static str) {
         format_args!("sign-in by redirect failed"),
         &[Field::display("step", &step), Field::display("kind", &kind)],
     );
-}
-
-fn append_header(response: &mut Response, log: &dyn Log, name: HeaderName, value: &str) {
-    match HeaderValue::from_str(value) {
-        Ok(value) => {
-            response.headers_mut().append(name, value);
-        }
-        Err(error) => {
-            log.record(
-                Level::Error,
-                module_path!(),
-                format_args!("could not encode response header"),
-                &[
-                    Field::display("header", &name),
-                    Field::display("error", &error),
-                ],
-            );
-        }
-    }
 }
 
 fn too_many_pending(log: &Arc<dyn Log>, retry_after_secs: u64) -> Response {
