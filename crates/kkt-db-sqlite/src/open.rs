@@ -785,15 +785,26 @@ impl SqlitePlace {
     /// The new file has the old one's owner, permissions and access list
     /// (ACL), or the upgrade is refused. It has the old one's other extended
     /// attributes too, on Linux and macOS, but for those returned. A database
-    /// that could not be replaced, one marked immutable or append-only or
-    /// whose access list denies it, is refused before anything is made. The folder needs
+    /// that could not be replaced, for any reason [`UpgradeLock::check`]
+    /// gives, is refused before anything is made, and the folder is left as
+    /// it was found ([`UpgradeLock::refused`]). The folder needs
     /// room for a second copy of the database and for what upgrading it
     /// adds.
     pub fn upgrade_staged(
         &self,
         upgrade: impl FnOnce(&SqlitePlace) -> Result<(), DbError>,
     ) -> Result<Vec<AttributeNotKept>, UpgradeError> {
-        self.lock_for_upgrade()?.upgrade(upgrade)
+        let lock = self.lock_for_upgrade()?;
+        if let Err(refusal) = lock.check() {
+            return Err(match lock.refused() {
+                Ok(()) => refusal,
+                Err(left) => UpgradeError::RefusedGuardLeft {
+                    refusal: Box::new(refusal),
+                    left,
+                },
+            });
+        }
+        lock.upgrade(upgrade)
     }
 
     /// Keeps every other open through this crate out of the database until

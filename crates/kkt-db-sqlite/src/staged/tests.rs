@@ -30,7 +30,12 @@ use std::time::Duration;
 /// The points at which SQLite writes the original's log into it, in order.
 const SETTLE: [Point; 3] = [Point::LogFound, Point::Settling, Point::Settled];
 /// The points after those and before the copy takes the original's place.
-const STAGE: [Point; 3] = [Point::Copied, Point::Upgraded, Point::Synced];
+const STAGE: [Point; 4] = [
+    Point::Copied,
+    Point::Upgraded,
+    Point::Compacted,
+    Point::Synced,
+];
 /// The points after the copy took the original's place.
 const PUBLISH: [Point; 2] = [Point::Renamed, Point::Published];
 
@@ -107,11 +112,12 @@ fn a_transaction_left_by_a_killed_program_is_undone_before_the_copy() {
 
 #[test]
 fn a_failure_before_the_copy_takes_its_place_leaves_the_original() {
-    for (point, step) in
-        STAGE
-            .into_iter()
-            .zip([UpgradeStep::Copy, UpgradeStep::Upgrade, UpgradeStep::Sync])
-    {
+    for (point, step) in STAGE.into_iter().zip([
+        UpgradeStep::Copy,
+        UpgradeStep::Upgrade,
+        UpgradeStep::Compact,
+        UpgradeStep::Sync,
+    ]) {
         let db = Database::new(&format!("fail-{point:?}"));
 
         let err = upgrade_failing_at(&db.path, point);
@@ -2018,4 +2024,83 @@ fn the_check_sees_only_connections_that_hold_a_lock() {
         drop(lock);
         drop(holder);
     }
+}
+
+/// `upgrade_staged` lets the lock go as `kkt serve` does after a refused
+/// check: the folder is as it was, with no guard file it did not find.
+#[test]
+fn a_refused_upgrade_staged_leaves_the_folder_as_it_was() {
+    let db = Database::new("staged-refused");
+    db.close_cleanly();
+    let other = db.path.with_file_name("other-name.db");
+    std::fs::hard_link(&db.path, &other).expect("a hard link");
+    // The fixture's own open made one; this case starts with none.
+    std::fs::remove_file(guard_path(&db.path)).expect("no guard file");
+    let names = names_beside(&db.path);
+
+    let err = db.place().upgrade_staged(|_| Ok(())).expect_err("refused");
+
+    assert!(
+        matches!(
+            &err,
+            UpgradeError::NotChanged {
+                source: StepError::Linked { .. },
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(names_beside(&db.path), names);
+}
+
+/// The upgrade frees the pages of the tables it replaces; the copy is
+/// compacted before it takes the original's place, so the database has no
+/// free pages, holds every note, and is whole.
+#[test]
+fn an_upgraded_database_is_compacted() {
+    let db = Database::new("compacted");
+    db.close_cleanly();
+    let pages = |what: &str| -> i64 {
+        Connection::open(&db.path)
+            .and_then(|c| c.query_row(&format!("PRAGMA {what}"), [], |r| r.get(0)))
+            .expect(what)
+    };
+    let before = pages("page_count");
+
+    upgrade(&db.path).expect("upgrade");
+
+    db.assert_upgraded();
+    assert_eq!(pages("freelist_count"), 0, "free pages left");
+    assert!(pages("page_count") <= before, "it grew");
+    let whole: String = Connection::open(&db.path)
+        .and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get(0)))
+        .expect("integrity check");
+    assert_eq!(whole, "ok");
+}
+
+/// A path is bytes on Unix, valid UTF-8 or not, and SQLite is given the
+/// compacted copy's name as those bytes. macOS's file systems refuse such
+/// names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_database_whose_name_is_not_utf8_is_upgraded_and_compacted() {
+    use std::os::unix::ffi::OsStrExt;
+    let db = Database::new("not-utf8");
+    db.close_cleanly();
+    let name = std::ffi::OsStr::from_bytes(b"kkt-\xff.db");
+    let path = db.path.with_file_name(name);
+    std::fs::rename(&db.path, &path).expect("rename");
+
+    upgrade(&path).expect("upgrade");
+
+    let conn = Connection::open(&path).expect("open");
+    let free: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .expect("free pages");
+    assert_eq!(free, 0);
+    let notes: i64 = conn
+        .query_row("SELECT count(*) FROM notes_v2", [], |r| r.get(0))
+        .expect("the upgraded notes");
+    assert!(notes > 0);
+    assert!(!staging_path(&path).exists());
 }
