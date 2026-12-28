@@ -537,9 +537,12 @@ fn warn_if_space_is_short(path: &Path, report: Report) {
 }
 
 /// The bytes an upgrade of a database of `held` bytes needs, when `free` is
-/// less.
+/// less: four times it. At its peak an upgrade holds the backup, the
+/// upgraded copy, which can be half again as large as the database, and
+/// the compacted copy beside it; on a million-message database that came
+/// to a little over three times.
 fn space_short(held: u64, free: u64) -> Option<u64> {
-    let needed = held.saturating_mul(3);
+    let needed = held.saturating_mul(4);
     (free < needed).then_some(needed)
 }
 
@@ -685,8 +688,9 @@ mod tests {
     }
 
     #[test]
-    fn space_is_short_below_3_times_the_database() {
-        assert_eq!(space_short(1_000, 3_000), None);
-        assert_eq!(space_short(1_000, 2_999), Some(3_000));
+    fn space_is_short_below_4_times_the_database() {
+        assert_eq!(space_short(1_000, 4_000), None);
+        assert_eq!(space_short(1_000, 3_999), Some(4_000));
+        assert_eq!(space_short(1_000, 3_000), Some(4_000));
     }
 }

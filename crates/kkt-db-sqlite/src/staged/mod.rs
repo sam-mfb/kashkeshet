@@ -18,7 +18,10 @@
 //!    locks were taken.
 //! 3. Copy the main file, byte for byte, into `<db>.staging/`. Only its
 //!    owner can use the copy until step 5.
-//! 4. Upgrade the copy, in rollback journal (DELETE) mode.
+//! 4. Upgrade the copy, in rollback journal (DELETE) mode. Then write it
+//!    again, compacted, to a new file beside it (`VACUUM INTO`), which takes
+//!    its place: an upgrade leaves the space of the tables it replaced
+//!    free, and this gives it back.
 //! 5. Give the copy the original's access ([`access`]), now that nothing
 //!    writes to it again: a write can take some of it away. Then sync the
 //!    copy and take SQLite's locks on it. They follow the file
@@ -64,6 +67,8 @@ use std::time::Duration;
 
 /// The copy's name in the staging folder.
 const COPY: &str = "main.db";
+/// The compacted copy's name, until it takes the copy's place.
+const COMPACT: &str = "compact.db";
 /// What [`check`] makes in the staging folder: a file given the database's
 /// access list, and another renamed over it.
 const CHECK: &str = "replace-check";
@@ -94,6 +99,8 @@ pub enum UpgradeStep {
     Check,
     Copy,
     Upgrade,
+    /// Writing the upgraded copy again without its free space.
+    Compact,
     Sync,
     Publish,
 }
@@ -104,6 +111,7 @@ impl std::fmt::Display for UpgradeStep {
             UpgradeStep::Check => "checking that the upgraded file could replace the database",
             UpgradeStep::Copy => "copying the database",
             UpgradeStep::Upgrade => "upgrading the copy",
+            UpgradeStep::Compact => "compacting the upgraded copy",
             UpgradeStep::Sync => "saving the upgraded copy to disk",
             UpgradeStep::Publish => "putting the upgraded copy in place",
         })
@@ -434,6 +442,15 @@ pub enum UpgradeError {
         "an earlier upgrade was interrupted, and finishing it failed: {0}; each start tries this first, and stops until it succeeds"
     )]
     Unfinished(#[source] StepError),
+    /// The check refused the upgrade, and the guard file this upgrade made
+    /// could not be removed after it.
+    #[error(
+        "{refusal}; the guard file the upgrade made beside the database could not be removed: {left}"
+    )]
+    RefusedGuardLeft {
+        refusal: Box<UpgradeError>,
+        left: StepError,
+    },
     /// The original holds what it held.
     #[error("the upgrade failed while {step}: {source}; the database was not changed")]
     NotChanged {
@@ -478,7 +495,8 @@ impl UpgradeError {
             | UpgradeError::NoFileLocks(_)
             | UpgradeError::NotStarted(_)
             | UpgradeError::NotChanged { .. }
-            | UpgradeError::NotCleared { .. } => true,
+            | UpgradeError::NotCleared { .. }
+            | UpgradeError::RefusedGuardLeft { .. } => true,
             UpgradeError::Unfinished(_)
             | UpgradeError::Upgraded(_)
             | UpgradeError::UpgradedWithout { .. } => false,
@@ -506,6 +524,8 @@ pub(crate) enum Point {
     Settled,
     Copied,
     Upgraded,
+    /// The compacted copy has taken the upgraded copy's place.
+    Compacted,
     Synced,
     /// The copy has the original's name; the folder is not synced.
     Renamed,
@@ -646,7 +666,13 @@ fn own_names() -> impl Iterator<Item = String> {
         .chain(SIDECARS)
         .chain([crate::guard::GUARD])
         .map(|suffix| format!("{COPY}{suffix}"));
-    copies.chain([MARK_FILE, CHECK, CHECK_OVER].map(str::to_owned))
+    let compacted = [""]
+        .into_iter()
+        .chain(SIDECARS)
+        .map(|suffix| format!("{COMPACT}{suffix}"));
+    copies
+        .chain(compacted)
+        .chain([MARK_FILE, CHECK, CHECK_OVER].map(str::to_owned))
 }
 
 /// Whether `entry`, in the staging folder, is a file of a name kkt makes
@@ -1107,6 +1133,10 @@ fn stage(
         .and_then(|()| at(Point::Upgraded))
         .map_err(during(UpgradeStep::Upgrade))?;
 
+    compact(&copy)
+        .and_then(|()| at(Point::Compacted))
+        .map_err(during(UpgradeStep::Compact))?;
+
     finish(db, original, &copy)
         .and_then(|finished| at(Point::Synced).map(|()| finished))
         .map_err(during(UpgradeStep::Sync))
@@ -1197,6 +1227,39 @@ fn only_the_owner(file: &File, path: &Path) -> Result<(), StepError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Writes `copy` again, with no free pages, to a new file beside it, and
+/// renames that over it. SQLite writes the new file whole, in the copy's
+/// journal mode, with no log beside it; step 5 syncs it.
+fn compact(copy: &Path) -> Result<(), StepError> {
+    use rusqlite::types::{ToSqlOutput, ValueRef};
+    let compacted = copy.with_file_name(COMPACT);
+    // SQLite takes the name as text of any bytes, as a path is on Unix.
+    let name = path_bytes(&compacted);
+    let conn = Connection::open_with_flags(
+        copy,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sqlite_failed)?;
+    conn.execute(
+        "VACUUM INTO ?1",
+        [ToSqlOutput::Borrowed(ValueRef::Text(&name))],
+    )
+    .map_err(sqlite_failed)?;
+    conn.close().map_err(|(_, e)| sqlite_failed(e))?;
+    std::fs::rename(&compacted, copy).map_err(|e| StepError::file("replace", copy, e))
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
 }
 
 fn use_rollback_journal(copy: &Path) -> Result<(), StepError> {

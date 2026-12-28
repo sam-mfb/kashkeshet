@@ -132,7 +132,9 @@ pub(crate) fn unsupported(e: &io::Error) -> bool {
 
 /// Opens the guard file with `open`, making it if `make`, and locks it with
 /// `lock`; `None` if another process holds it, or the file was removed or
-/// replaced before it was locked, for the caller to try again. Where there
+/// replaced before it was locked, for the caller to try again. A file it
+/// makes is noted in `made_here`, so that a later try that locks the same
+/// file knows this process made it. Where there
 /// are no such locks, a file made here is removed again, since it guards
 /// nothing.
 fn take(
@@ -140,18 +142,30 @@ fn take(
     open: &OpenOptions,
     make: bool,
     lock: fn(&File) -> Result<(), TryLockError>,
+    made_here: &mut Option<std::fs::Metadata>,
 ) -> io::Result<Option<Guard>> {
     let (file, made) = match open.open(path) {
         Err(e) if e.kind() == ErrorKind::NotFound && make => (new_guard_file(path)?, true),
         opened => (opened?, false),
     };
+    if made {
+        *made_here = Some(file.metadata()?);
+    }
     match lock(&file) {
         Ok(()) if !still_there(&file, path)? => Ok(None),
-        Ok(()) => Ok(Some(Guard {
-            file,
-            path: path.to_path_buf(),
-            made,
-        })),
+        Ok(()) => {
+            // Made by this process on this try, or on an earlier one that
+            // another process locked first.
+            let found = file.metadata()?;
+            let made = made_here
+                .as_ref()
+                .is_some_and(|made| same_file(made, &found));
+            Ok(Some(Guard {
+                file,
+                path: path.to_path_buf(),
+                made,
+            }))
+        }
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => {
             if made && unsupported(&e) {
@@ -240,8 +254,9 @@ impl Guard {
     /// The guard exclusive, or `None` if it is still held after the wait.
     /// `db` is a [`real_path`].
     pub(crate) fn exclusive(db: &Path, locking: Locking) -> Result<Option<Guard>, StepError> {
+        let mut made_here = None;
         for _ in 0..TRIES {
-            if let Some(guard) = Guard::try_exclusive(db, locking)? {
+            if let Some(guard) = Guard::try_exclusive(db, locking, &mut made_here)? {
                 return Ok(Some(guard));
             }
             pause();
@@ -249,13 +264,19 @@ impl Guard {
         Ok(None)
     }
 
-    fn try_exclusive(db: &Path, locking: Locking) -> Result<Option<Guard>, StepError> {
+    /// `made_here` is the file an earlier try made, if one did.
+    fn try_exclusive(
+        db: &Path,
+        locking: Locking,
+        made_here: &mut Option<std::fs::Metadata>,
+    ) -> Result<Option<Guard>, StepError> {
         let path = guard_path(db);
         take(
             &path,
             OpenOptions::new().read(true).write(true),
             true,
             locking.exclusive,
+            made_here,
         )
         .map_err(|source| locking_failed(&path, source))
     }
@@ -276,7 +297,7 @@ impl Guard {
                 // Another open may finish it first and hold the guard
                 // shared from then on, so each try looks again.
                 if let Some(_guard) =
-                    Guard::try_exclusive(&db, locking).map_err(GuardError::Guard)?
+                    Guard::try_exclusive(&db, locking, &mut None).map_err(GuardError::Guard)?
                 {
                     staged::recover(&db).map_err(|e| match e {
                         StepError::InTheWay(_) | StepError::FolderInTheWay(_) => {
@@ -289,7 +310,13 @@ impl Guard {
             } else {
                 let path = guard_path(&db);
                 let make = if_missing == IfMissing::Make;
-                match take(&path, OpenOptions::new().read(true), make, locking.shared) {
+                match take(
+                    &path,
+                    OpenOptions::new().read(true),
+                    make,
+                    locking.shared,
+                    &mut None,
+                ) {
                     // An upgrade may have started and been killed since the
                     // look above. None can start while this guard is held.
                     Ok(Some(guard)) => {
@@ -329,6 +356,35 @@ mod tests {
         assert!(!still_there(&opened, &path).expect("look"));
         std::fs::write(&path, "").expect("another at its name");
         assert!(!still_there(&opened, &path).expect("look"));
+    }
+
+    /// A guard file this process made counts as its own when a later try
+    /// locks it, after another process locked it first.
+    #[test]
+    fn a_guard_made_on_an_earlier_try_is_removed_after_a_refusal() {
+        use std::fs::{File, TryLockError};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static FIRST: AtomicBool = AtomicBool::new(true);
+        fn held_once(file: &File) -> Result<(), TryLockError> {
+            if FIRST.swap(false, Ordering::SeqCst) {
+                return Err(TryLockError::WouldBlock);
+            }
+            file.try_lock()
+        }
+        let dir = kkt_scratch::Dir::new("guard-made-earlier");
+        let db = dir.join("kkt.db");
+        std::fs::write(&db, "").expect("a database file");
+        let db = db.canonicalize().expect("its real path");
+        let locking = Locking {
+            shared: File::try_lock_shared,
+            exclusive: held_once,
+        };
+
+        let guard = Guard::exclusive(&db, locking).expect("take").expect("free");
+        assert!(!FIRST.load(Ordering::SeqCst), "the first try was refused");
+        guard.remove_made().expect("remove");
+
+        assert!(!guard_path(&db).exists());
     }
 
     /// Only a guard this process made is removed after a refusal.

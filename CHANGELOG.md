@@ -45,6 +45,17 @@ the section for `X.Y.Z`.
   the backup refuses it, says why, and leaves the folder as it found it
   (#756).
 
+- **An upgrade gives back the space of the tables it replaced.** The
+  upgraded database was about one and a half times its old size, with the
+  space of the old tables left free inside it. Now the upgrade writes the
+  upgraded copy again, compacted (SQLite's `VACUUM INTO`), before it takes
+  the database's place. On a million-message 1.1.0 database of 640 MB the
+  upgraded database is 469 MB in place of 894 MB, so the backups after it
+  copy half as much. Compacting added 0.6 seconds to a start of about 33
+  seconds. The upgrade's peak extra disk use goes from 2.4 to 3.1 times the
+  database, and the warning that the disk may be too small now asks for 4
+  times the database and its WAL free, in place of 3 (#754).
+
 - **A web page tab signed out from another tab now says so.** When its live
   feed drops, the page asks the server whether it is still signed in. If
   not, it shows "signed out" and reloads, which goes to the login page.
@@ -93,6 +104,16 @@ unaffected).
   `pending` state of that sign-in, and `kkt_api_admin::{Orgs, Users}`
   documents that org, swarm, and user IDs are server-wide values drawn by the
   product from injected randomness rather than taken from callers.
+
+This one applies whatever the features:
+
+- **`kkt-db-sqlite`.** `UpgradeStep` gains `Compact` and `UpgradeError`
+  gains `RefusedGuardLeft`, so a `match` on either needs an arm for it.
+  `SqlitePlace::upgrade_staged` now lets the lock go after a refused check as
+  `UpgradeLock::refused` does, removing the guard file it made, and returns
+  `RefusedGuardLeft`, with the refusal, if that removal fails. A guard file
+  one start made and another locked first now counts as the first start's,
+  so a refused upgrade removes it.
 
 ### Upgrade performance
 

@@ -135,10 +135,15 @@ made no mark, and the empty folder left by a start killed between making
 the folder and writing its mark.
 
 Allow free space for both the backup and the staged upgrade. The server
-warns if available space on the database disk is below about 3 times the
-combined size of the database file and its WAL. The upgraded database file
-can be about twice its old size, because SQLite keeps the space the old
-tables used and fills it as the database grows. If `upgrade-backups` is on a
+warns if available space on the database disk is below about 4 times the
+combined size of the database file and its WAL. At its peak the upgrade
+holds the backup, the upgraded copy, which can be half again as large as
+the database because the tables it replaced leave their space free, and a
+compacted copy of that, written beside it without the free space. The
+compacted copy is the one that takes the database's place, so the upgraded
+database holds no free space and can be smaller than the old one. With a
+million-message 1.1.0 database of 640 MB, the extra space at the peak was
+about 2 GB (3.1 times the database), and the upgraded database was 469 MB. If `upgrade-backups` is on a
 separate disk, check the available space there as well. A backup or upgrade
 failure stops startup. If the backup fails, the old schema stays in place.
 If the migration fails, check the log before deciding whether to restore.
