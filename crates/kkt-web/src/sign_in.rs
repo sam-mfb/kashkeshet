@@ -110,10 +110,16 @@ pub async fn logout(
         StatusCode::SEE_OTHER,
         [
             (LOCATION, LOGIN_PATH.to_string()),
-            (SET_COOKIE, cookie("", Duration::ZERO, secure(&headers))),
+            (SET_COOKIE, clear_cookie(&headers)),
         ],
     )
         .into_response()
+}
+
+/// Clears the session cookie, marked `Secure` as [`secure`] decides for
+/// this request.
+pub(crate) fn clear_cookie(headers: &HeaderMap) -> String {
+    cookie("", Duration::ZERO, secure(headers))
 }
 
 fn cross_site() -> Response {

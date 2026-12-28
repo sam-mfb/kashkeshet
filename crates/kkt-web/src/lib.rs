@@ -238,6 +238,7 @@ pub fn router<S: Held>(
         gate,
         sessions,
         api,
+        log: log.clone(),
     });
     let state = Site {
         gate: forms.clone(),
@@ -280,7 +281,10 @@ pub fn router<S: Held>(
 ///
 /// - There is no key form and no `/login`. A viewer the gate does not
 ///   admit is sent on the gate's redirect round trip, and back to the
-///   path they asked for once the callback admits them.
+///   path they asked for once the callback admits them. A session the
+///   gate turns away with [`Admit::SignInAgain`] is ended, its cookie
+///   is cleared, and the page shows the gate's reason and offers
+///   sign-in, which starts the redirect round trip.
 /// - Every answer, and every notice on the live feed, is checked
 ///   again through the gate for the same session before it is sent:
 ///   it must still admit the viewer the request began with, or the
@@ -457,6 +461,15 @@ struct RecoveryCodePage {
 struct ErrorPage {
     status: u16,
     message: String,
+    sign_out: bool,
+    form_token: String,
+}
+
+#[derive(Template)]
+#[template(path = "sign_in_again.html")]
+struct SignInAgainPage {
+    reason: String,
+    sign_in_path: String,
     sign_out: bool,
     form_token: String,
 }
@@ -1520,6 +1533,32 @@ fn error_page(log: &dyn Log, e: RuleError, sign_out: bool, form_token: String) -
             (status, "error").into_response()
         }
     }
+}
+
+pub(crate) fn sign_in_again_page(log: &dyn Log, reason: String, sign_in_path: String) -> Response {
+    let body = SignInAgainPage {
+        reason,
+        sign_in_path,
+        sign_out: false,
+        form_token: String::new(),
+    };
+    let mut response = match body.render() {
+        Ok(html) => (StatusCode::FORBIDDEN, Html(html)).into_response(),
+        Err(render_error) => {
+            log.record(
+                Level::Error,
+                module_path!(),
+                format_args!("could not render sign-in page"),
+                &[Field::display("error", &render_error)],
+            );
+            (StatusCode::FORBIDDEN, body.reason).into_response()
+        }
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 #[cfg(any(test, feature = "testing"))]

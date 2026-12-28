@@ -23,6 +23,18 @@ the section for `X.Y.Z`.
   be left with a new 32 KiB `-shm` file; the committed changes are kept
   (#778).
 
+### For crates that depend on kkt's crates by git
+
+- **`kkt-web`.** `Admit` gains `SignInAgain(String)` (whatever the features, so
+  a `match` on `Admit` needs an arm for it) for a session that may no longer
+  see the pages when signing in again may restore access. On
+  `router_with_redirect` (`multi_org`), a page request answered with
+  `Admit::SignInAgain` (at admission or at the delivery recheck) ends the
+  session, clears the session cookie, shows the gate's reason with `403`, and
+  offers a sign-in link that starts the redirect round trip back to the
+  requested path; `/events` and `HEAD` probes get `401` so an open tab reloads
+  to that notice. `Admit::No` and `Admit::Refused` are unchanged (#781).
+
 ## 2.0.1
 
 ### Fixed
