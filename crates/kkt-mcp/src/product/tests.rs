@@ -64,6 +64,8 @@ struct Grant {
     operates: Vec<SwarmId>,
     permissions: Vec<Permission>,
     scope: Scope,
+    /// Where its operator says it asks from.
+    audit: Audit,
 }
 
 type Change = Box<dyn FnOnce(&mut Grant) + Send>;
@@ -100,6 +102,7 @@ impl Access {
                 operates: vec![main(), other()],
                 permissions: vec![Permission::Read, Permission::Change],
                 scope: Scope::Server,
+                audit: Audit::AdminEndpoint { key_name: None },
             }),
             after: Mutex::new(None),
             asked: Mutex::new(Vec::new()),
@@ -183,7 +186,7 @@ impl Grant {
         );
         Ok(Identified {
             swarm: swarm.clone(),
-            actor: Operator::new(permissions, Audit::AdminEndpoint { key_name: None }),
+            actor: Operator::new(permissions, self.audit.clone()),
         })
     }
 }
@@ -341,6 +344,24 @@ struct Product {
 impl Product {
     async fn new() -> Product {
         Product::with(Vec::new(), |_| Vec::new()).await
+    }
+
+    /// The org's logged changes, newest first, as an operator of the whole
+    /// server reads them (reading the log takes `Change`).
+    async fn change_log(&self) -> Vec<kkt_api_operator::ChangeRecord> {
+        let reader = Operator::new(
+            Permissions::of(
+                &[Permission::Read, Permission::Change],
+                Scope::Server,
+                UserId::new("user_reader"),
+                Some(main()),
+            ),
+            Audit::WebPage,
+        );
+        kkt_api_operator::ChangeLog::changes(&self.rules, &reader, Scope::Org, 100, None)
+            .await
+            .expect("the log")
+            .items
     }
 
     /// The product with `agents`' tools on `/mcp`, and on `/mcp-admin`
@@ -1861,4 +1882,65 @@ async fn whoami_says_whose_announcements_it_gives() {
         .as_str()
         .expect("text");
     assert!(said.contains("your org's and your avatar's owner's"));
+}
+
+/// The grant of a product's operator at the admin endpoint, as a product
+/// gives it: its audit names the same user as its permissions.
+fn product_admin(grant: &mut Grant) {
+    grant.audit = Audit::ProductAdmin {
+        user: grant.user.clone(),
+    };
+}
+
+#[tokio::test]
+async fn a_product_admin_is_the_author_of_the_lanes_it_saves_and_retires() {
+    let product = Product::new().await;
+    product.access.change(product_admin);
+    let lane = json!({
+        "swarm": "sw_main", "lane": "tester", "description": "Tests.", "text": "Break it.",
+        "format": "json",
+    });
+    product.admin("set_lane", lane.clone()).await.text();
+    let got: Value =
+        serde_json::from_str(&product.admin("get_lane", lane.clone()).await.text()).expect("json");
+    assert_eq!(got["saved_by_admin"], "user_main", "{got}");
+    product.admin("retire_lane", lane.clone()).await.text();
+    let got: Value =
+        serde_json::from_str(&product.admin("get_lane", lane).await.text()).expect("json");
+    assert_eq!(got["retired_by_admin"], "user_main", "{got}");
+}
+
+#[tokio::test]
+async fn a_product_admin_refused_a_change_gets_the_rules_words() {
+    let product = Product::new().await;
+    product.access.change(|grant| {
+        product_admin(grant);
+        grant.permissions = vec![Permission::Read];
+    });
+    let lane = json!({
+        "swarm": "sw_main", "lane": "tester", "description": "Tests.", "text": "Break it.",
+    });
+    let text = product
+        .admin("set_lane", lane)
+        .await
+        .refused("unauthenticated");
+    assert!(!text.contains("kkt key create"), "{text}");
+    assert!(!text.contains("admin key"), "{text}");
+}
+
+#[tokio::test]
+async fn a_product_admins_changes_are_logged_with_its_user_at_the_admin_endpoint() {
+    let product = Product::new().await;
+    product.access.change(product_admin);
+    let lane = json!({
+        "swarm": "sw_main", "lane": "tester", "description": "Tests.", "text": "Break it.",
+    });
+    product.admin("set_lane", lane).await.text();
+    let log = product.change_log().await;
+    let saved = log
+        .iter()
+        .find(|record| record.subject == "tester")
+        .expect("the lane's save is logged");
+    assert_eq!(saved.surface, "mcp-admin");
+    assert_eq!(saved.user, Some(UserId::new("user_main")));
 }

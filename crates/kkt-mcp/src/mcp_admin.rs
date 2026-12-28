@@ -1177,6 +1177,19 @@ mod tests {
         assert_eq!(word(&Audit::WebPage, named.clone()), named);
     }
 
+    /// A product's operator refused a change keeps the rules' words: it has
+    /// no admin key to name.
+    #[cfg(feature = "multi_org")]
+    #[test]
+    fn a_product_admin_refused_a_change_keeps_the_rules_words() {
+        let refused = RuleError::new(kkt_api_agent::Code::Unauthenticated, "plain")
+            .because(Refusal::LacksPermission(Permission::Change));
+        let audit = Audit::ProductAdmin {
+            user: kkt_api_agent::UserId::new("user_ada"),
+        };
+        assert_eq!(word(&audit, refused.clone()), refused);
+    }
+
     fn key(key_name: Option<AdminName>) -> Audit {
         Audit::AdminEndpoint {
             key_name: key_name.map(|n| n.to_string()),

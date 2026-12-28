@@ -12,6 +12,15 @@ the section for `X.Y.Z`.
 
 ## 2.0.2
 
+### Added
+
+- **A product's operators at `/mcp-admin` can carry an audit form of their
+  own.** With `multi_org` on, `Audit::ProductAdmin { user }` names the user
+  the operator acts as: a refused change keeps the rules' own words, with
+  no admin-key advice, and the user's ID is recorded as the author of the
+  lane versions it saves and retires (`saved_by_admin`, `retired_by_admin`).
+  `Audit::AdminEndpoint` is unchanged, and key mode is as before (#780).
+
 ### Fixed
 
 - **The upgrade docs say to stop older kkt programs first, and when a
@@ -23,12 +32,23 @@ the section for `X.Y.Z`.
   be left with a new 32 KiB `-shm` file; the committed changes are kept
   (#778).
 
+- **A refused upgrade no longer removes a guard file another start made.**
+  A start that found no `.guard` file and then refused its upgrade could
+  remove a guard file another kkt start had made in the moment between.
+  A start now makes the guard file only if none is there, in one step, so
+  it knows whether the file is its own, and removes only its own (#777).
+
 ### For crates that depend on kkt's crates by git
 
 - **`kkt-api-admin` (`multi_org`).** `UsersRead::user_org` looks up a user
   ID's org and returns `None` if the user does not exist. `Users::create_user`
   documents its existing `invalid_argument` refusal for a duplicate user
   ID (#779).
+
+- **`kkt-records` (`multi_org`).** `Audit` has a new form,
+  `ProductAdmin { user }`, when `multi_org` is on (kkt-api-admin's
+  `multi_org` turns on kkt-records'). Code that turns it on and matches on
+  every form of `Audit` must add an arm for it (#780).
 
 - **`kkt-web`.** `Admit` gains `SignInAgain(String)` (whatever the features, so
   a `match` on `Admit` needs an arm for it) for a session that may no longer
