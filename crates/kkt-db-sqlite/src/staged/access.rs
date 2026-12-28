@@ -54,19 +54,6 @@ pub(super) fn only_the_owner(file: &File) -> Result<(), AccessError> {
     }
 }
 
-/// Whether `file` has an access list.
-pub(super) fn has_list(file: &File) -> Result<bool, AccessError> {
-    Ok(system::Lists
-        .read(file)
-        .map_err(AccessError::ReadList)?
-        .is_some())
-}
-
-/// Gives `to`, a file this process made, the access list of `from`.
-pub(super) fn give_list(from: &File, to: &File) -> Result<(), AccessError> {
-    system::Lists.copy(from, to).map_err(AccessError::SetList)
-}
-
 /// Gives `path`, a file or folder this process made, an access list that
 /// lets its owner delete it and says nothing else, in place of any it had.
 /// On macOS an entry on the file itself decides before any of its folder's,

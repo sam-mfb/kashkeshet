@@ -15,8 +15,8 @@ use super::MAIN_SWARM;
 use super::schema::{OPERATOR, run};
 use kkt_db::{
     CheckedMigration, CheckedStep, Column, Condition, Connection, Constraint, Count, DbError,
-    Field, Index, Insert, Operand, Pair, ReadOnly, Row, Select, Sort, Step, Table, Value, col,
-    through,
+    Field, Index, Insert, Operand, Pair, ReadOnly, Related, Row, Select, Sort, Step, Table, Value,
+    col, through,
 };
 use std::collections::HashMap;
 
@@ -731,63 +731,116 @@ enum Was {
     Always(&'static str),
 }
 
-/// Compares every row of `old` with its row in `new`, found by `order`:
-/// the old row's operands and the new row's. The columns in `same` must be
-/// equal, and each of `rest` as it says. New references are followed, so
-/// each must lead to the row the old one named.
+/// Compares every row of a replacement, with both sides paged by key.
 fn check(
     read: &ReadOnly,
-    (old, new): (&'static str, &'static str),
-    order: &[(Operand, Operand)],
+    (old, new): (Select, Select),
     same: &[&'static str],
     rest: &[(Was, Operand)],
 ) -> Result<(), DbError> {
+    check_counts(read, old.table, new.table)?;
+    check_pages(read, (old, new), same, rest)
+}
+
+fn check_counts(read: &ReadOnly, old: &'static str, new: &'static str) -> Result<i64, DbError> {
     let total = |table| {
         read.count(&Count {
             table,
             filter: Condition::True,
         })
     };
-    require(total(old)? == total(new)?, new, "rows are missing or added")?;
+    let count = total(new)?;
+    require(total(old)? == count, new, "rows are missing or added")?;
+    Ok(count)
+}
 
-    let (old_order, new_order): (Vec<_>, Vec<_>) = order.iter().cloned().unzip();
-    let mut old_fields: Vec<Operand> = same.iter().map(|name| col(name)).collect();
-    let mut new_fields = old_fields.clone();
+/// A page that seeks to the next key within the query's fixed prefix.
+fn by_key(table: &'static str, key: &'static str) -> Select {
+    Select::columns(table, &[key])
+        .order(Sort::asc(col(key)))
+        .limit(PAGE as u64)
+}
+
+fn by_name_in_main_org(table: &'static str) -> Select {
+    by_key(table, "name").filter(Condition::Eq(col("org"), MAIN_ORG.into()))
+}
+
+/// Compares matching keys, the columns in `same`, and each of `rest` as
+/// it says. References are followed only for the rows on the page.
+fn check_pages(
+    read: &ReadOnly,
+    (mut old, mut new): (Select, Select),
+    same: &[&'static str],
+    rest: &[(Was, Operand)],
+) -> Result<(), DbError> {
+    let key = old.fields[0].clone();
+    let mut fields: Vec<_> = same.iter().map(|name| col(name)).collect();
+    old.fields.extend(fields.iter().cloned().map(Field::Value));
     for (was, operand) in rest {
-        new_fields.push(operand.clone());
-        old_fields.push(match was {
-            Was::Old(operand) => operand.clone(),
-            Was::Author(column) => col(column),
+        fields.push(operand.clone());
+        old.fields.push(match was {
+            Was::Old(operand) => Field::Value(operand.clone()),
+            Was::Author(column) => Field::Value(col(column)),
             // Read and not used: the value is known.
-            Was::Always(_) => old_order[0].clone(),
+            Was::Always(_) => key.clone(),
         });
     }
+    new.fields.extend(fields.iter().cloned().map(Field::Value));
 
-    let k = order.len();
-    let (mut old_after, mut new_after) = (None, None);
     loop {
-        let olds = read.select(&page(old, &old_order, &old_fields, old_after))?;
-        let news = read.select(&page(new, &new_order, &new_fields, new_after))?;
-        require(olds.len() == news.len(), new, "rows are missing or added")?;
+        let olds = read.select(&old)?;
+        let news = read.select(&new)?;
+        require(
+            olds.len() == news.len(),
+            new.table,
+            "rows are missing or added",
+        )?;
         for (was, is) in olds.iter().zip(&news) {
             let (was, is) = (was.values(), is.values());
-            require(was[..k] == is[..k], new, "a row is missing or added")?;
-            for (i, (was, is)) in was[k..].iter().zip(&is[k..]).enumerate() {
+            require(was[0] == is[0], new.table, "a row is missing or added")?;
+            for (i, (was, is)) in was[1..].iter().zip(&is[1..]).enumerate() {
                 let rule = i.checked_sub(same.len()).map(|i| &rest[i].0);
                 let equal = match rule {
                     Some(Was::Always(value)) => *is == Value::from(*value),
                     Some(Was::Author(_)) if *was == Value::from(OPERATOR) => is.is_null(),
                     _ => was == is,
                 };
-                require(equal, new, &format!("{:?} was not kept", new_fields[i]))?;
+                if !equal {
+                    return Err(failed(new.table, &format!("{:?} was not kept", fields[i])));
+                }
             }
         }
-        old_after = next_page(&olds, k);
-        new_after = next_page(&news, k);
-        if old_after.is_none() {
+        old.after = next_page(&olds, 1);
+        new.after = next_page(&news, 1);
+        if old.after.is_none() {
             return Ok(());
         }
     }
+}
+
+/// The child keys start with the parent's old name or new ID. Fix that
+/// prefix and page by the remaining key so neither side sorts a join.
+/// The parent's own check verifies that its names were kept in the main org.
+fn check_children(
+    read: &ReadOnly,
+    (old, new): (&'static str, &'static str),
+    (parents, old_parent, new_parent): (&'static str, &'static str, &'static str),
+    key: &'static str,
+    same: &[&'static str],
+) -> Result<(), DbError> {
+    if check_counts(read, old, new)? == 0 {
+        return Ok(());
+    }
+    // Every new child has a parent. Once each new child matches an old
+    // one, equal total counts also rule out old children left behind.
+    let parents = Select::columns(parents, &["name", "id"])
+        .filter(Condition::exists(Related::new(new, new_parent, "id")));
+    for row in read.select(&parents)? {
+        let old = by_key(old, key).filter(Condition::Eq(col(old_parent), row.values()[0].clone()));
+        let new = by_key(new, key).filter(Condition::Eq(col(new_parent), row.values()[1].clone()));
+        check_pages(read, (old, new), same, &[])?;
+    }
+    Ok(())
 }
 
 /// Checks that `table`'s IDs are 1, 2 and so on, and gives the next.
@@ -859,31 +912,26 @@ fn check_lanes(read: &ReadOnly) -> Result<(), DbError> {
     check_orgs(read)?;
     check(
         read,
-        ("lanes", "lanes_v2"),
-        &[(col("name"), col("name"))],
+        (by_key("lanes", "name"), by_name_in_main_org("lanes_v2")),
         LANE,
         &[(Was::Always(MAIN_ORG), col("org"))],
     )
 }
 
 fn check_lane_versions(read: &ReadOnly) -> Result<(), DbError> {
-    check(
+    check_children(
         read,
         ("lane_versions", "lane_versions_v2"),
-        &[
-            (col("lane"), through("lane_id", "name")),
-            (col("version"), col("version")),
-        ],
+        ("lanes_v2", "lane", "lane_id"),
+        "version",
         LANE_VERSION,
-        &[],
     )
 }
 
 fn check_agents(read: &ReadOnly) -> Result<(), DbError> {
     check(
         read,
-        ("agents", "agents_v2"),
-        &[(col("name"), col("name"))],
+        (by_key("agents", "name"), by_name_in_main_org("agents_v2")),
         AGENT,
         &[
             (Was::Old(col("lane")), through("lane_id", "name")),
@@ -899,8 +947,7 @@ fn check_agents(read: &ReadOnly) -> Result<(), DbError> {
 fn check_channels(read: &ReadOnly) -> Result<(), DbError> {
     check(
         read,
-        ("channels", "channels_v2"),
-        &[(col("id"), col("id"))],
+        (by_key("channels", "id"), by_key("channels_v2", "id")),
         CHANNEL,
         &[
             (Was::Author("created_by"), through("created_by", "name")),
@@ -918,8 +965,10 @@ fn check_channels(read: &ReadOnly) -> Result<(), DbError> {
 fn check_memberships(read: &ReadOnly) -> Result<(), DbError> {
     check(
         read,
-        ("memberships", "memberships_v2"),
-        &[(col("seq"), col("seq"))],
+        (
+            by_key("memberships", "seq"),
+            by_key("memberships_v2", "seq"),
+        ),
         MEMBERSHIP,
         &[(Was::Old(col("agent")), through("agent_id", "name"))],
     )
@@ -928,8 +977,7 @@ fn check_memberships(read: &ReadOnly) -> Result<(), DbError> {
 fn check_messages(read: &ReadOnly) -> Result<(), DbError> {
     check(
         read,
-        ("messages", "messages_v2"),
-        &[(col("id"), col("id"))],
+        (by_key("messages", "id"), by_key("messages_v2", "id")),
         MESSAGE,
         &[
             (Was::Author("agent"), through("agent_id", "name")),
@@ -965,15 +1013,12 @@ fn check_messages(read: &ReadOnly) -> Result<(), DbError> {
 }
 
 fn check_memory(read: &ReadOnly) -> Result<(), DbError> {
-    check(
+    check_children(
         read,
         ("memory_entries", "memory_entries_v2"),
-        &[
-            (col("agent"), through("agent_id", "name")),
-            (col("name"), col("name")),
-        ],
+        ("agents_v2", "agent", "agent_id"),
+        "name",
         MEMORY,
-        &[],
     )
 }
 

@@ -17,8 +17,9 @@ use kkt_log::Log;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, DiscoverResult, InitializeRequestParams,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CompleteRequestParams, CompleteResult, DiscoverResult,
+    InitializeRequestParams, InitializeResult, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ServerConfig, Tool,
 };
 use rmcp::{RoleServer, ServerHandler, service::RequestContext};
 use serde_json::{Map, Value};
@@ -277,6 +278,46 @@ impl ServerHandler for AgentsForProduct {
         let reply = self.server.discover(context.clone()).await?;
         self.check.before_reply(&context).await?;
         Ok(reply)
+    }
+
+    async fn ping(&self, context: RequestContext<RoleServer>) -> Result<(), rmcp::ErrorData> {
+        self.check.before_reply(&context).await
+    }
+
+    async fn complete(
+        &self,
+        _request: CompleteRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, rmcp::ErrorData> {
+        self.check.before_reply(&context).await?;
+        Ok(CompleteResult::default())
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, rmcp::ErrorData> {
+        self.check.before_reply(&context).await?;
+        Ok(ListPromptsResult::default())
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, rmcp::ErrorData> {
+        self.check.before_reply(&context).await?;
+        Ok(ListResourcesResult::default())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, rmcp::ErrorData> {
+        self.check.before_reply(&context).await?;
+        Ok(ListResourceTemplatesResult::default())
     }
 
     fn get_info(&self) -> ServerConfig {

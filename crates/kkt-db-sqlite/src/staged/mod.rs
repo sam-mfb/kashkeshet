@@ -5,7 +5,10 @@
 //!
 //! 1. Take the guard exclusive ([`crate::guard`]), and clear away an upgrade
 //!    left unfinished. Then refuse, before anything is made, a database
-//!    that the upgraded copy could not take the place of ([`check`]).
+//!    that the upgraded copy could not take the place of ([`check`]): one
+//!    another program has open, as SQLite's locks show, one with more than
+//!    one name, one mounted on its own, one of another user's, or one whose
+//!    owner, mode or access list a new file in its folder cannot be given.
 //! 2. Make the main file the whole database. If a log beside it holds
 //!    anything, SQLite opens the original, as any program would: it undoes
 //!    an unfinished transaction, writes the log into the main file and
@@ -15,7 +18,10 @@
 //!    locks were taken.
 //! 3. Copy the main file, byte for byte, into `<db>.staging/`. Only its
 //!    owner can use the copy until step 5.
-//! 4. Upgrade the copy, in rollback journal (DELETE) mode.
+//! 4. Upgrade the copy, in rollback journal (DELETE) mode. Then write it
+//!    again, compacted, to a new file beside it (`VACUUM INTO`), which takes
+//!    its place: an upgrade leaves the space of the tables it replaced
+//!    free, and this gives it back.
 //! 5. Give the copy the original's access ([`access`]), now that nothing
 //!    writes to it again: a write can take some of it away. Then sync the
 //!    copy and take SQLite's locks on it. They follow the file
@@ -43,6 +49,7 @@
 //! locks on it.
 
 mod access;
+mod rename;
 #[cfg(test)]
 mod tests;
 
@@ -60,6 +67,8 @@ use std::time::Duration;
 
 /// The copy's name in the staging folder.
 const COPY: &str = "main.db";
+/// The compacted copy's name, until it takes the copy's place.
+const COMPACT: &str = "compact.db";
 /// What [`check`] makes in the staging folder: a file given the database's
 /// access list, and another renamed over it.
 const CHECK: &str = "replace-check";
@@ -90,6 +99,8 @@ pub enum UpgradeStep {
     Check,
     Copy,
     Upgrade,
+    /// Writing the upgraded copy again without its free space.
+    Compact,
     Sync,
     Publish,
 }
@@ -100,6 +111,7 @@ impl std::fmt::Display for UpgradeStep {
             UpgradeStep::Check => "checking that the upgraded file could replace the database",
             UpgradeStep::Copy => "copying the database",
             UpgradeStep::Upgrade => "upgrading the copy",
+            UpgradeStep::Compact => "compacting the upgraded copy",
             UpgradeStep::Sync => "saving the upgraded copy to disk",
             UpgradeStep::Publish => "putting the upgraded copy in place",
         })
@@ -139,6 +151,31 @@ pub enum StepError {
         .0.display()
     )]
     Fixed(PathBuf),
+    /// The database has more than one name, and the others would keep the
+    /// old file.
+    #[error(
+        "{} has {links} names (hard links), and an upgrade gives only this one the new database, so the others would keep the old one; remove the other names (find / -xdev -samefile {} lists them), then upgrade",
+        path.display(), path.display()
+    )]
+    Linked { path: PathBuf, links: u64 },
+    /// The database is mounted on its own, so no file can be renamed over
+    /// it.
+    #[error(
+        "{} is mounted on its own (such as a single file mounted into a container), and an upgrade must put a new file in its place, which a mount does not allow; mount the folder that holds it instead, then upgrade",
+        .0.display()
+    )]
+    Mounted(PathBuf),
+    /// The database belongs to another user, whom the upgraded file could
+    /// not be given.
+    #[error(
+        "{} belongs to user {owner}, and kkt runs as user {user}, so the upgraded file could not be given its owner; run kkt as the database's owner, or give the database to kkt's user, then upgrade",
+        path.display()
+    )]
+    OtherOwner {
+        path: PathBuf,
+        owner: u32,
+        user: u32,
+    },
     /// The database's permissions or access list, or its folder's, do not
     /// let this process replace it.
     #[error(transparent)]
@@ -386,7 +423,7 @@ pub enum UpgradeError {
     GuardHeld,
     /// Another process holds SQLite's locks on this file.
     #[error(
-        "another program has the database open (it holds a lock on {}); stop it first; the database was not changed",
+        "another program has the database open (it holds a lock on {}); stop every program that uses the database, such as another kkt, the sqlite3 command or a backup tool, then start kkt again; the database was not changed",
         .0.display()
     )]
     InUse(PathBuf),
@@ -405,6 +442,15 @@ pub enum UpgradeError {
         "an earlier upgrade was interrupted, and finishing it failed: {0}; each start tries this first, and stops until it succeeds"
     )]
     Unfinished(#[source] StepError),
+    /// The check refused the upgrade, and the guard file this upgrade made
+    /// could not be removed after it.
+    #[error(
+        "{refusal}; the guard file the upgrade made beside the database could not be removed: {left}"
+    )]
+    RefusedGuardLeft {
+        refusal: Box<UpgradeError>,
+        left: StepError,
+    },
     /// The original holds what it held.
     #[error("the upgrade failed while {step}: {source}; the database was not changed")]
     NotChanged {
@@ -449,7 +495,8 @@ impl UpgradeError {
             | UpgradeError::NoFileLocks(_)
             | UpgradeError::NotStarted(_)
             | UpgradeError::NotChanged { .. }
-            | UpgradeError::NotCleared { .. } => true,
+            | UpgradeError::NotCleared { .. }
+            | UpgradeError::RefusedGuardLeft { .. } => true,
             UpgradeError::Unfinished(_)
             | UpgradeError::Upgraded(_)
             | UpgradeError::UpgradedWithout { .. } => false,
@@ -477,6 +524,8 @@ pub(crate) enum Point {
     Settled,
     Copied,
     Upgraded,
+    /// The compacted copy has taken the upgraded copy's place.
+    Compacted,
     Synced,
     /// The copy has the original's name; the folder is not synced.
     Renamed,
@@ -617,7 +666,13 @@ fn own_names() -> impl Iterator<Item = String> {
         .chain(SIDECARS)
         .chain([crate::guard::GUARD])
         .map(|suffix| format!("{COPY}{suffix}"));
-    copies.chain([MARK_FILE, CHECK, CHECK_OVER].map(str::to_owned))
+    let compacted = [""]
+        .into_iter()
+        .chain(SIDECARS)
+        .map(|suffix| format!("{COMPACT}{suffix}"));
+    copies
+        .chain(compacted)
+        .chain([MARK_FILE, CHECK, CHECK_OVER].map(str::to_owned))
 }
 
 /// Whether `entry`, in the staging folder, is a file of a name kkt makes
@@ -747,7 +802,13 @@ fn check_at(
             return Err(refused(StepError::Fixed(path.to_path_buf())));
         }
     }
-    let original = File::open(db).map_err(|e| refused(StepError::file("open", db, e)))?;
+    let look = |path: &Path| {
+        std::fs::metadata(path).map_err(|e| refused(StepError::file("look at", path, e)))
+    };
+    rename::check(db, &look(db)?, &look(folder(db))?).map_err(refused)?;
+    // Open for writing, to take SQLite's locks, as the upgrade does. They
+    // last until the check returns.
+    let original = lock_original(db)?;
     let mut made = Made::Nothing;
     let tried = try_replacing(db, &original, &mut made, at);
     // Something already at the name is not this check's to remove.
@@ -817,16 +878,12 @@ fn try_replacing(
     secure_folder(&staging)?;
     mark_folder(&staging)?;
     let (target, over) = (staging.join(CHECK), staging.join(CHECK_OVER));
+    // Given the original's owner, mode and access list, as the copy is.
     let listed = new_private_file(&target)?;
-    if access::has_list(original).map_err(|source| StepError::Access {
+    access::keep(original, &listed).map_err(|source| StepError::Access {
         path: db.to_path_buf(),
         source,
-    })? {
-        access::give_list(original, &listed).map_err(|source| StepError::Access {
-            path: db.to_path_buf(),
-            source,
-        })?;
-    }
+    })?;
     drop(listed);
     drop(new_private_file(&over)?);
     std::fs::rename(&over, &target).map_err(refused("rename", over.clone()))
@@ -952,7 +1009,15 @@ pub(crate) struct Locked {
     db: PathBuf,
     /// Whether [`check`] has passed.
     checked: AtomicBool,
-    _guard: Guard,
+    guard: Guard,
+}
+
+impl Locked {
+    /// Lets the database go after a refused check, removing the guard file
+    /// if this lock made it.
+    pub(crate) fn refused(self) -> Result<(), StepError> {
+        self.guard.remove_made()
+    }
 }
 
 /// Step 1.
@@ -975,7 +1040,7 @@ pub(crate) fn lock(path: &Path, locking: Locking) -> Result<Locked, UpgradeError
     Ok(Locked {
         db,
         checked: AtomicBool::new(false),
-        _guard: guard,
+        guard,
     })
 }
 
@@ -1068,6 +1133,10 @@ fn stage(
         .and_then(|()| at(Point::Upgraded))
         .map_err(during(UpgradeStep::Upgrade))?;
 
+    compact(&copy)
+        .and_then(|()| at(Point::Compacted))
+        .map_err(during(UpgradeStep::Compact))?;
+
     finish(db, original, &copy)
         .and_then(|finished| at(Point::Synced).map(|()| finished))
         .map_err(during(UpgradeStep::Sync))
@@ -1158,6 +1227,39 @@ fn only_the_owner(file: &File, path: &Path) -> Result<(), StepError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Writes `copy` again, with no free pages, to a new file beside it, and
+/// renames that over it. SQLite writes the new file whole, in the copy's
+/// journal mode, with no log beside it; step 5 syncs it.
+fn compact(copy: &Path) -> Result<(), StepError> {
+    use rusqlite::types::{ToSqlOutput, ValueRef};
+    let compacted = copy.with_file_name(COMPACT);
+    // SQLite takes the name as text of any bytes, as a path is on Unix.
+    let name = path_bytes(&compacted);
+    let conn = Connection::open_with_flags(
+        copy,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sqlite_failed)?;
+    conn.execute(
+        "VACUUM INTO ?1",
+        [ToSqlOutput::Borrowed(ValueRef::Text(&name))],
+    )
+    .map_err(sqlite_failed)?;
+    conn.close().map_err(|(_, e)| sqlite_failed(e))?;
+    std::fs::rename(&compacted, copy).map_err(|e| StepError::file("replace", copy, e))
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
 }
 
 fn use_rollback_journal(copy: &Path) -> Result<(), StepError> {

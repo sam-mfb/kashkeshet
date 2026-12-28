@@ -13,6 +13,7 @@ use kkt_db::{
 use kkt_db_sqlite::{Options, SqlitePlace};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Every value of every row of `table`, by primary key.
 async fn rows(db: &dyn Backend, table: Table) -> Vec<Vec<Value>> {
@@ -314,6 +315,65 @@ async fn a_v1_1_0_database_moves_to_the_main_org_with_every_row() {
         let db = place.open_plans(&[kkt_rules::plan()]).expect("version 3");
         holds(&*db, was, V1_1_0).await;
     }
+}
+
+/// The steps SQLite takes to check the copied memory entries, measured
+/// against the same migration with only that check omitted.
+async fn memory_check_steps(entries_per_avatar: usize, check_memory: bool) -> u64 {
+    let place = kkt_db_sqlite::MemoryPlace::new().expect("SQLite");
+    let db = place.open(&[kkt_rules::schema()]).expect("version 2");
+    BackendExt::write(&*db, move |c| {
+        // The numeric IDs will be assigned by age, in the reverse order
+        // of handles. Each avatar has its own entries with the same names.
+        for (name, date, token) in [("zoe", "2026-01-01", 1u8), ("amy", "2026-01-02", 2u8)] {
+            c.insert(
+                &Insert::new("agents")
+                    .value("name", name)
+                    .value("token_hash", vec![token])
+                    .value("created_at", date),
+            )?;
+            for number in 0..entries_per_avatar {
+                c.insert(
+                    &Insert::new("memory_entries")
+                        .value("agent", name)
+                        .value("name", format!("entry-{number:05}"))
+                        .value("text", name)
+                        .value("saved_at", date),
+                )?;
+            }
+        }
+        Ok::<_, DbError>(())
+    })
+    .await
+    .expect("avatars and memory entries");
+    drop(db);
+
+    let mut plan = kkt_rules::plan();
+    if !check_memory {
+        let Migration::Checked(migration) = &mut plan.migrations[2] else {
+            panic!("version 3 is a checked migration");
+        };
+        migration
+            .pairs
+            .iter_mut()
+            .find(|pair| pair.old == "memory_entries")
+            .expect("the memory replacement")
+            .check = |_| Ok(());
+    }
+    let steps = place.count_steps().expect("a step counter");
+    place.open_plans(&[plan]).expect("upgrade to version 3");
+    steps.load(Ordering::Relaxed)
+}
+
+#[tokio::test]
+async fn the_memory_migration_check_cost_grows_with_the_number_of_entries() {
+    let small = memory_check_steps(2_000, true).await - memory_check_steps(2_000, false).await;
+    let large = memory_check_steps(8_000, true).await - memory_check_steps(8_000, false).await;
+    eprintln!("memory check took {small} steps for 4,000 entries and {large} for 16,000 entries");
+    assert!(
+        small > 0 && large <= small * 5,
+        "memory check took {small} steps for 4,000 entries and {large} for 16,000 entries"
+    );
 }
 
 /// The database file at `path`, as kkt opens it.

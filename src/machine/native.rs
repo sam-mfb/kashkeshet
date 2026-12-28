@@ -738,7 +738,14 @@ fn write_whole(path: &Path, text: &str) -> Result<(), SetupFileError> {
 /// backup.
 type CopyDatabase = fn(&Path, &Path) -> Result<(), kkt_backup_os::CopyError>;
 static BACKUPS: kkt_backup_os::OsBackups<CopyDatabase> =
-    kkt_backup_os::OsBackups::new(super::database::copy);
+    kkt_backup_os::OsBackups::new(copy_for_backup);
+
+/// The database copied for `kkt backup`, its guard narrowed first: the copy
+/// holds the guard.
+fn copy_for_backup(from: &Path, to: &Path) -> Result<(), kkt_backup_os::CopyError> {
+    super::database::upgrade::keep_guard_private(from, super::database::upgrade::Report::Command);
+    super::database::copy(from, to)
+}
 
 /// Sharing the server over Tailscale; a refusal tells the person to rerun
 /// `kkt setup` once they have fixed what it names.

@@ -134,6 +134,12 @@ impl Locked {
         self.lock.check()
     }
 
+    /// Lets the database go after [`Locked::check`] refused, removing the
+    /// guard file if this lock made it, so that the folder is as it was.
+    pub fn refused(self) -> Result<(), kkt_db_sqlite::StepError> {
+        self.lock.refused()
+    }
+
     /// As [`copy`], to the new file `to`.
     pub fn copy_to(&self, to: &Path) -> Result<(), kkt_backup_os::CopyError> {
         Ok(self.lock.copy_to(to)?)

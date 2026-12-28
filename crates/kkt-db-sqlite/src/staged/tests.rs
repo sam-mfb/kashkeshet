@@ -30,7 +30,12 @@ use std::time::Duration;
 /// The points at which SQLite writes the original's log into it, in order.
 const SETTLE: [Point; 3] = [Point::LogFound, Point::Settling, Point::Settled];
 /// The points after those and before the copy takes the original's place.
-const STAGE: [Point; 3] = [Point::Copied, Point::Upgraded, Point::Synced];
+const STAGE: [Point; 4] = [
+    Point::Copied,
+    Point::Upgraded,
+    Point::Compacted,
+    Point::Synced,
+];
 /// The points after the copy took the original's place.
 const PUBLISH: [Point; 2] = [Point::Renamed, Point::Published];
 
@@ -107,11 +112,12 @@ fn a_transaction_left_by_a_killed_program_is_undone_before_the_copy() {
 
 #[test]
 fn a_failure_before_the_copy_takes_its_place_leaves_the_original() {
-    for (point, step) in
-        STAGE
-            .into_iter()
-            .zip([UpgradeStep::Copy, UpgradeStep::Upgrade, UpgradeStep::Sync])
-    {
+    for (point, step) in STAGE.into_iter().zip([
+        UpgradeStep::Copy,
+        UpgradeStep::Upgrade,
+        UpgradeStep::Compact,
+        UpgradeStep::Sync,
+    ]) {
         let db = Database::new(&format!("fail-{point:?}"));
 
         let err = upgrade_failing_at(&db.path, point);
@@ -1140,6 +1146,28 @@ fn any_number_of_opens_share_the_guard() {
     copy_database(&db.path, &copy, Duration::ZERO).expect("a backup");
 }
 
+/// The guard file holds nothing, and its mode gives its owner alone any
+/// permission bits.
+/// One already there keeps its mode.
+#[test]
+fn a_new_guard_file_is_its_owners_alone() {
+    let db = Database::new("guard-mode");
+    let mode = || {
+        std::fs::metadata(guard_path(&db.path))
+            .expect("the guard")
+            .mode()
+            & 0o777
+    };
+    drop(db.place().open(&sets()).expect("open"));
+    assert_eq!(mode(), 0o600);
+
+    std::fs::set_permissions(guard_path(&db.path), std::fs::Permissions::from_mode(0o644))
+        .expect("set mode");
+    drop(db.place().open(&sets()).expect("open again"));
+    upgrade(&db.path).expect("upgrade");
+    assert_eq!(mode(), 0o644);
+}
+
 /// A read makes no guard file: not beside a backup, nor beside a database
 /// no open of this version has written, nor where there is no database.
 #[test]
@@ -1846,4 +1874,233 @@ fn copies_of_an_unchanged_database_are_identical() {
 #[ignore = "run only as a child process of these tests"]
 fn child() {
     fixtures::run_child();
+}
+
+/// The names in the database's folder, to show that a refused check made
+/// nothing there.
+fn names_beside(db: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(db.parent().expect("a folder"))
+        .expect("list the folder")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The reads a program makes under the lock before its check, the check,
+/// and letting the lock go after a refusal: what `kkt serve` does.
+fn refused_check(db: &Database) -> UpgradeError {
+    let lock = db.place().lock_for_upgrade().expect("lock");
+    lock.pending_plans(&plans_now()).expect("pending");
+    lock.adoption().expect("adoption");
+    let err = lock.check().expect_err("refused");
+    lock.refused().expect("let go");
+    err
+}
+
+/// The check before an upgrade refuses a database another program has open,
+/// before the caller backs it up, and leaves the folder as it was: no
+/// guard file, and no file of SQLite's that was not there.
+#[test]
+fn the_check_refuses_a_database_another_program_has_open() {
+    for holding in ["idle", "reading", "read-only", "like-1.1.0"] {
+        let db = Database::new(&format!("check-held-{holding}"));
+        let holder = db.held_by(holding);
+        let (before, names) = (db.bytes(), names_beside(&db.path));
+        assert!(!guard_path(&db.path).exists(), "{holding}: {names:?}");
+
+        let err = refused_check(&db);
+
+        assert!(matches!(err, UpgradeError::InUse(_)), "{holding}: {err}");
+        assert!(err.unchanged(), "{holding}");
+        let said = err.to_string();
+        assert!(
+            said.contains("stop every program that uses the database"),
+            "{said}"
+        );
+        assert!(db.bytes() == before, "{holding}: the original changed");
+        assert_eq!(names_beside(&db.path), names, "{holding}");
+        drop(holder);
+        let lock = db.place().lock_for_upgrade().expect("lock");
+        lock.check().expect("checked once it has gone");
+    }
+}
+
+/// A hard link would keep the old file after the rename: the check refuses
+/// it and leaves the folder as it was, a guard file there before included,
+/// and the upgrade goes ahead once it has gone.
+#[test]
+fn the_check_refuses_a_database_with_another_name() {
+    let db = Database::new("check-linked");
+    db.close_cleanly();
+    let other = db.path.with_file_name("other-name.db");
+    std::fs::hard_link(&db.path, &other).expect("a hard link");
+    // The fixture's own open made one; this case starts with none.
+    std::fs::remove_file(guard_path(&db.path)).expect("no guard file");
+    let (before, names) = (db.bytes(), names_beside(&db.path));
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.ends_with(".guard") || n.ends_with("-wal") || n.ends_with("-shm")),
+        "{names:?}"
+    );
+
+    let err = refused_check(&db);
+
+    assert!(
+        matches!(
+            &err,
+            UpgradeError::NotChanged {
+                step: UpgradeStep::Check,
+                source: StepError::Linked { links: 2, .. },
+            }
+        ),
+        "{err}"
+    );
+    assert!(err.unchanged());
+    assert!(db.bytes() == before, "the original changed");
+    assert_eq!(names_beside(&db.path), names);
+    let (one, two) = (
+        std::fs::metadata(&db.path).expect("the database"),
+        std::fs::metadata(&other).expect("the other name"),
+    );
+    assert_eq!(one.ino(), two.ino(), "still one file");
+
+    // A guard file that was there stays.
+    std::fs::write(guard_path(&db.path), "").expect("a guard file");
+    let names = names_beside(&db.path);
+    let lock = db.place().lock_for_upgrade().expect("lock");
+    // The upgrade itself checks too.
+    assert!(matches!(
+        lock.upgrade(|_| Ok(())),
+        Err(UpgradeError::NotChanged {
+            source: StepError::Linked { .. },
+            ..
+        })
+    ));
+    lock.refused().expect("let go");
+    assert_eq!(names_beside(&db.path), names);
+
+    std::fs::remove_file(&other).expect("remove the other name");
+    let lock = db.place().lock_for_upgrade().expect("lock");
+    lock.check().expect("checked once it has one name");
+}
+
+/// Where the check stops: a connection that holds none of SQLite's locks is
+/// not seen. One to a database in a rollback journal mode holds none while
+/// idle, and one that has not read the database yet holds none in any
+/// mode. kkt keeps its databases in WAL mode, where an idle connection
+/// that has read the database is seen
+/// (`the_check_refuses_a_database_another_program_has_open`); one reading
+/// in a rollback journal mode is seen too.
+#[test]
+fn the_check_sees_only_connections_that_hold_a_lock() {
+    for (mode, holding, seen) in [
+        ("DELETE", "idle", false),
+        ("DELETE", "unused", false),
+        ("WAL", "unused", false),
+        ("DELETE", "reading", true),
+    ] {
+        let case = format!("{mode}-{holding}");
+        let db = Database::new(&format!("check-sees-{case}"));
+        if mode == "DELETE" {
+            in_delete_mode(&db);
+        }
+        let holder = db.held_by(holding);
+        let lock = db.place().lock_for_upgrade().expect("lock");
+
+        let checked = lock.check();
+
+        assert_eq!(checked.is_err(), seen, "{case}: {checked:?}");
+        if seen {
+            assert!(matches!(checked, Err(UpgradeError::InUse(_))), "{case}");
+        }
+        drop(lock);
+        drop(holder);
+    }
+}
+
+/// `upgrade_staged` lets the lock go as `kkt serve` does after a refused
+/// check: the folder is as it was, with no guard file it did not find.
+#[test]
+fn a_refused_upgrade_staged_leaves_the_folder_as_it_was() {
+    let db = Database::new("staged-refused");
+    db.close_cleanly();
+    let other = db.path.with_file_name("other-name.db");
+    std::fs::hard_link(&db.path, &other).expect("a hard link");
+    // The fixture's own open made one; this case starts with none.
+    std::fs::remove_file(guard_path(&db.path)).expect("no guard file");
+    let names = names_beside(&db.path);
+
+    let err = db.place().upgrade_staged(|_| Ok(())).expect_err("refused");
+
+    assert!(
+        matches!(
+            &err,
+            UpgradeError::NotChanged {
+                source: StepError::Linked { .. },
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(names_beside(&db.path), names);
+}
+
+/// The upgrade frees the pages of the tables it replaces; the copy is
+/// compacted before it takes the original's place, so the database has no
+/// free pages, holds every note, and is whole.
+#[test]
+fn an_upgraded_database_is_compacted() {
+    let db = Database::new("compacted");
+    db.close_cleanly();
+    let pages = |what: &str| -> i64 {
+        Connection::open(&db.path)
+            .and_then(|c| c.query_row(&format!("PRAGMA {what}"), [], |r| r.get(0)))
+            .expect(what)
+    };
+    let before = pages("page_count");
+
+    upgrade(&db.path).expect("upgrade");
+
+    db.assert_upgraded();
+    assert_eq!(pages("freelist_count"), 0, "free pages left");
+    assert!(pages("page_count") <= before, "it grew");
+    let whole: String = Connection::open(&db.path)
+        .and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get(0)))
+        .expect("integrity check");
+    assert_eq!(whole, "ok");
+}
+
+/// A path is bytes on Unix, valid UTF-8 or not, and SQLite is given the
+/// compacted copy's name as those bytes. macOS's file systems refuse such
+/// names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_database_whose_name_is_not_utf8_is_upgraded_and_compacted() {
+    use std::os::unix::ffi::OsStrExt;
+    let db = Database::new("not-utf8");
+    db.close_cleanly();
+    let name = std::ffi::OsStr::from_bytes(b"kkt-\xff.db");
+    let path = db.path.with_file_name(name);
+    std::fs::rename(&db.path, &path).expect("rename");
+
+    upgrade(&path).expect("upgrade");
+
+    let conn = Connection::open(&path).expect("open");
+    let free: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .expect("free pages");
+    assert_eq!(free, 0);
+    let notes: i64 = conn
+        .query_row("SELECT count(*) FROM notes_v2", [], |r| r.get(0))
+        .expect("the upgraded notes");
+    assert!(notes > 0);
+    assert!(!staging_path(&path).exists());
 }

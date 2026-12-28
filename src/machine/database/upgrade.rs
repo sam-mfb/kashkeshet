@@ -12,7 +12,7 @@ use kkt_backup::{self as backup, BackupError, Backups, Tidied, UnfinishedBackups
 use kkt_backup_os::OsBackups;
 use kkt_clock::Clock;
 use kkt_db_sqlite::UpgradeError;
-use kkt_files::Files;
+use kkt_files::{Files, Kind, Limited};
 use kkt_log::{Level, Log};
 use kkt_log_tracing::TracingLog;
 use kkt_provenance::Build;
@@ -122,19 +122,81 @@ pub async fn open(
     clock: &dyn Clock,
     report: Report,
 ) -> Result<Db, OpenError> {
+    keep_guard_private(path, report);
     match database::pending_upgrade(path)? {
         Some(found) => {
             let keep = keep()?;
             let folder = backup::upgrade_backup_folder(path)?;
+            keep_private(&folder, Kind::Folder, PRIVATE_FOLDER, report);
             upgrade(path, &folder, found, keep, clock, report).await?;
         }
         None if matches!(report, Report::Server) => {
             let folder = backup::upgrade_backup_folder(path)?;
+            keep_private(&folder, Kind::Folder, PRIVATE_FOLDER, report);
             settle_earlier(path, &folder, report);
         }
         None => {}
     }
     Ok(database::open(path)?)
+}
+
+/// The most a guard file's mode, and the backups folder's, may give.
+const PRIVATE_FILE: u32 = 0o600;
+const PRIVATE_FOLDER: u32 = 0o700;
+
+/// Narrows the mode of the guard file of the database at `path`, before
+/// kkt uses it: on each open through [`open`], and before a backup copies
+/// the database.
+pub fn keep_guard_private(path: &Path, report: Report) {
+    match kkt_db_sqlite::guard_file(path) {
+        Ok(guard) => keep_private(&guard, Kind::File, PRIVATE_FILE, report),
+        Err(e) => report.log(
+            Level::Warn,
+            format_args!("could not find the database's guard file to check its mode: {e}"),
+        ),
+    }
+}
+
+/// Narrows the mode of the guard file or the backups folder at `path`,
+/// which an earlier kkt made wider, to `most`, if this user owns it and it
+/// is of the kind `kind`, and says so; warns of one another user owns. A
+/// guess at privacy, so a failure stops nothing.
+fn keep_private(path: &Path, kind: Kind, most: u32, report: Report) {
+    let found = Files.limit_mode(path, kind, most);
+    if let Some((level, line)) = privacy_line(path, most, found) {
+        report.log(level, format_args!("{line}"));
+    }
+}
+
+/// What the log says of what [`Files::limit_mode`] found at `path`. The
+/// mode bits are all it sets, and it removes no access list (ACL): with
+/// one, they alone do not say who can use the file. Something of another kind is the operation's to refuse.
+fn privacy_line(
+    path: &Path,
+    most: u32,
+    found: std::io::Result<Limited>,
+) -> Option<(Level, String)> {
+    match found {
+        Ok(Limited::Missing | Limited::Already | Limited::OtherKind) => None,
+        Ok(Limited::Narrowed { was }) => Some((
+            Level::Info,
+            format!(
+                "changed the mode of {} from {was:o} to {most:o}, taking away its group's and others' permission bits (kkt does not remove an access list; with one, the mode bits alone do not say who can use it)",
+                path.display()
+            ),
+        )),
+        Ok(Limited::NotOwned { mode }) => Some((
+            Level::Warn,
+            format!(
+                "{} has mode {mode:o} and belongs to another user, so kkt left it as it is; its owner can run chmod {most:o} on it",
+                path.display()
+            ),
+        )),
+        Err(e) => Some((
+            Level::Warn,
+            format!("could not check the mode of {}: {e}", path.display()),
+        )),
+    }
 }
 
 /// For a start with nothing to upgrade: takes the marks off the backups of
@@ -199,6 +261,12 @@ async fn upgrade(
     let database = named(path).map_err(refused)?;
     // A database that cannot be upgraded gets no backup.
     if let Err(source) = locked.check() {
+        if let Err(e) = locked.refused() {
+            report.log(
+                Level::Warn,
+                format_args!("could not remove the guard file this start made: {e}"),
+            );
+        }
         return Err(OpenError::Upgrade {
             report,
             upgrade: pending,
@@ -280,6 +348,11 @@ fn back_up(
         to: pending.to.clone(),
         source,
     };
+    // Permission bits for its owner alone. One already there was narrowed
+    // when the open began.
+    Files
+        .create_private_dir(folder)
+        .map_err(|e| failed(BackupError::file(backup::FileAction::Create, folder, e)))?;
     // Before the new backup, so that what killed starts leave cannot add up.
     match BACKUPS.remove_partial(folder, &database) {
         Ok(tidied) => log_tidied("removed the unfinished backup", tidied, report),
@@ -464,9 +537,12 @@ fn warn_if_space_is_short(path: &Path, report: Report) {
 }
 
 /// The bytes an upgrade of a database of `held` bytes needs, when `free` is
-/// less.
+/// less: four times it. At its peak an upgrade holds the backup, the
+/// upgraded copy, which can be half again as large as the database, and
+/// the compacted copy beside it; on a million-message database that came
+/// to a little over three times.
 fn space_short(held: u64, free: u64) -> Option<u64> {
-    let needed = held.saturating_mul(3);
+    let needed = held.saturating_mul(4);
     (free < needed).then_some(needed)
 }
 
@@ -501,6 +577,45 @@ async fn wait_for_highest(recorded: JoinHandle<()>, report: Report) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_the_log_says_of_each_mode_found() {
+        use super::{Level, Limited, privacy_line};
+        use std::path::Path;
+        let path = Path::new("/d/upgrade-backups");
+        for quiet in [Limited::Missing, Limited::Already, Limited::OtherKind] {
+            assert_eq!(privacy_line(path, 0o700, Ok(quiet)), None, "{quiet:?}");
+        }
+        let (level, line) =
+            privacy_line(path, 0o700, Ok(Limited::Narrowed { was: 0o755 })).expect("a line");
+        assert_eq!(level, Level::Info);
+        assert!(
+            line.starts_with("changed the mode of /d/upgrade-backups from 755 to 700"),
+            "{line}"
+        );
+        assert!(
+            line.contains("kkt does not remove an access list"),
+            "{line}"
+        );
+        let (level, line) =
+            privacy_line(path, 0o700, Ok(Limited::NotOwned { mode: 0o755 })).expect("a line");
+        assert_eq!(level, Level::Warn);
+        assert_eq!(
+            line,
+            "/d/upgrade-backups has mode 755 and belongs to another user, so kkt left it as it is; its owner can run chmod 700 on it"
+        );
+        let (level, line) = privacy_line(
+            path,
+            0o700,
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+        )
+        .expect("a line");
+        assert_eq!(level, Level::Warn);
+        assert!(
+            line.starts_with("could not check the mode of /d/upgrade-backups"),
+            "{line}"
+        );
+    }
+
     use super::*;
     use crate::scratch;
     use kkt_db_sqlite::{StepError, UpgradeStep};
@@ -573,8 +688,9 @@ mod tests {
     }
 
     #[test]
-    fn space_is_short_below_3_times_the_database() {
-        assert_eq!(space_short(1_000, 3_000), None);
-        assert_eq!(space_short(1_000, 2_999), Some(3_000));
+    fn space_is_short_below_4_times_the_database() {
+        assert_eq!(space_short(1_000, 4_000), None);
+        assert_eq!(space_short(1_000, 3_999), Some(4_000));
+        assert_eq!(space_short(1_000, 3_000), Some(4_000));
     }
 }

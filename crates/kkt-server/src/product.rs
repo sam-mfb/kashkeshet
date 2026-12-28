@@ -28,7 +28,7 @@ pub enum ProductRefused {
     #[error(transparent)]
     Tool(#[from] mcp::ToolRefused),
     #[error(transparent)]
-    Page(#[from] web::OpenAccess),
+    Page(#[from] web::RedirectRefused),
 }
 
 /// Mounts the redirect page and the product MCP endpoints.

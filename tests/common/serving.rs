@@ -152,13 +152,28 @@ const QUIET_ATTEMPTS: usize = 5;
 const ASK_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A port that was free a moment ago: bound and released at once, so
-/// another process may take it before it is used.
+/// another process may take it before it is used. For a server that is
+/// meant not to be there, use [`unlistened_addr`] instead.
 pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .expect("free port")
         .local_addr()
         .expect("address")
         .port()
+}
+
+/// A loopback address (`127.0.0.1:<port>`, with `<port> < 1024`) where
+/// nothing listens and which no `127.0.0.1:0` bind or outbound connection
+/// can be assigned by the operating system's ephemeral port allocator.
+pub fn unlistened_addr() -> SocketAddr {
+    for port in (9..1024).chain(1..9) {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => return addr,
+            Ok(_) | Err(_) => continue,
+        }
+    }
+    panic!("no unlistened system port on 127.0.0.1 refused a connection");
 }
 
 /// Starts the `kkt serve` that `make` builds for an address such as

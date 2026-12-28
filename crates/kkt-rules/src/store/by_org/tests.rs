@@ -940,6 +940,11 @@ fn broken_copies() -> Vec<(&'static str, Copy, &'static str)> {
             |c| copy_memory(c).and_then(|()| lose(c, "memory_entries_v2", "name", "ideas")),
             "memory_entries_v2: rows are missing",
         ),
+        (
+            "memory_entries",
+            |c| copy_memory(c).and_then(|()| set(c, "memory_entries_v2", "text", "other")),
+            "\"text\"",
+        ),
     ]
 }
 

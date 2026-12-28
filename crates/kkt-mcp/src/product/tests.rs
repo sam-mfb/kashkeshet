@@ -1242,10 +1242,26 @@ async fn a_live_user_with_no_role_gets_a_tool_error_and_no_challenge() {
         let reply = product.admin(tool, arguments).await;
         assert!(reply.refused("unauthenticated").contains("no admin here"));
     }
-    let reply = product
-        .post("/mcp-admin", "good", "tools/list", json!({}))
-        .await;
-    assert_eq!(reply.json()["error"]["message"], "you are no admin here");
+    let complete = json!({
+        "ref": { "type": "ref/prompt", "name": "none" },
+        "argument": { "name": "x", "value": "y" },
+    });
+    for (method, params) in [
+        ("tools/list", json!({})),
+        ("ping", json!({})),
+        ("prompts/list", json!({})),
+        ("resources/list", json!({})),
+        ("resources/templates/list", json!({})),
+        ("completion/complete", complete),
+    ] {
+        let reply = product.post("/mcp-admin", "good", method, params).await;
+        assert_eq!(reply.challenge, None, "{method}");
+        assert_eq!(
+            reply.json()["error"]["message"],
+            "you are no admin here",
+            "{method}"
+        );
+    }
 
     // And when the role is lost during a call.
     product.access.change(|grant| grant.role = true);
@@ -1265,11 +1281,20 @@ async fn a_credential_revoked_while_a_reply_is_made_does_not_get_it() {
         "io.modelcontextprotocol/protocolVersion": NEWEST,
         "io.modelcontextprotocol/clientCapabilities": {},
     } });
+    let complete = json!({
+        "ref": { "type": "ref/prompt", "name": "none" },
+        "argument": { "name": "x", "value": "y" },
+    });
     for (path, metadata, question) in BOTH {
         for (method, params) in [
             ("initialize", hello()),
             ("server/discover", discover.clone()),
             ("tools/list", json!({})),
+            ("ping", json!({})),
+            ("prompts/list", json!({})),
+            ("resources/list", json!({})),
+            ("resources/templates/list", json!({})),
+            ("completion/complete", complete.clone()),
         ] {
             let reply = product.post(path, "good", method, params.clone()).await;
             assert!(reply.json()["result"].is_object(), "{path} {method}");

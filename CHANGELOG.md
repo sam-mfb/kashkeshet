@@ -10,6 +10,120 @@ a name. A named section's page starts with a line `# vX.Y.Z: name`; an
 unnamed one's starts with its notes. A release candidate `vX.Y.Z-rc.N` uses
 the section for `X.Y.Z`.
 
+## 2.0.1
+
+### Fixed
+
+- **The web page no longer remembers every signed-out session for the life
+  of the server.** A session's end is now kept only while an open live feed
+  of that session watches for it. Signing out with a session ID that no
+  feed watches keeps nothing (#760).
+
+- **An upgrade refuses, before its backup, a database another program has
+  open or that has another name.** 2.0.0 refused a database another
+  program held, such as a `sqlite3` shell, only after backing it up, and
+  upgraded a database with a hard link, which left the other name with the
+  old database. Now the check before the backup refuses both, says which
+  and what to stop or remove, and leaves the database's folder as it found
+  it: no backup, no guard file it did not find, and no `-wal` or `-shm`.
+  The check sees a program through SQLite's locks. kkt 1.1.0 and 2.0 keep
+  their databases in WAL mode, where a connection holds a lock for as long
+  as it is open, once it has read the database. A connection opened that
+  has not read it yet holds none, and neither does an idle connection to a
+  database in a rollback journal (DELETE) mode, such as a backup copy kkt
+  has not opened yet; the check does not see those. Nor can it see a
+  program that starts during the upgrade, or one waiting with a busy
+  timeout: keep every program that uses the database stopped until the
+  upgrade finishes (#753).
+
+- **An upgrade refuses, before its backup, a database it could not
+  replace.** A database owned by another user (unless kkt runs as root),
+  one mounted on its own (such as a single file mounted into a container),
+  or one whose owner, mode or access list a new file in its folder could
+  not be given, was refused only after the backup and the whole migration,
+  which a restarting service repeated on every start. Now the check before
+  the backup refuses it, says why, and leaves the folder as it found it
+  (#756).
+
+- **An upgrade gives back the space of the tables it replaced.** The
+  upgraded database was about one and a half times its old size, with the
+  space of the old tables left free inside it. Now the upgrade writes the
+  upgraded copy again, compacted (SQLite's `VACUUM INTO`), before it takes
+  the database's place. On a million-message 1.1.0 database of 640 MB the
+  upgraded database is 469 MB in place of 894 MB, so the backups after it
+  copy half as much. Compacting added 0.6 seconds to a start of about 33
+  seconds. The upgrade's peak extra disk use goes from 2.4 to 3.1 times the
+  database, and the warning that the disk may be too small now asks for 4
+  times the database and its WAL free, in place of 3 (#754).
+
+- **A web page tab signed out from another tab now says so.** When its live
+  feed drops, the page asks the server whether it is still signed in. If
+  not, it shows "signed out" and reloads, which goes to the login page.
+  Before, it went quiet until reloaded by hand (#759).
+
+### Changes for existing installs
+
+- **The upgrade backups folder and the guard file give other users no
+  permission bits.** The `upgrade-backups` folder an upgrade makes is now
+  created at mode 0700, and the database's `.guard` file at 0600, as for
+  kkt's other private files. In 2.0.0 they were 0755 and 0644, subject to
+  the umask; the backups inside were already 0600. A folder or guard file
+  an earlier kkt left with a wider mode is narrowed to 0700 or 0600 the
+  next time kkt uses it (a start, a local command or `kkt backup`), if the
+  user running kkt owns it, and the log says so; one another user owns, or
+  something that is not a folder or file of that name, is left as it is.
+  kkt sets only the mode bits and does not remove an access list (ACL),
+  which macOS can give a new file from its folder; with one, the mode bits
+  alone do not say who can use the file. Before starting 2.0.1, `chmod 700
+  upgrade-backups` and `chmod 600 kkt.db.guard` beside the database narrow
+  them by hand.
+  ([#757](https://github.com/sam-mfb/kashkeshet/issues/757))
+
+### Under the hood
+
+- **Tests that probe an unlistened loopback port no longer race with
+  parallel tests.** Instead of binding `127.0.0.1:0` and dropping the
+  listener—whose ephemeral port a concurrent test on macOS could take before
+  the probe ran—they choose a closed system port below the OS ephemeral
+  range (#758).
+
+- Reading a channel's operator messages is faster when those messages are
+  sparse, using the existing sender index.
+
+### For crates that depend on kkt's crates by git
+
+The changes below apply only when the optional `multi_org` feature is enabled
+(no product uses 2.0.0's `multi_org` surface yet; released `kkt` installs are
+unaffected).
+
+- **`kkt-web` and `kkt-server` (`multi_org`).** `RedirectSignIn` gains a
+  required `max_pending: usize` field capping how many pending redirect
+  sign-ins a listener keeps at once, and `router_with_redirect` validates
+  `RedirectSignIn`'s cookie names, `callback_path`, `pending_lifetime`, and
+  `max_pending` along with `sessions.access()`. `router_with_redirect` now
+  returns `Result<Router, RedirectRefused>` in place of `OpenAccess` (whose
+  open-session case is `RedirectRefused::OpenAccess`), and
+  `kkt_server::ProductRefused::Page` wraps `kkt_web::RedirectRefused`.
+  `RedirectGate` documents that the gate itself must tie the callback to the
+  `pending` state of that sign-in, and `kkt_api_admin::{Orgs, Users}`
+  documents that org, swarm, and user IDs are server-wide values drawn by the
+  product from injected randomness rather than taken from callers.
+
+This one applies whatever the features:
+
+- **`kkt-db-sqlite`.** `UpgradeStep` gains `Compact` and `UpgradeError`
+  gains `RefusedGuardLeft`, so a `match` on either needs an arm for it.
+  `SqlitePlace::upgrade_staged` now lets the lock go after a refused check as
+  `UpgradeLock::refused` does, removing the guard file it made, and returns
+  `RefusedGuardLeft`, with the refusal, if that removal fails. A guard file
+  one start made and another locked first now counts as the first start's,
+  so a refused upgrade removes it.
+
+### Upgrade performance
+
+- Upgrades check copied memory entries, lane versions, avatars and lanes by
+  indexed keys, speeding up checks on databases with many rows.
+
 ## 2.0.0
 
 ### Before you upgrade

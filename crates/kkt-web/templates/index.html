@@ -46,7 +46,7 @@
 
 <section>
   <h2>Agents ({{ agents.len() }})</h2>
-  <p class="small"><a href="/stale-agents">Find and hide stale agents</a></p>
+  <p class="small"><a href="/stale-agents">{% if avatar_controls %}Find and hide stale agents{% else %}Find stale agents{% endif %}</a></p>
   <div class="panel scroll">
   <table class="agents">
     <thead><tr><th>Handle</th><th>Description</th><th>Last call / waiting</th><th>Channels</th></tr></thead>

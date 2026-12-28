@@ -473,6 +473,7 @@ impl Fixture {
                 pending_cookie: "fake_pending".into(),
                 callback_path: "/provider/callback".into(),
                 pending_lifetime: TIMEOUT,
+                max_pending: 64,
                 secure: false,
             },
             agent_tools: vec![echo],

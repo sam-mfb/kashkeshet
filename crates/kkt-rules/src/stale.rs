@@ -47,6 +47,11 @@ impl Rules {
     ) -> Result<StaleHidden> {
         self.may_change(&actor, Scope::Swarm)?;
         let who = self.operator_words(&actor)?;
+        if self.inner.product {
+            return Err(RuleError::invalid(
+                "avatars are deactivated through the product",
+            ));
+        }
         let cutoff = self.stale_cutoff(idle)?;
         let rules = self.clone();
         let audit = self.change_audit();

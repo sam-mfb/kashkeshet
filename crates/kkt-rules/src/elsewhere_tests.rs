@@ -404,13 +404,57 @@ async fn one_swarms_sends_do_not_use_up_anothers() {
 
 #[tokio::test]
 async fn only_a_wait_in_its_own_swarm_keeps_an_avatar_from_being_stale() {
-    let w = TwoOrgs::new().await;
-    w.clock.advance(Span::seconds(7200));
-    let there = w.rules(&other());
+    let db = crate::testing::database().unwrap();
+    let clock = Arc::new(FixedClock::new(
+        Time::from_parts(2026, 1, 1, 0, 0, 0).unwrap(),
+    ));
+    let root = start(
+        NewServerRun {
+            version: "test".into(),
+            git_commit: "test".into(),
+            settings: "test".into(),
+            instructions_sha256: "test".into(),
+        },
+        Startup {
+            db,
+            swarm: SwarmId::main(),
+            shutdown: kkt_shutdown::Shutdown::new(),
+            clock: clock.clone(),
+            entropy: Arc::new(SeqEntropy::new(1)),
+            settings: Settings::DEFAULT,
+            wording: Arc::new(DefaultWording),
+        },
+        ChangeLogRetention {
+            days: NonZeroU32::new(90).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let server = by(&SwarmId::main(), Scope::Server);
+    root.create_org(server.clone(), via(), other_org())
+        .await
+        .unwrap();
+    root.create_user(
+        Some(server),
+        via(),
+        other_org(),
+        user_of(&other()),
+        Some(other()),
+    )
+    .await
+    .unwrap();
+    for swarm in [SwarmId::main(), other()] {
+        root.in_swarm(swarm.clone())
+            .register_owned(user_of(&swarm), None, Some(TWIN.into()), None)
+            .await
+            .unwrap();
+    }
+    clock.advance(Span::seconds(7200));
+    let there = root.in_swarm(other());
     let _wait = open_wait(&there).await;
     let hour = Duration::from_secs(3600);
     for (swarm, waits) in [(SwarmId::main(), false), (other(), true)] {
-        let rules = w.rules(&swarm);
+        let rules = root.in_swarm(swarm.clone());
         let stale = rules
             .stale_agents(&operator(&swarm, Scope::Swarm), hour)
             .await
@@ -422,6 +466,97 @@ async fn only_a_wait_in_its_own_swarm_keeps_an_avatar_from_being_stale() {
             .unwrap();
         assert_eq!(outcome.hidden.is_empty(), waits, "{}", swarm.as_str());
     }
+}
+
+#[tokio::test]
+async fn product_rules_refuse_hiding_avatars_and_issuing_recovery_codes() {
+    let w = TwoOrgs::new().await;
+    w.clock.advance(Span::seconds(7200));
+    let swarm = SwarmId::main();
+    let rules = w.rules(&swarm);
+    let hour = Duration::from_secs(3600);
+    let full = Operator::new(
+        Permissions::of(
+            &[
+                Permission::Read,
+                Permission::Change,
+                Permission::IssueRecoveryCodes,
+            ],
+            Scope::Server,
+            user_of(&swarm),
+            Some(swarm.clone()),
+        ),
+        Audit::WebPage,
+    );
+    let before = rules
+        .changes(&full, Scope::Server, 50, None)
+        .await
+        .unwrap()
+        .items;
+
+    assert_eq!(
+        refusal(
+            rules
+                .hide_agent(Actor::Operator(full.clone()), TWIN.into())
+                .await
+        )
+        .0,
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        refusal(
+            rules
+                .hide_stale_agents(Actor::Operator(full.clone()), hour, vec![TWIN.into()])
+                .await
+        )
+        .0,
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        refusal(rules.new_recovery_code(&full, TWIN.into()).await).0,
+        Code::InvalidArgument
+    );
+
+    // Swarm-binding and permission checks still run first.
+    let foreign = Operator::new(
+        Permissions::of(
+            &[Permission::Change, Permission::IssueRecoveryCodes],
+            Scope::Server,
+            user_of(&other()),
+            Some(other()),
+        ),
+        Audit::WebPage,
+    );
+    assert_eq!(
+        refusal(
+            rules
+                .hide_agent(Actor::Operator(foreign.clone()), TWIN.into())
+                .await
+        ),
+        no_such("swarm")
+    );
+    assert_eq!(
+        refusal(
+            rules
+                .hide_stale_agents(Actor::Operator(foreign.clone()), hour, vec![TWIN.into()])
+                .await
+        ),
+        no_such("swarm")
+    );
+    assert_eq!(
+        refusal(rules.new_recovery_code(&foreign, TWIN.into()).await),
+        no_such("swarm")
+    );
+
+    let after = rules
+        .changes(&full, Scope::Server, 50, None)
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(after, before, "refused operations record no change");
+    let stale = rules.stale_agents(&full, hour).await.unwrap();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].info.handle, TWIN);
 }
 
 #[tokio::test]

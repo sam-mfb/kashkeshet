@@ -127,6 +127,7 @@ fn product(parts: &Parts, access: web::Access) -> Product<String> {
             pending_cookie: "product_pending".into(),
             callback_path: CALLBACK.into(),
             pending_lifetime: std::time::Duration::from_secs(60),
+            max_pending: 64,
             secure: true,
         },
         agent_tools: vec![],
@@ -213,10 +214,17 @@ async fn the_assembled_page_uses_the_products_provider_and_sessions() {
 }
 
 #[tokio::test]
-async fn the_product_page_refuses_open_sessions() {
+async fn the_product_page_refuses_open_sessions_and_invalid_redirect_settings() {
     assert!(matches!(
         assemble(parts().await, web::Access::Open, None),
-        Err(ProductRefused::Page(web::OpenAccess))
+        Err(ProductRefused::Page(web::RedirectRefused::OpenAccess))
+    ));
+    let parts = parts().await;
+    let mut bad = product(&parts, web::Access::SignIn);
+    bad.sign_in.max_pending = 0;
+    assert!(matches!(
+        build_product(parts, config(None), bad, Shutdown::new()),
+        Err(ProductRefused::Page(web::RedirectRefused::ZeroMaxPending))
     ));
 }
 

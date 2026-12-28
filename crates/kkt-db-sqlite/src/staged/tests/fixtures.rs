@@ -436,7 +436,8 @@ impl Database {
     }
 
     /// A program without the guard that has the database open: `idle`,
-    /// `reading` in a transaction, `read-only`, or with the connections kkt 1.1.0 keeps.
+    /// `reading` in a transaction, `read-only`, with the connections kkt
+    /// 1.1.0 keeps, or `unused`, opened and not yet read.
     pub fn held_by(&self, holding: &str) -> Held {
         Held::start(self.child(holding))
     }
@@ -638,6 +639,10 @@ pub fn run_child() {
             }
             conn.query_row("SELECT count(*) FROM notes", [], |_| Ok(()))
                 .expect("read");
+            hold();
+        }
+        "unused" => {
+            let _conn = Connection::open(&db).expect("open");
             hold();
         }
         "read-only" => {

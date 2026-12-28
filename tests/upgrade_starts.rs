@@ -330,6 +330,240 @@ async fn denied_starts(entry: &str, on_folder: bool) {
     assert_eq!(install.messages(), held);
 }
 
+/// The backups folder an upgrade makes, and the database's guard file, are
+/// their owner's alone, as kkt's other private files are.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upgrade_makes_its_backups_folder_and_guard_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = Install::new("private");
+    let mode = |path: &Path| std::fs::metadata(path).expect("made").permissions().mode() & 0o777;
+
+    install.serves(Path::new(KKT), &install.db).await;
+
+    assert_eq!(install.names(|_| true).len(), 1);
+    assert_eq!(mode(&install.folder()), 0o700);
+    assert_eq!(mode(&install.db.with_file_name("kkt.db.guard")), 0o600);
+}
+
+/// A backups folder and guard file an earlier kkt made with wider modes,
+/// owned by this user, are narrowed when kkt next uses them, and it says
+/// so: here a local command, whose lines go to its error output, and then
+/// a server start.
+#[cfg(unix)]
+#[tokio::test]
+async fn wider_modes_left_by_an_earlier_kkt_are_narrowed_when_next_used() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = Install::new("narrowed");
+    let guard = install.db.with_file_name("kkt.db.guard");
+    let mode = |path: &Path| std::fs::metadata(path).expect("there").permissions().mode() & 0o777;
+    let widen = || {
+        std::fs::create_dir_all(install.folder()).expect("a backups folder");
+        std::fs::set_permissions(install.folder(), std::fs::Permissions::from_mode(0o755))
+            .expect("set mode");
+        std::fs::write(&guard, "").expect("a guard file");
+        std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o644)).expect("set mode");
+    };
+    widen();
+
+    let mut list = Command::new(KKT);
+    list.args(["agent", "list", "--db"])
+        .arg(&install.db)
+        .own_home(&install.home);
+    let out = within(list.output()).await.expect("run kkt");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert_eq!(mode(&install.folder()), 0o700);
+    assert_eq!(mode(&guard), 0o600);
+    for (path, was, now) in [(&install.folder(), "755", "700"), (&guard, "644", "600")] {
+        let line = format!("changed the mode of {} from {was} to {now}", path.display());
+        assert_eq!(said.matches(&line).count(), 1, "{said}");
+    }
+
+    // Upgraded now: a server start, with nothing to upgrade, uses both.
+    widen();
+    install.serves(Path::new(KKT), &install.db).await;
+    assert_eq!(mode(&install.folder()), 0o700);
+    assert_eq!(mode(&guard), 0o600);
+}
+
+/// A file at the backups folder's name is not kkt's folder: its mode is
+/// left as it is, and the backup refuses it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_at_the_backups_folders_name_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = Install::new("backups-file");
+    std::fs::write(install.folder(), "the operator's").expect("a file");
+    std::fs::set_permissions(install.folder(), std::fs::Permissions::from_mode(0o644))
+        .expect("set mode");
+
+    let mut list = Command::new(KKT);
+    list.args(["agent", "list", "--db"])
+        .arg(&install.db)
+        .own_home(&install.home);
+    let out = within(list.output()).await.expect("run kkt");
+    let said = String::from_utf8_lossy(&out.stderr);
+
+    assert!(!out.status.success(), "{said}");
+    assert!(!said.contains("changed the mode"), "{said}");
+    let mode = std::fs::metadata(install.folder())
+        .expect("still there")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o644);
+    assert_eq!(
+        std::fs::read(install.folder()).expect("its text"),
+        b"the operator's"
+    );
+}
+
+/// What an upgrade can touch beside the database, with what each holds:
+/// the database, its guard, SQLite's files, the staging folder and the
+/// backups folder.
+fn upgrade_files(install: &Install) -> BTreeMap<PathBuf, Vec<u8>> {
+    let folder = install.db.parent().expect("a folder");
+    everything(folder)
+        .into_iter()
+        .filter(|(path, _)| {
+            let first = path
+                .strip_prefix(folder)
+                .expect("in the folder")
+                .components()
+                .next()
+                .expect("a name")
+                .as_os_str()
+                .to_string_lossy()
+                .into_owned();
+            first.starts_with("kkt.db") || first == "upgrade-backups"
+        })
+        .collect()
+}
+
+/// Runs three starts that must each be refused, saying `says`, before
+/// their backup, and checks that each left what an upgrade can touch as it
+/// was before the first: no backup, staging folder, guard file or file of
+/// SQLite's that was not there.
+async fn refused_before_backup(install: &Install, says: &str) {
+    let before = upgrade_files(install);
+    for _ in 0..3 {
+        let said = install.fails().await;
+        assert!(said.contains(says), "{said}");
+        assert!(said.contains("the database was not changed"), "{said}");
+        assert!(!said.contains("backed up the database"), "{said}");
+        assert!(!said.contains("guard file"), "{said}");
+        assert!(
+            upgrade_files(install) == before,
+            "a start left something: {:?}",
+            upgrade_files(install).keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A `sqlite3` shell that has read the database holds it open. Each start
+/// says so and stops before its backup; once the shell has gone, the next
+/// start upgrades it.
+#[tokio::test]
+async fn a_database_another_program_has_open_stops_each_start_before_its_backup() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let install = Install::new("held-by-sqlite3");
+    let started = Command::new("sqlite3")
+        .arg(&install.db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(mut shell) = started else {
+        eprintln!("SKIPPED: no sqlite3 command here");
+        return;
+    };
+    let mut input = shell.stdin.take().expect("its input");
+    input
+        .write_all(b"SELECT count(*) FROM messages;\n")
+        .await
+        .expect("ask the shell");
+    let mut output = BufReader::new(shell.stdout.take().expect("its output")).lines();
+    let held: i64 = within(output.next_line())
+        .await
+        .expect("read its answer")
+        .expect("an answer")
+        .parse()
+        .expect("a count");
+
+    refused_before_backup(&install, "another program has the database open").await;
+
+    drop(input);
+    within(shell.wait()).await.expect("the shell's end");
+    install.serves(Path::new(KKT), &install.db).await;
+    assert_eq!(install.names(|_| true).len(), 1);
+    assert_eq!(install.messages(), held);
+}
+
+/// The rename would leave another name with the old database: each start
+/// says so and stops before its backup.
+#[tokio::test]
+async fn a_database_with_another_name_stops_each_start_before_its_backup() {
+    let install = Install::new("hard-link");
+    let other = install.db.with_file_name("other-name.db");
+    std::fs::hard_link(&install.db, &other).expect("a hard link");
+
+    refused_before_backup(&install, "has 2 names (hard links)").await;
+    // A guard file that was there stays, and nothing else is made.
+    std::fs::write(install.db.with_file_name("kkt.db.guard"), "").expect("a guard file");
+    refused_before_backup(&install, "has 2 names (hard links)").await;
+
+    std::fs::remove_file(&other).expect("remove the other name");
+    install.serves(Path::new(KKT), &install.db).await;
+    assert_eq!(install.names(|_| true).len(), 1);
+}
+
+/// A database mounted on its own, as a single file mounted into a
+/// container is, cannot be renamed over: the start says so before its
+/// backup. It runs in a mount namespace of its own, where this system lets
+/// a user make one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_database_mounted_on_its_own_stops_a_start_before_its_backup() {
+    let install = Install::new("mounted");
+    let source = install.home.join("elsewhere.db");
+    std::fs::rename(&install.db, &source).expect("move the database");
+    std::fs::write(&install.db, "").expect("a file to mount on");
+    let allowed = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "true"])
+        .output()
+        .await;
+    if !allowed.as_ref().is_ok_and(|out| out.status.success()) {
+        eprintln!("SKIPPED: this system lets no user make a mount namespace: {allowed:?}");
+        return;
+    }
+    let before = std::fs::read(&source).expect("the database");
+    let files = upgrade_files(&install);
+
+    let mut start = Command::new("unshare");
+    start
+        .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+        .arg(r#"mount --bind "$1" "$2" && exec "$3" serve --no-access-key --bind 127.0.0.1:0 --db "$2""#)
+        .args(["sh"])
+        .args([&source, &install.db])
+        .arg(KKT)
+        .own_home(&install.home);
+    let out = within(start.output()).await.expect("run kkt");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("is mounted on its own"), "{said}");
+    assert!(said.contains("the database was not changed"), "{said}");
+    assert!(!said.contains("backed up the database"), "{said}");
+    assert!(install.names(|_| true).is_empty(), "{said}");
+    assert!(std::fs::read(&source).expect("the database") == before);
+    assert!(upgrade_files(&install) == files, "the start left something");
+}
+
 /// Killed while it upgrades, a start leaves its backup; the next one makes
 /// its own and removes that one, which holds the same.
 #[tokio::test]

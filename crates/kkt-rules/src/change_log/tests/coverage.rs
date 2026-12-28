@@ -1,4 +1,4 @@
-use super::{now, operator, product_rules_with_clock};
+use super::{core_rules_with_clock, now, operator};
 use crate::{DirectAccess, LaneImport, Settings};
 use kkt_api_admin::{Orgs, Users, Via};
 use kkt_api_agent::{
@@ -14,7 +14,7 @@ use std::time::Duration;
 async fn every_core_change_records_its_attribution_and_subject() {
     let at = now();
     let clock = Arc::new(FixedClock::new(at));
-    let (db, root) = product_rules_with_clock(clock.clone()).await;
+    let (db, root) = core_rules_with_clock(clock.clone()).await;
     let server = operator(Scope::Server, Permission::Change);
     let server_actor = Actor::Operator(server.clone());
     let main_user = UserId::main();
