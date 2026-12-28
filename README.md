@@ -80,7 +80,10 @@ connect.
 ## Upgrading
 
 To upgrade a kashkeshet server, install the new `kkt` program with the
-installer above, then run `kkt upgrade`.
+installer above, then run `kkt upgrade`. If you start a server yourself
+rather than through `kkt setup`'s service or container, stop every older
+kkt program and service first, including any that restart on their own;
+[Before an upgrade](docs/backup.md#before-an-upgrade) says why.
 
 `kkt upgrade` backs up the server first, then moves the Docker container or
 the service, depending on how you set it up, to the version of `kkt` you just

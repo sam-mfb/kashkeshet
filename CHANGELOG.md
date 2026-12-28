@@ -23,6 +23,17 @@ the section for `X.Y.Z`.
   turns `multi_org` on and matches on every form of `Audit` must add an arm
   for the new one (#780).
 
+### Fixed
+
+- **The upgrade docs say to stop older kkt programs first, and when a
+  refusal leaves a `-shm` file.** Before the first start of a new version,
+  stop every older kkt program and service, including any that restart on
+  their own, since an older kkt does not take part in the newer one's
+  checks. A refused upgrade leaves the folder as it found it, except that a
+  database with a `-wal` file of committed changes and no `-shm` file can
+  be left with a new 32 KiB `-shm` file; the committed changes are kept
+  (#778).
+
 ## 2.0.1
 
 ### Fixed
