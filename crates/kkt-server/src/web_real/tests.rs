@@ -842,7 +842,9 @@ async fn an_open_page_admits_every_viewer_as_key_modes_web_operator() {
     for session in [Session::Absent, Session::Ended] {
         match gate.admits(session).await {
             Admit::Yes(viewer) => assert_is_the_web_pages_human(&viewer),
-            Admit::No(reason) | Admit::Refused(reason) => panic!("refused: {reason}"),
+            Admit::No(reason) | Admit::SignInAgain(reason) | Admit::Refused(reason) => {
+                panic!("refused: {reason}")
+            }
         }
     }
 }
@@ -869,7 +871,9 @@ async fn a_signed_in_viewer_is_key_modes_web_operator() {
     };
     match gate.admits(Session::Live(principal)).await {
         Admit::Yes(viewer) => assert_is_the_web_pages_human(&viewer),
-        Admit::No(reason) | Admit::Refused(reason) => panic!("refused: {reason}"),
+        Admit::No(reason) | Admit::SignInAgain(reason) | Admit::Refused(reason) => {
+            panic!("refused: {reason}")
+        }
     }
 }
 

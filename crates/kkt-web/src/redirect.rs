@@ -14,10 +14,10 @@ use crate::gate::{Admit, Gate, SignIn, SignInRefused, Viewer};
 use crate::sessions::{Access, Held, Session, Sessions};
 use crate::sign_in::{self, EVENTS_PATH, LOGIN_PATH};
 use crate::viewing::ViewerApi;
-use crate::{ANNOUNCEMENT_PATH, ErrorPage, lanes, page};
+use crate::{ANNOUNCEMENT_PATH, ErrorPage, append_header, lanes, page};
 use axum::extract::{Request, State};
 use axum::http::uri::PathAndQuery;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures::future::BoxFuture;
@@ -351,18 +351,32 @@ impl RequiredLevel {
     }
 }
 
+/// What a delivery-time [`Recheck`] found.
+pub(crate) enum RecheckOutcome {
+    /// The same viewer is still admitted at the required level.
+    Pass,
+    /// The session ended or is no longer admitted as that viewer.
+    Fail,
+    /// The gate turned the session away with a reason and offered sign-in.
+    SignInAgain(String),
+}
+
 /// A check that the viewer a request began with is still admitted, for
 /// the same session. Put on the request by the redirect page's
 /// admission, and asked again before each answer is sent.
 #[derive(Clone)]
 pub(crate) struct Recheck {
-    check: Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>,
+    check: Arc<dyn Fn() -> BoxFuture<'static, RecheckOutcome> + Send + Sync>,
     watch: Arc<dyn Fn() -> Option<crate::SessionEnd> + Send + Sync>,
 }
 
 impl Recheck {
-    pub(crate) async fn passes(&self) -> bool {
+    pub(crate) async fn outcome(&self) -> RecheckOutcome {
         (self.check)().await
+    }
+
+    pub(crate) async fn passes(&self) -> bool {
+        matches!(self.outcome().await, RecheckOutcome::Pass)
     }
 
     /// A watch that finishes when the request's session is ended, for
@@ -437,25 +451,6 @@ fn log_failure(log: &Arc<dyn Log>, step: &'static str, kind: &'static str) {
         format_args!("sign-in by redirect failed"),
         &[Field::display("step", &step), Field::display("kind", &kind)],
     );
-}
-
-fn append_header(response: &mut Response, log: &dyn Log, name: HeaderName, value: &str) {
-    match HeaderValue::from_str(value) {
-        Ok(value) => {
-            response.headers_mut().append(name, value);
-        }
-        Err(error) => {
-            log.record(
-                Level::Error,
-                module_path!(),
-                format_args!("could not encode response header"),
-                &[
-                    Field::display("header", &name),
-                    Field::display("error", &error),
-                ],
-            );
-        }
-    }
 }
 
 fn too_many_pending(log: &Arc<dyn Log>, retry_after_secs: u64) -> Response {
@@ -598,25 +593,58 @@ fn can_redirect_to_sign_in(request: &Request) -> bool {
     *request.method() == Method::GET && request.uri().path() != EVENTS_PATH
 }
 
+/// Ends the viewer's session, clears its cookie, and shows the gate's
+/// reason with a link that starts sign-in. Feed and `HEAD` probes get
+/// `401` without ending the session yet, so an open tab's reload still
+/// reaches this notice.
+fn sign_in_again_response<S: Held>(
+    site: &RedirectSite<S>,
+    is_probe: bool,
+    sign_in_path: String,
+    session_id: Option<&str>,
+    reason: String,
+) -> Response {
+    if is_probe {
+        return (StatusCode::UNAUTHORIZED, reason).into_response();
+    }
+    if let Some(id) = session_id {
+        site.sessions.end(id);
+    }
+    let cleared = clear_session_cookie(&site.sign_in.session_cookie, site.sign_in.secure);
+    let mut response = crate::sign_in_again_page(site.log.as_ref(), reason, sign_in_path);
+    append_header(
+        &mut response,
+        site.log.as_ref(),
+        header::SET_COOKIE,
+        &cleared,
+    );
+    response
+}
+
 /// Lets a request through only once the gate admits its viewer, with
 /// the application in that viewer's swarm on the request, as
 /// `viewing::admit` does for the key page. A viewer who must sign in
 /// on a `GET` page request goes on the redirect round trip instead of
 /// to a key form; non-`GET` requests and the live feed get `401` and
-/// store no pending sign-in. A refused viewer gets `403` and the
+/// store no pending sign-in. A viewer turned away with
+/// [`Admit::SignInAgain`] has their session ended, sees the gate's
+/// reason, and is offered sign-in. A refused viewer gets `403` and the
 /// reason.
 ///
 /// Before the answer is sent, the same session is asked about again:
 /// it must still admit the same viewer the request began with, or the
-/// answer is discarded and the viewer goes on the round trip (on
-/// `GET`) or gets `401` (otherwise). The live feed checks before each
-/// of its notices instead.
+/// answer is discarded and the viewer sees the [`Admit::SignInAgain`]
+/// notice, goes on the round trip (on `GET`), or gets `401`
+/// (otherwise). The live feed checks before each of its notices
+/// instead.
 pub(crate) async fn admit_redirect<S: Held>(
     State(site): State<Arc<RedirectSite<S>>>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let headers = request.headers().clone();
+    let is_feed = request.uri().path() == EVENTS_PATH;
+    let is_probe = is_feed || *request.method() == Method::HEAD;
     let can_redirect = can_redirect_to_sign_in(&request);
     let session_id = sign_in::session_cookie_named(&headers, &site.sign_in.session_cookie);
     // Admission on this page requires a live session of its own: a
@@ -646,21 +674,38 @@ pub(crate) async fn admit_redirect<S: Held>(
                 required,
             );
             request.extensions_mut().insert(recheck.clone());
-            let is_feed = request.uri().path() == EVENTS_PATH;
-            let wanted = return_path(request.uri(), &site.sign_in.callback_path);
-            let response = next.run(request).await;
-            if is_feed || recheck.passes().await {
-                response
-            } else if can_redirect {
-                begin_redirect(&site, wanted, &headers).await
+            let wanted = if can_redirect {
+                return_path(request.uri(), &site.sign_in.callback_path)
             } else {
-                (StatusCode::UNAUTHORIZED, "sign in first").into_response()
+                "/".to_string()
+            };
+            let response = next.run(request).await;
+            if is_feed {
+                return response;
+            }
+            match recheck.outcome().await {
+                RecheckOutcome::Pass => response,
+                RecheckOutcome::SignInAgain(reason) => {
+                    sign_in_again_response(&site, is_probe, wanted, session_id.as_deref(), reason)
+                }
+                RecheckOutcome::Fail if can_redirect => {
+                    begin_redirect(&site, wanted, &headers).await
+                }
+                RecheckOutcome::Fail => (StatusCode::UNAUTHORIZED, "sign in first").into_response(),
             }
         }
         Admit::No(reason) if !can_redirect => (StatusCode::UNAUTHORIZED, reason).into_response(),
         Admit::No(_) => {
             let path = return_path(request.uri(), &site.sign_in.callback_path);
             begin_redirect(&site, path, &headers).await
+        }
+        Admit::SignInAgain(reason) => {
+            let path = if can_redirect {
+                return_path(request.uri(), &site.sign_in.callback_path)
+            } else {
+                "/".to_string()
+            };
+            sign_in_again_response(&site, is_probe, path, session_id.as_deref(), reason)
         }
         Admit::Refused(reason) => (StatusCode::FORBIDDEN, reason).into_response(),
     }
@@ -694,18 +739,21 @@ pub(crate) fn recheck_for<S: Held>(
                 // itself to be live, whatever the gate would say.
                 let session = sessions.session(session_id.as_deref());
                 if !matches!(session, Session::Live(_)) {
-                    return false;
+                    return RecheckOutcome::Fail;
                 }
                 match gate.admits(session).await {
-                    Admit::Yes(viewer) => {
-                        viewer.swarm == expected.swarm
+                    Admit::Yes(viewer)
+                        if viewer.swarm == expected.swarm
                             && viewer.operator.user() == expected.operator.user()
                             && viewer
                                 .operator
                                 .may_at(kkt_api_agent::Permission::Read, required.get())
-                                .is_ok()
+                                .is_ok() =>
+                    {
+                        RecheckOutcome::Pass
                     }
-                    Admit::No(_) | Admit::Refused(_) => false,
+                    Admit::SignInAgain(reason) => RecheckOutcome::SignInAgain(reason),
+                    Admit::Yes(_) | Admit::No(_) | Admit::Refused(_) => RecheckOutcome::Fail,
                 }
             })
         }),

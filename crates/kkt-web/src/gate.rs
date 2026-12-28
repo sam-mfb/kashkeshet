@@ -44,6 +44,11 @@ pub enum Admit<V> {
     /// No, for this reason: the viewer has not signed in, or their session
     /// has ended. Where sign-in is required, they are sent to sign in.
     No(String),
+    /// No, for this reason: the viewer's session may no longer see the
+    /// pages, and signing in again may let them in. Where sign-in is
+    /// required, the session ends, the viewer is told the reason, and
+    /// sign-in is offered.
+    SignInAgain(String),
     /// No, for this reason, though the viewer was let in: who they are may
     /// not see the pages, and signing in again would not change that.
     Refused(String),

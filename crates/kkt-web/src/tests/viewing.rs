@@ -667,3 +667,122 @@ async fn an_open_pages_feed_runs_on() {
         assert!(body.contains("open-news"), "{body}");
     }
 }
+
+#[tokio::test]
+async fn sign_in_again_on_the_key_page_shows_the_reason_ends_the_session_and_links_to_login() {
+    // Without sign-in, SignInAgain is a 403 refusal with the gate's reason.
+    let open_sources = preview();
+    let open_site = router(
+        open_sources.clone() as Arc<dyn OperatorApi>,
+        AllowedHosts::new(&[]).expect("loopback hosts"),
+        Arc::new(Named {
+            refusal: Some(Admit::SignInAgain("open refusal".to_string())),
+            asked: Mutex::new(0),
+        }),
+        sessions(Access::Open),
+        Arc::new(kkt_log::testing::CapturedLog::default()),
+        Settings::DEFAULT,
+    );
+    for path in ["/", "/events"] {
+        let (status, body) = get_as(&open_site, path, Some("someone")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(body, "open refusal", "{path}");
+    }
+    assert_eq!(open_sources.swarms(), [SwarmId::new(PREVIEW_SWARM)]);
+
+    // With sign-in, feed and HEAD probes get 401 without ending the session,
+    // a page request gets 403 HTML with the reason, ends the session, clears
+    // the cookie, and links Sign in to `/login`, and `/logout` ends a live
+    // session before it has visited a page.
+    let sources = preview();
+    let sessions_store = sessions(Access::SignIn);
+    let first = sessions_store.start("alice".to_string());
+    let second = sessions_store.start("bob".to_string());
+    let second_token = sessions_store
+        .form_token(Some(&second))
+        .expect("a live session's token");
+    let site = router(
+        sources.clone() as Arc<dyn OperatorApi>,
+        AllowedHosts::new(&[]).expect("loopback hosts"),
+        Arc::new(Named {
+            refusal: Some(Admit::SignInAgain("Sign in with the new key.".to_string())),
+            asked: Mutex::new(0),
+        }),
+        sessions_store.clone(),
+        Arc::new(kkt_log::testing::CapturedLog::default()),
+        Settings::DEFAULT,
+    );
+
+    let (feed_status, feed_body) = get_as(&site, "/events", Some(&first)).await;
+    assert_eq!(feed_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(feed_body, "Sign in with the new key.");
+    let head = site
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("HEAD")
+                .uri("/events")
+                .header("Host", "localhost")
+                .header("Cookie", format!("kkt_session={first}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(head.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        sessions_store.session(Some(&first)),
+        Session::Live("alice".to_string())
+    );
+
+    let page_response = site
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/")
+                .header("Host", "localhost")
+                .header("Cookie", format!("kkt_session={first}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(page_response.status(), StatusCode::FORBIDDEN);
+    let set_cookie = page_response
+        .headers()
+        .get("Set-Cookie")
+        .and_then(|v| v.to_str().ok())
+        .expect("clearing Set-Cookie")
+        .to_string();
+    assert!(set_cookie.starts_with("kkt_session=;"), "{set_cookie}");
+    assert!(set_cookie.contains("Max-Age=0"), "{set_cookie}");
+    let bytes = axum::body::to_bytes(page_response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let html = String::from_utf8_lossy(&bytes);
+    assert!(html.contains("Sign in with the new key."), "{html}");
+    assert!(
+        html.contains("<a class=\"button\" href=\"/login\">Sign in</a>"),
+        "{html}"
+    );
+    assert!(!html.contains("EventSource"), "{html}");
+    assert_eq!(sessions_store.session(Some(&first)), Session::Ended);
+    assert_eq!(sources.swarms(), [SwarmId::new(PREVIEW_SWARM)]);
+
+    let logout_response = site
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/logout")
+                .header("Host", "localhost")
+                .header("Origin", "http://localhost")
+                .header("Cookie", format!("kkt_session={second}"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("form_token={second_token}")))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(logout_response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(sessions_store.session(Some(&second)), Session::Ended);
+}
