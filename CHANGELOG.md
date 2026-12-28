@@ -19,9 +19,7 @@ the section for `X.Y.Z`.
   the operator acts as: a refused change keeps the rules' own words, with
   no admin-key advice, and the user's ID is recorded as the author of the
   lane versions it saves and retires (`saved_by_admin`, `retired_by_admin`).
-  `Audit::AdminEndpoint` is unchanged, and key mode is as before. Code that
-  turns `multi_org` on and matches on every form of `Audit` must add an arm
-  for the new one (#780).
+  `Audit::AdminEndpoint` is unchanged, and key mode is as before (#780).
 
 ### Fixed
 
@@ -40,6 +38,11 @@ the section for `X.Y.Z`.
   ID's org and returns `None` if the user does not exist. `Users::create_user`
   documents its existing `invalid_argument` refusal for a duplicate user
   ID (#779).
+
+- **`kkt-records` (`multi_org`).** `Audit` has a new form,
+  `ProductAdmin { user }`, when `multi_org` is on (kkt-api-admin's
+  `multi_org` turns on kkt-records'). Code that turns it on and matches on
+  every form of `Audit` must add an arm for it (#780).
 
 ## 2.0.1
 
