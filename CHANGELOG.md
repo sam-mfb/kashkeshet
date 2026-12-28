@@ -34,6 +34,13 @@ the section for `X.Y.Z`.
   be left with a new 32 KiB `-shm` file; the committed changes are kept
   (#778).
 
+### For crates that depend on kkt's crates by git
+
+- **`kkt-api-admin` (`multi_org`).** `UsersRead::user_org` looks up a user
+  ID's org and returns `None` if the user does not exist. `Users::create_user`
+  documents its existing `invalid_argument` refusal for a duplicate user
+  ID (#779).
+
 ## 2.0.1
 
 ### Fixed
