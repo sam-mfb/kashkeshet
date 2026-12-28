@@ -16,4 +16,4 @@ serde.workspace = true
 [features]
 # `multi_org`: org and user management, atomic product writes and access endings.
 # Never on in kkt's release (check-release-packages.sh).
-multi_org = ["dep:kkt-db"]
+multi_org = ["dep:kkt-db", "kkt-records/multi_org"]

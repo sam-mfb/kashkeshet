@@ -10,6 +10,19 @@ a name. A named section's page starts with a line `# vX.Y.Z: name`; an
 unnamed one's starts with its notes. A release candidate `vX.Y.Z-rc.N` uses
 the section for `X.Y.Z`.
 
+## 2.0.2
+
+### Added
+
+- **A product's operators at `/mcp-admin` can carry an audit form of their
+  own.** With `multi_org` on, `Audit::ProductAdmin { user }` names the user
+  the operator acts as: a refused change keeps the rules' own words, with
+  no admin-key advice, and the user's ID is recorded as the author of the
+  lane versions it saves and retires (`saved_by_admin`, `retired_by_admin`).
+  `Audit::AdminEndpoint` is unchanged, and key mode is as before. Code that
+  turns `multi_org` on and matches on every form of `Audit` must add an arm
+  for the new one (#780).
+
 ## 2.0.1
 
 ### Fixed

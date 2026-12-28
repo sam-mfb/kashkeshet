@@ -84,17 +84,26 @@ pub enum Audit {
     /// Someone running a command against the database file directly, with
     /// no server, such as `kkt agent revoke` or `kkt lanes import`.
     CommandLine,
+    /// An operator of a product built on the shared crates, at the admin
+    /// endpoint, acting as `user`: let in by the product's own credential,
+    /// not by an admin key. A refusal keeps the rules' own words, and the
+    /// user's ID is recorded as the author of what it saves or retires.
+    /// `user` is the operator's own user, as its permissions name it.
+    #[cfg(feature = "multi_org")]
+    ProductAdmin { user: UserId },
 }
 
 impl Audit {
     /// What is stored as the author of a change the operator makes, where
     /// the store keeps one (`saved_by_admin`, `retired_by_admin`): the
     /// admin key's name, or `None` for the web page and the command line, as kkt has always
-    /// stored them.
+    /// stored them; for a product's operator, the ID of the user it acts as.
     pub fn author(&self) -> Option<String> {
         match self {
             Audit::WebPage | Audit::CommandLine => None,
             Audit::AdminEndpoint { key_name } => key_name.clone(),
+            #[cfg(feature = "multi_org")]
+            Audit::ProductAdmin { user } => Some(user.as_str().to_string()),
         }
     }
 }
@@ -188,6 +197,18 @@ mod tests {
             Some("admin-sentinel".to_string())
         );
         assert_eq!(Audit::AdminEndpoint { key_name: None }.author(), None);
+    }
+
+    #[cfg(feature = "multi_org")]
+    #[test]
+    fn a_product_admins_author_is_the_user_it_acts_as() {
+        assert_eq!(
+            Audit::ProductAdmin {
+                user: UserId::new("user_ada")
+            }
+            .author(),
+            Some("user_ada".to_string())
+        );
     }
 
     const EVERY: [Permission; 3] = [
