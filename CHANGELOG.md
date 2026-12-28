@@ -25,6 +25,11 @@ the section for `X.Y.Z`.
 
 ### For crates that depend on kkt's crates by git
 
+- **`kkt-api-admin` (`multi_org`).** `UsersRead::user_org` looks up a user
+  ID's org and returns `None` if the user does not exist. `Users::create_user`
+  documents its existing `invalid_argument` refusal for a duplicate user
+  ID (#779).
+
 - **`kkt-web`.** `Admit` gains `SignInAgain(String)` (whatever the features, so
   a `match` on `Admit` needs an arm for it) for a session that may no longer
   see the pages when signing in again may restore access. On
