@@ -139,20 +139,25 @@ pub(crate) fn unsupported(e: &io::Error) -> bool {
 /// makes is noted in `made_here`, so that a later try that locks the same
 /// file knows this process made it. Where there
 /// are no such locks, a file made here is removed again, since it guards
-/// nothing. `before_making` is called between finding no file and making
-/// one, for tests of another process making it in that moment.
+/// nothing. `between` is called at each [`Step`] of making the file, for
+/// tests of another process making or removing it in that moment.
 fn take(
     path: &Path,
     open: &OpenOptions,
     make: bool,
     lock: fn(&File) -> Result<(), TryLockError>,
     made_here: &mut Option<std::fs::Metadata>,
-    before_making: &dyn Fn(&Path),
+    between: &dyn Fn(Step, &Path),
 ) -> io::Result<Option<Guard>> {
     let (file, made) = match open.open(path) {
         Err(e) if e.kind() == ErrorKind::NotFound && make => {
-            before_making(path);
-            new_guard_file(path, open)?
+            between(Step::FoundNone, path);
+            match new_guard_file(path, open, between)? {
+                Some(made) => made,
+                // Made by another process and removed again before it
+                // could be opened: try again.
+                None => return Ok(None),
+            }
         }
         opened => (opened?, false),
     };
@@ -184,12 +189,27 @@ fn take(
     }
 }
 
+/// The moments in making the guard file at which another process may act.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// No file was found, and none is made yet.
+    FoundNone,
+    /// Another process made the file first, and it is not opened yet.
+    FoundAnother,
+}
+
 /// Makes the guard file, and whether this call made it: the file is made
 /// only if none is there, in one step (`O_CREAT | O_EXCL`), so a file
 /// another process made first is opened with `open` and is not counted as
-/// made here. It holds nothing, and its mode gives permission bits to its
-/// owner alone (on Unix), as for kkt's other private files.
-fn new_guard_file(path: &Path, open: &OpenOptions) -> io::Result<(File, bool)> {
+/// made here. `None` if that file was removed before it could be opened,
+/// for the caller to try again. It holds nothing, and its mode gives
+/// permission bits to its owner alone (on Unix), as for kkt's other
+/// private files.
+fn new_guard_file(
+    path: &Path,
+    open: &OpenOptions,
+    between: &dyn Fn(Step, &Path),
+) -> io::Result<Option<(File, bool)>> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -198,8 +218,15 @@ fn new_guard_file(path: &Path, open: &OpenOptions) -> io::Result<(File, bool)> {
         options.mode(GUARD_MODE);
     }
     match options.open(path) {
-        Ok(file) => Ok((file, true)),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok((open.open(path)?, false)),
+        Ok(file) => Ok(Some((file, true))),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            between(Step::FoundAnother, path);
+            match open.open(path) {
+                Ok(file) => Ok(Some((file, false))),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
         Err(e) => Err(e),
     }
 }
@@ -270,7 +297,7 @@ impl Guard {
     pub(crate) fn exclusive(db: &Path, locking: Locking) -> Result<Option<Guard>, StepError> {
         let mut made_here = None;
         for _ in 0..TRIES {
-            if let Some(guard) = Guard::try_exclusive(db, locking, &mut made_here, &|_| {})? {
+            if let Some(guard) = Guard::try_exclusive(db, locking, &mut made_here, &|_, _| {})? {
                 return Ok(Some(guard));
             }
             pause();
@@ -278,13 +305,13 @@ impl Guard {
         Ok(None)
     }
 
-    /// `made_here` is the file an earlier try made, if one did;
-    /// `before_making` is [`take`]'s.
+    /// `made_here` is the file an earlier try made, if one did; `between`
+    /// is [`take`]'s.
     fn try_exclusive(
         db: &Path,
         locking: Locking,
         made_here: &mut Option<std::fs::Metadata>,
-        before_making: &dyn Fn(&Path),
+        between: &dyn Fn(Step, &Path),
     ) -> Result<Option<Guard>, StepError> {
         let path = guard_path(db);
         take(
@@ -293,7 +320,7 @@ impl Guard {
             true,
             locking.exclusive,
             made_here,
-            before_making,
+            between,
         )
         .map_err(|source| locking_failed(&path, source))
     }
@@ -313,7 +340,7 @@ impl Guard {
             if unfinished()? {
                 // Another open may finish it first and hold the guard
                 // shared from then on, so each try looks again.
-                if let Some(_guard) = Guard::try_exclusive(&db, locking, &mut None, &|_| {})
+                if let Some(_guard) = Guard::try_exclusive(&db, locking, &mut None, &|_, _| {})
                     .map_err(GuardError::Guard)?
                 {
                     staged::recover(&db).map_err(|e| match e {
@@ -333,7 +360,7 @@ impl Guard {
                     make,
                     locking.shared,
                     &mut None,
-                    &|_| {},
+                    &|_, _| {},
                 ) {
                     // An upgrade may have started and been killed since the
                     // look above. None can start while this guard is held.
@@ -358,7 +385,7 @@ impl Guard {
 
 #[cfg(test)]
 mod tests {
-    use super::{Guard, Locking, guard_path, still_there};
+    use super::{Guard, IfMissing, Locking, Step, guard_path, still_there, take};
 
     /// A guard file removed or replaced after a process opened it is not
     /// the guard any more.
@@ -414,7 +441,10 @@ mod tests {
         let db = dir.join("kkt.db");
         std::fs::write(&db, b"").expect("db");
         let path = guard_path(&db);
-        let another_start = |path: &std::path::Path| {
+        let another_start = |step: Step, path: &std::path::Path| {
+            if step != Step::FoundNone {
+                return;
+            }
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -429,6 +459,56 @@ mod tests {
             .expect("free once the other start let it go");
         guard.remove_made().expect("let go");
         assert!(path.exists(), "the other start's guard file is left");
+    }
+
+    /// A guard file another start made, and removed again (as a refused
+    /// upgrade does) before this start could open it, is no guard and no
+    /// error: this try ends for the caller to try again, whether it wants
+    /// the guard exclusive (an upgrade) or shared (an open that may write).
+    #[test]
+    fn a_guard_another_start_made_and_removed_before_this_one_opened_it_is_tried_again() {
+        let dir = kkt_scratch::Dir::new("guard-made-and-removed");
+        let db = dir.join("kkt.db");
+        std::fs::write(&db, b"").expect("db");
+        let path = guard_path(&db);
+        let another_start = |step: Step, path: &std::path::Path| match step {
+            Step::FoundNone => {
+                std::fs::write(path, b"").expect("the other start makes the guard");
+            }
+            Step::FoundAnother => {
+                std::fs::remove_file(path).expect("and removes it after its refusal");
+            }
+        };
+        let tried = Guard::try_exclusive(&db, Locking::SYSTEM, &mut None, &another_start)
+            .expect("no error");
+        assert!(tried.is_none(), "tried again");
+        let shared = take(
+            &path,
+            std::fs::OpenOptions::new().read(true),
+            true,
+            Locking::SYSTEM.shared,
+            &mut None,
+            &another_start,
+        )
+        .expect("no error");
+        assert!(shared.is_none(), "tried again");
+        // The next try, with no other start, makes the guard as its own.
+        let guard = Guard::exclusive(&db, Locking::SYSTEM)
+            .expect("try")
+            .expect("the guard");
+        guard.remove_made().expect("remove");
+        assert!(!path.exists(), "its own guard file is removed");
+    }
+
+    /// An open that may write a database whose folder is missing goes on
+    /// with no guard, for SQLite to say so, and is not tried again.
+    #[test]
+    fn an_open_in_a_missing_folder_goes_on_without_a_guard() {
+        let dir = kkt_scratch::Dir::new("guard-missing-folder");
+        let db = dir.join("not-there").join("kkt.db");
+        let guard = Guard::for_open(&db, IfMissing::Make, Locking::SYSTEM).expect("no error");
+        assert!(guard.is_none());
+        assert!(!dir.join("not-there").exists());
     }
 
     /// Only a guard this process made is removed after a refusal.
