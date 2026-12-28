@@ -1,4 +1,4 @@
-//! Versioned announcements made by a user or their org's administrator.
+//! User records and their versioned announcements.
 
 use crate::{
     Rules,
@@ -6,7 +6,7 @@ use crate::{
     orgs::{insert_new_swarm, require_org},
     store::NewChange,
 };
-use kkt_api_admin::{Users, Via};
+use kkt_api_admin::{Users, UsersRead, Via};
 use kkt_api_agent::{
     Actor, Answer, Code, OrgId, Permission, RuleError, Scope, SwarmId, UserAnnouncement, UserId,
 };
@@ -120,6 +120,16 @@ impl Users for Rules {
                     )?;
                     Ok(saved)
                 })
+                .await
+        })
+    }
+}
+
+impl UsersRead for Rules {
+    fn user_org(&self, user: UserId) -> Answer<'_, Option<OrgId>> {
+        Box::pin(async move {
+            self.db()
+                .read(move |store, _| Ok(store.user_org(&user)?))
                 .await
         })
     }

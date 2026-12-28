@@ -7,7 +7,7 @@
 
 use futures::future::join_all;
 use kkt_api_admin::{
-    Admin, Atomic, AtomicChange, AtomicOutcome, Initiator, NewAvatar, Orgs, Users, Via,
+    Admin, Atomic, AtomicChange, AtomicOutcome, Initiator, NewAvatar, Orgs, Users, UsersRead, Via,
 };
 use kkt_api_agent::{
     Actor, Agent, Agents, Api, Code, Lanes as AgentLanes, Messages, NewChannel, OrgId, Result,
@@ -151,6 +151,44 @@ fn refused_alike<T>(code: Code, theirs: (&str, Result<T>), nobodys: (&str, Resul
         theirs.message.replace(named, "<name>"),
         nobodys.message.replace(absent, "<name>")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_lookup_can_confirm_a_retried_first_sign_in() {
+    let (_folder, products) = products("user-org").await;
+    for product in &products {
+        let main_rules = rules(product, &main());
+        let users: &dyn UsersRead = &main_rules;
+        assert_eq!(
+            users.user_org(UserId::main()).await.expect("main user"),
+            Some(main_org())
+        );
+        assert_eq!(
+            users.user_org(user_of(&other())).await.expect("other user"),
+            Some(other_org())
+        );
+
+        let user = UserId::new("user_retry");
+        assert_eq!(
+            users.user_org(user.clone()).await.expect("absent user"),
+            None
+        );
+        users
+            .create_user(None, via(), other_org(), user.clone(), None)
+            .await
+            .expect("first sign-in");
+        let duplicate = refusal(
+            users
+                .create_user(None, via(), other_org(), user.clone(), None)
+                .await,
+        );
+        assert_eq!(duplicate.code, Code::InvalidArgument);
+        assert_eq!(duplicate.message, "the user already exists");
+        assert_eq!(
+            users.user_org(user).await.expect("created user"),
+            Some(other_org())
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

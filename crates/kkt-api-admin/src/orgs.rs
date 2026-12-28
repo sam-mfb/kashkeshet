@@ -35,6 +35,7 @@ pub trait Orgs: Send + Sync {
 /// that the product chooses from injected randomness and never takes from
 /// a caller, so an `"already exists"` refusal names no org and tells a
 /// caller nothing about other orgs.
+/// For the product's user-to-org lookup, see [`UsersRead::user_org`].
 pub trait Users: Send + Sync {
     /// Makes `user` in `org` and, with `personal`, a new swarm in `org` for
     /// that user, all in one transaction. Both `user` and `personal` are
@@ -42,6 +43,7 @@ pub trait Users: Send + Sync {
     /// supplied by a caller; a duplicate is refused without naming any org
     /// and rolls back the whole write. Needs `Change` at `Scope::Org`, from
     /// an operator acting in a swarm of `org`, or at `Scope::Server`.
+    /// A duplicate user ID is refused with [`kkt_records::Code::InvalidArgument`].
     ///
     /// With `by` `None`, the new user is the actor: a person's first
     /// sign-in, which the product alone authorizes, recorded as made by that
@@ -65,4 +67,12 @@ pub trait Users: Send + Sync {
         user: UserId,
         text: String,
     ) -> Answer<'_, UserAnnouncement>;
+}
+
+/// User reads for the product.
+pub trait UsersRead: Users {
+    /// Looks up `user` across the server and returns its org, or `None` if
+    /// the user does not exist. The product supplies a user ID it chose and
+    /// authorizes the lookup before sharing the result with a caller.
+    fn user_org(&self, user: UserId) -> Answer<'_, Option<OrgId>>;
 }
