@@ -200,6 +200,7 @@ struct Reply {
     status: StatusCode,
     location: Option<String>,
     retry_after: Option<String>,
+    cache_control: Option<String>,
     cookies: Vec<String>,
     body: String,
 }
@@ -219,6 +220,10 @@ async fn send(site: &Router, request: axum::http::Request<Body>) -> Reply {
             .map(str::to_string),
         retry_after: headers
             .get("Retry-After")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string),
+        cache_control: headers
+            .get("Cache-Control")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string),
         cookies: headers
@@ -2097,4 +2102,739 @@ async fn pending_sign_ins_stop_at_the_cap_with_503_and_retry_after_without_evict
     .await;
     assert_eq!(finish_p3.status, StatusCode::SEE_OTHER);
     assert_eq!(finish_p3.location.as_deref(), Some("/announcement"));
+}
+
+/// A redirect gate whose answer for an existing session can be set or
+/// switched mid-request, while a freshly signed-in `"fresh"` session is
+/// admitted.
+struct TurnAwayGate {
+    answer: Mutex<Option<Admit<Viewer>>>,
+    from_call: usize,
+    asked: Mutex<usize>,
+    started: Mutex<usize>,
+}
+
+impl TurnAwayGate {
+    fn always(answer: Admit<Viewer>) -> TurnAwayGate {
+        TurnAwayGate {
+            answer: Mutex::new(Some(answer)),
+            from_call: 1,
+            asked: Mutex::new(0),
+            started: Mutex::new(0),
+        }
+    }
+
+    fn from_call(from_call: usize, answer: Admit<Viewer>) -> TurnAwayGate {
+        TurnAwayGate {
+            answer: Mutex::new(Some(answer)),
+            from_call,
+            asked: Mutex::new(0),
+            started: Mutex::new(0),
+        }
+    }
+
+    fn started_count(&self) -> usize {
+        *self.started.lock().expect("started count")
+    }
+}
+
+impl Gate for TurnAwayGate {
+    type SignedIn = String;
+
+    fn admits(&self, session: Session<String>) -> BoxFuture<'_, Admit<Viewer>> {
+        let mut asked = self.asked.lock().expect("asked count");
+        *asked += 1;
+        let call = *asked;
+        let admit = match session {
+            Session::Live(holder) if holder == "fresh" => {
+                Admit::Yes(viewer_with(kkt_api_agent::Scope::Server, "user-alice"))
+            }
+            Session::Live(_) => match self.answer.lock().expect("answer").clone() {
+                Some(turn_away) if call >= self.from_call => turn_away,
+                _ => Admit::Yes(viewer_with(kkt_api_agent::Scope::Server, "user-alice")),
+            },
+            Session::Absent | Session::Ended => Admit::No("sign in first".to_string()),
+        };
+        Box::pin(std::future::ready(admit))
+    }
+
+    fn sign_in(&self, _key: &str) -> SignIn<String> {
+        SignIn::Refused(SignInRefused::new("no key sign-in here"))
+    }
+}
+
+impl RedirectGate for TurnAwayGate {
+    fn start_redirect(&self) -> BoxFuture<'_, Redirect> {
+        *self.started.lock().expect("started count") += 1;
+        Box::pin(std::future::ready(Redirect::To {
+            location: PROVIDER.to_string(),
+            pending: b"kept-state".to_vec(),
+        }))
+    }
+
+    fn finish_redirect<'a>(
+        &'a self,
+        _query: &'a str,
+        pending: Vec<u8>,
+    ) -> BoxFuture<'a, SignIn<String>> {
+        assert_eq!(pending, b"kept-state");
+        Box::pin(std::future::ready(SignIn::Admitted("fresh".to_string())))
+    }
+}
+
+fn build_turn_away_site(
+    sources: Arc<Preview>,
+    gate: Arc<TurnAwayGate>,
+    sessions: Arc<Sessions<String>>,
+    sign_in: RedirectSignIn,
+) -> Router {
+    router_with_redirect(
+        sources as Arc<dyn OperatorApi>,
+        AllowedHosts::new(&[]).expect("loopback hosts"),
+        gate,
+        sessions,
+        Arc::new(kkt_log::testing::CapturedLog::default()),
+        Settings::DEFAULT,
+        sign_in,
+    )
+    .expect("sign-in sessions")
+}
+
+#[tokio::test]
+async fn sign_in_again_shows_the_reason_ends_the_session_and_offers_the_round_trip() {
+    let sessions_store = sessions(Access::SignIn);
+    let old_session = sessions_store.start("alice".to_string());
+    let gate = Arc::new(TurnAwayGate::always(Admit::SignInAgain(
+        "Access paused for <review> & check.".to_string(),
+    )));
+    let mut sign_in = config(Duration::from_secs(600));
+    sign_in.secure = true;
+    let site = build_turn_away_site(
+        preview(),
+        gate.clone(),
+        sessions_store.clone(),
+        sign_in.clone(),
+    );
+
+    let notice = send(&site, get("/history?x=1", &[("pro_session", &old_session)])).await;
+    assert_eq!(notice.status, StatusCode::FORBIDDEN, "{}", notice.body);
+    assert_eq!(notice.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(notice.location, None);
+    assert_eq!(
+        gate.started_count(),
+        0,
+        "showing the reason does not start a pending redirect yet"
+    );
+    assert_eq!(
+        sessions_store.session(Some(&old_session)),
+        Session::Ended,
+        "the turned-away session ends at once"
+    );
+    let cleared = notice
+        .cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("pro_session="))
+        .expect("the session cookie is cleared");
+    assert_eq!(cookie_value(&notice, "pro_session"), Some(""));
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(cleared.contains("SameSite=Lax"), "{cleared}");
+    assert!(cleared.contains("HttpOnly"), "{cleared}");
+    assert!(cleared.contains("Secure"), "{cleared}");
+    assert!(
+        notice
+            .body
+            .contains("Access paused for &#60;review&#62; &#38; check."),
+        "{}",
+        notice.body
+    );
+    assert!(!notice.body.contains("<review>"), "{}", notice.body);
+    assert!(
+        notice
+            .body
+            .contains("<a class=\"button\" href=\"/history?x=1\">Sign in</a>"),
+        "{}",
+        notice.body
+    );
+    assert!(!notice.body.contains("name=\"key\""), "no key form");
+    assert!(
+        !notice.body.contains("action=\"/logout\""),
+        "no logout form once the session has ended"
+    );
+    assert!(
+        !notice.body.contains("EventSource"),
+        "no live-feed script that would reload away from the reason"
+    );
+
+    // Even a client that sends the ended cookie again goes on the redirect
+    // round trip rather than looping on the ended session.
+    let with_stale_cookie =
+        send(&site, get("/history?x=1", &[("pro_session", &old_session)])).await;
+    assert_eq!(with_stale_cookie.status, StatusCode::SEE_OTHER);
+    assert_eq!(with_stale_cookie.location.as_deref(), Some(PROVIDER));
+    assert_eq!(gate.started_count(), 1);
+
+    // Following the offered link without the cleared cookie starts the
+    // redirect round trip and lands back on the requested path and query.
+    let start = send(&site, get("/history?x=1", &[])).await;
+    assert_eq!(start.status, StatusCode::SEE_OTHER);
+    assert_eq!(start.location.as_deref(), Some(PROVIDER));
+    assert_eq!(gate.started_count(), 2);
+    let pending = cookie_value(&start, "pro_pending").expect("a pending ID");
+    let back = send(
+        &site,
+        get("/auth/callback?code=ok", &[("pro_pending", pending)]),
+    )
+    .await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER);
+    assert_eq!(back.location.as_deref(), Some("/history?x=1"));
+    let fresh_session = cookie_value(&back, "pro_session").expect("a new session ID");
+    assert_ne!(fresh_session, old_session);
+    let admitted = send(
+        &site,
+        get("/history?x=1", &[("pro_session", fresh_session)]),
+    )
+    .await;
+    assert_eq!(admitted.status, StatusCode::OK, "{}", admitted.body);
+    assert!(admitted.body.contains("Upgrade history"));
+
+    // Admit::No and Admit::Refused keep their existing behavior unchanged.
+    let no_sessions = sessions(Access::SignIn);
+    let no_session = no_sessions.start("alice".to_string());
+    let no_gate = Arc::new(TurnAwayGate::always(Admit::No("gone".to_string())));
+    let no_site = build_turn_away_site(
+        preview(),
+        no_gate.clone(),
+        no_sessions.clone(),
+        sign_in.clone(),
+    );
+    let no_reply = send(&no_site, get("/history", &[("pro_session", &no_session)])).await;
+    assert_eq!(no_reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(no_reply.location.as_deref(), Some(PROVIDER));
+    assert_eq!(no_gate.started_count(), 1);
+    assert_eq!(
+        no_sessions.session(Some(&no_session)),
+        Session::Live("alice".to_string())
+    );
+    assert!(cookie_value(&no_reply, "pro_session").is_none());
+
+    let refused_sessions = sessions(Access::SignIn);
+    let refused_session = refused_sessions.start("alice".to_string());
+    let refused_gate = Arc::new(TurnAwayGate::always(Admit::Refused(
+        "not allowed".to_string(),
+    )));
+    let refused_site = build_turn_away_site(
+        preview(),
+        refused_gate.clone(),
+        refused_sessions.clone(),
+        sign_in,
+    );
+    let refused_reply = send(
+        &refused_site,
+        get("/history", &[("pro_session", &refused_session)]),
+    )
+    .await;
+    assert_eq!(refused_reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused_reply.body, "not allowed");
+    assert!(refused_reply.cookies.is_empty());
+    assert_eq!(refused_gate.started_count(), 0);
+    assert_eq!(
+        refused_sessions.session(Some(&refused_session)),
+        Session::Live("alice".to_string())
+    );
+}
+
+#[tokio::test]
+async fn an_answer_that_turns_into_sign_in_again_at_recheck_shows_the_reason_and_ends_the_session()
+{
+    let sessions_store = sessions(Access::SignIn);
+    let session = sessions_store.start("alice".to_string());
+    let gate = Arc::new(TurnAwayGate::from_call(
+        2,
+        Admit::SignInAgain("Your access changed while loading.".to_string()),
+    ));
+    let site = build_turn_away_site(
+        preview(),
+        gate.clone(),
+        sessions_store.clone(),
+        config(Duration::from_secs(600)),
+    );
+
+    let reply = send(
+        &site,
+        get("/history?from=recheck", &[("pro_session", &session)]),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert!(
+        !reply.body.contains("Upgrade history"),
+        "the built page is discarded: {}",
+        reply.body
+    );
+    assert!(
+        reply.body.contains("Your access changed while loading."),
+        "{}",
+        reply.body
+    );
+    assert!(
+        reply
+            .body
+            .contains("<a class=\"button\" href=\"/history?from=recheck\">Sign in</a>"),
+        "{}",
+        reply.body
+    );
+    assert_eq!(sessions_store.session(Some(&session)), Session::Ended);
+    assert_eq!(cookie_value(&reply, "pro_session"), Some(""));
+    assert_eq!(gate.started_count(), 0);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the live feed has no clock; real time only bounds how long the test waits for it to close"
+)]
+async fn sign_in_again_closes_an_idle_feed_and_a_dropped_tab_reloads_to_the_reason() {
+    // When one tab visits a page and receives SignInAgain, ending the
+    // session closes another tab's idle feed at once.
+    let first_sessions = sessions(Access::SignIn);
+    let first_session = first_sessions.start("alice".to_string());
+    let first_gate = Arc::new(TurnAwayGate {
+        answer: Mutex::new(None),
+        from_call: 1,
+        asked: Mutex::new(0),
+        started: Mutex::new(0),
+    });
+    let first_site = build_turn_away_site(
+        preview(),
+        first_gate.clone(),
+        first_sessions.clone(),
+        config(Duration::from_secs(600)),
+    );
+    let idle_feed = {
+        let site = first_site.clone();
+        let session = first_session.clone();
+        tokio::spawn(async move { send(&site, get("/events", &[("pro_session", &session)])).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    *first_gate.answer.lock().expect("answer") =
+        Some(Admit::SignInAgain("Sign in again to continue.".to_string()));
+    let page_reply = send(
+        &first_site,
+        get("/lanes", &[("pro_session", &first_session)]),
+    )
+    .await;
+    assert_eq!(page_reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(first_sessions.session(Some(&first_session)), Session::Ended);
+    let feed_reply = tokio::time::timeout(Duration::from_secs(10), idle_feed)
+        .await
+        .expect("the idle feed closes when SignInAgain ends the session")
+        .expect("the feed task");
+    assert_eq!(feed_reply.status, StatusCode::OK);
+    assert!(!feed_reply.body.contains("event:"), "{}", feed_reply.body);
+
+    // When an open tab's feed drops first because a notice's recheck saw
+    // SignInAgain, the tab's HEAD/GET /events probes get 401 without
+    // consuming the session, so its reload still shows the reason.
+    let second_sources = preview();
+    let second_sessions = sessions(Access::SignIn);
+    let tab_session = second_sessions.start("alice".to_string());
+    let second_gate = Arc::new(TurnAwayGate::from_call(
+        3,
+        Admit::SignInAgain("Session paused; sign in again.".to_string()),
+    ));
+    let second_site = build_turn_away_site(
+        second_sources.clone(),
+        second_gate.clone(),
+        second_sessions.clone(),
+        config(Duration::from_secs(600)),
+    );
+    let dropping_feed = {
+        let site = second_site.clone();
+        let session = tab_session.clone();
+        tokio::spawn(async move { send(&site, get("/events", &[("pro_session", &session)])).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let api = second_sources.in_swarm_operator(SwarmId::new(PREVIEW_SWARM));
+    api.create_channel_as_operator(
+        Actor::Operator(kkt_api_sim::preview_viewer().operator),
+        NewChannel {
+            name: "after-pause".to_string(),
+            open: true,
+            purpose: None,
+            members: Vec::new(),
+        },
+    )
+    .await
+    .expect("a channel, and its notice");
+    let dropped = tokio::time::timeout(Duration::from_secs(10), dropping_feed)
+        .await
+        .expect("the feed closes when the notice recheck sees SignInAgain")
+        .expect("the feed task");
+    assert_eq!(dropped.status, StatusCode::OK);
+    assert!(!dropped.body.contains("after-pause"), "{}", dropped.body);
+
+    let mut head_events = get("/events", &[("pro_session", &tab_session)]);
+    *head_events.method_mut() = axum::http::Method::HEAD;
+    let head_reply = send(&second_site, head_events).await;
+    assert_eq!(head_reply.status, StatusCode::UNAUTHORIZED);
+    assert!(head_reply.cookies.is_empty());
+
+    let reconnect_reply = send(
+        &second_site,
+        get("/events", &[("pro_session", &tab_session)]),
+    )
+    .await;
+    assert_eq!(reconnect_reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reconnect_reply.body, "Session paused; sign in again.");
+    assert!(reconnect_reply.cookies.is_empty());
+    assert_eq!(
+        second_sessions.session(Some(&tab_session)),
+        Session::Live("alice".to_string()),
+        "feed probes leave the session for the tab's reload to show the reason"
+    );
+    assert_eq!(second_gate.started_count(), 0);
+
+    let reload = send(
+        &second_site,
+        get("/lanes", &[("pro_session", &tab_session)]),
+    )
+    .await;
+    assert_eq!(reload.status, StatusCode::FORBIDDEN, "{}", reload.body);
+    assert!(
+        reload.body.contains("Session paused; sign in again."),
+        "{}",
+        reload.body
+    );
+    assert!(
+        reload
+            .body
+            .contains("<a class=\"button\" href=\"/lanes\">Sign in</a>"),
+        "{}",
+        reload.body
+    );
+    assert_eq!(second_sessions.session(Some(&tab_session)), Session::Ended);
+    assert_eq!(cookie_value(&reload, "pro_session"), Some(""));
+}
+
+#[tokio::test]
+async fn a_post_refused_with_sign_in_again_changes_nothing_uses_no_pending_slot_and_offers_the_front_page()
+ {
+    let sources = preview();
+    let sessions_store = sessions(Access::SignIn);
+    let session = sessions_store.start("alice".to_string());
+    let token = sessions_store
+        .form_token(Some(&session))
+        .expect("a live session's form token");
+    let gate = Arc::new(TurnAwayGate::always(Admit::SignInAgain(
+        "Refresh your sign-in.".to_string(),
+    )));
+    let mut sign_in = config(Duration::from_secs(600));
+    sign_in.max_pending = 1;
+    let site = build_turn_away_site(
+        sources.clone(),
+        gate.clone(),
+        sessions_store.clone(),
+        sign_in.clone(),
+    );
+
+    let operator = kkt_api_sim::preview_viewer().operator;
+    let api = sources.in_swarm_operator(SwarmId::new(PREVIEW_SWARM));
+    let before = api
+        .overview(
+            &operator,
+            crate::WEB_ACTIVITY_WINDOW,
+            crate::WEB_ACTIVITY_BUCKET,
+        )
+        .await
+        .expect("overview");
+
+    let reply = send(
+        &site,
+        post(
+            "/channels/create",
+            &[("pro_session", &session)],
+            format!("form_token={token}&name=blocked-channel&open=1"),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert!(
+        reply.body.contains("Refresh your sign-in."),
+        "{}",
+        reply.body
+    );
+    assert!(
+        reply
+            .body
+            .contains("<a class=\"button\" href=\"/\">Sign in</a>"),
+        "a POST-only route links Sign in to the front page: {}",
+        reply.body
+    );
+    assert_eq!(sessions_store.session(Some(&session)), Session::Ended);
+    assert_eq!(cookie_value(&reply, "pro_session"), Some(""));
+    assert_eq!(gate.started_count(), 0);
+
+    let after = api
+        .overview(
+            &operator,
+            crate::WEB_ACTIVITY_WINDOW,
+            crate::WEB_ACTIVITY_BUCKET,
+        )
+        .await
+        .expect("overview");
+    assert_eq!(after.channels.len(), before.channels.len());
+
+    // Delivery-time recheck on a POST also ends the session, offers `/`,
+    // and consumes no pending slot.
+    let recheck_sessions = sessions(Access::SignIn);
+    let recheck_session = recheck_sessions.start("alice".to_string());
+    let recheck_token = recheck_sessions
+        .form_token(Some(&recheck_session))
+        .expect("a live session's form token");
+    let recheck_gate = Arc::new(TurnAwayGate::from_call(
+        2,
+        Admit::SignInAgain("Refresh after change.".to_string()),
+    ));
+    let recheck_site = build_turn_away_site(
+        preview(),
+        recheck_gate.clone(),
+        recheck_sessions.clone(),
+        sign_in,
+    );
+    let recheck_post = send(
+        &recheck_site,
+        post(
+            "/announcement",
+            &[("pro_session", &recheck_session)],
+            format!("form_token={recheck_token}&text=hello"),
+        ),
+    )
+    .await;
+    assert_eq!(recheck_post.status, StatusCode::FORBIDDEN);
+    assert!(recheck_post.body.contains("Refresh after change."));
+    assert!(
+        recheck_post
+            .body
+            .contains("<a class=\"button\" href=\"/\">Sign in</a>")
+    );
+    assert_eq!(
+        recheck_sessions.session(Some(&recheck_session)),
+        Session::Ended
+    );
+    assert_eq!(cookie_value(&recheck_post, "pro_session"), Some(""));
+    assert_eq!(recheck_gate.started_count(), 0);
+
+    // The single pending slot on `site` is still available when the
+    // front-page Sign in link is followed.
+    let start = send(&site, get("/", &[])).await;
+    assert_eq!(start.status, StatusCode::SEE_OTHER);
+    assert_eq!(gate.started_count(), 1);
+}
+
+/// In a real browser, a turned-away session stays on the reason page
+/// without auto-reloading to the provider, deletes its cleared cookie,
+/// and following the Sign in link completes a fresh cross-site round trip.
+#[tokio::test]
+async fn the_browser_stays_on_the_sign_in_again_reason_and_follows_its_link_through_the_provider() {
+    use axum::routing::get as route_get;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct BrowserTurnAwayGate {
+        location: String,
+        turn_away_first: AtomicBool,
+        finished: AtomicUsize,
+    }
+
+    impl Gate for BrowserTurnAwayGate {
+        type SignedIn = String;
+
+        fn admits(&self, session: Session<String>) -> BoxFuture<'_, Admit<Viewer>> {
+            let admit = match session {
+                Session::Live(holder)
+                    if holder == "visit-1" && self.turn_away_first.load(Ordering::SeqCst) =>
+                {
+                    Admit::SignInAgain("Your session must sign in again.".to_string())
+                }
+                Session::Live(_) => {
+                    Admit::Yes(viewer_with(kkt_api_agent::Scope::Server, "user-alice"))
+                }
+                Session::Absent | Session::Ended => Admit::No("sign in first".to_string()),
+            };
+            Box::pin(std::future::ready(admit))
+        }
+
+        fn sign_in(&self, _key: &str) -> SignIn<String> {
+            SignIn::Refused(SignInRefused::new("no key sign-in here"))
+        }
+    }
+
+    impl RedirectGate for BrowserTurnAwayGate {
+        fn start_redirect(&self) -> BoxFuture<'_, Redirect> {
+            Box::pin(std::future::ready(Redirect::To {
+                location: self.location.clone(),
+                pending: b"kept-state".to_vec(),
+            }))
+        }
+
+        fn finish_redirect<'a>(
+            &'a self,
+            _query: &'a str,
+            _pending: Vec<u8>,
+        ) -> BoxFuture<'a, SignIn<String>> {
+            let n = self.finished.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(std::future::ready(SignIn::Admitted(format!("visit-{n}"))))
+        }
+    }
+
+    let Some(browser) = chromium() else {
+        assert!(
+            std::env::var_os("KKT_TEST_BROWSER_REQUIRED").is_none(),
+            "no Chromium found, and this run requires one (set KKT_TEST_CHROMIUM)"
+        );
+        eprintln!("no Chromium found (set KKT_TEST_CHROMIUM); browser SignInAgain test not run");
+        return;
+    };
+    let page_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("page listener");
+    let page_addr = page_listener.local_addr().expect("page address");
+    let authorize_calls = Arc::new(AtomicUsize::new(0));
+    let authorize_seen = authorize_calls.clone();
+    let provider = axum::Router::new().route(
+        "/authorize",
+        route_get(move || {
+            let calls = authorize_seen.clone();
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    axum::response::Html(format!(
+                        "<!doctype html><title>Provider</title><p>signing you in</p><script>location.replace('http://page.test:{}/auth/callback?code=ok')</script>",
+                        page_addr.port()
+                    ))
+                } else {
+                    axum::response::Html(
+                        "<!doctype html><title>Provider</title><p>Unexpected third sign-in</p>"
+                            .to_string(),
+                    )
+                }
+            }
+        }),
+    );
+    let provider_listener = tokio::net::TcpListener::bind("127.0.0.2:0")
+        .await
+        .expect("provider listener");
+    let provider_addr = provider_listener.local_addr().expect("provider address");
+    let gate = Arc::new(BrowserTurnAwayGate {
+        location: format!("http://provider.test:{}/authorize", provider_addr.port()),
+        turn_away_first: AtomicBool::new(false),
+        finished: AtomicUsize::new(0),
+    });
+    let site = router_with_redirect(
+        preview() as Arc<dyn OperatorApi>,
+        AllowedHosts::new(&["page.test".to_string()]).expect("the page's host"),
+        gate.clone(),
+        sessions(Access::SignIn),
+        Arc::new(kkt_log::testing::CapturedLog::default()),
+        Settings::DEFAULT,
+        config(Duration::from_secs(600)),
+    )
+    .expect("sign-in sessions");
+    let page_server = tokio::spawn(async move {
+        axum::serve(page_listener, site).await.expect("page server");
+    });
+    let provider_server = tokio::spawn(async move {
+        axum::serve(provider_listener, provider)
+            .await
+            .expect("provider server");
+    });
+
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("../../target"));
+    let scratch = target.join(format!("tmp/sa-{}", std::process::id()));
+    let profile = scratch.join("p");
+    let browser_tmp = scratch.join("t");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&profile).expect("a browser profile");
+    std::fs::create_dir_all(&browser_tmp).expect("a browser temp folder");
+    let host_rules = "--host-resolver-rules=MAP page.test 127.0.0.1, MAP provider.test 127.0.0.2";
+    let profile_arg = format!("--user-data-dir={}", profile.display());
+    let history_url = format!("http://page.test:{}/history", page_addr.port());
+
+    // First visit signs the browser in to `/history`.
+    let first = run_chromium(
+        &browser,
+        &browser_tmp,
+        &[
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--dump-dom",
+            host_rules,
+            &profile_arg,
+            &history_url,
+        ],
+    )
+    .await;
+    let first_dom = String::from_utf8_lossy(&first.stdout);
+    assert!(first_dom.contains("Upgrade history"), "{first_dom}");
+    assert_eq!(authorize_calls.load(Ordering::SeqCst), 1);
+
+    // Turn the first session away with SignInAgain: the browser stays on
+    // the reason page and does not auto-reload to the provider.
+    gate.turn_away_first.store(true, Ordering::SeqCst);
+    let turned_away = run_chromium(
+        &browser,
+        &browser_tmp,
+        &[
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--virtual-time-budget=2000",
+            "--dump-dom",
+            host_rules,
+            &profile_arg,
+            &history_url,
+        ],
+    )
+    .await;
+    let reason_dom = String::from_utf8_lossy(&turned_away.stdout);
+    assert!(
+        reason_dom.contains("Your session must sign in again."),
+        "{reason_dom}"
+    );
+    assert!(
+        reason_dom.contains("<a class=\"button\" href=\"/history\">Sign in</a>"),
+        "{reason_dom}"
+    );
+    assert!(!reason_dom.contains("Upgrade history"), "{reason_dom}");
+    assert_eq!(
+        authorize_calls.load(Ordering::SeqCst),
+        1,
+        "the browser stays on the reason until the person chooses to sign in"
+    );
+
+    // Visiting `/history` (the Sign in link's target) with the same
+    // profile uses neither the deleted cookie nor a cached 403: it goes
+    // through the provider and lands back on `/history` signed in.
+    let signed_in_again = run_chromium(
+        &browser,
+        &browser_tmp,
+        &[
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--dump-dom",
+            host_rules,
+            &profile_arg,
+            &history_url,
+        ],
+    )
+    .await;
+    let final_dom = String::from_utf8_lossy(&signed_in_again.stdout);
+    assert!(final_dom.contains("Upgrade history"), "{final_dom}");
+    assert_eq!(authorize_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(gate.finished.load(Ordering::SeqCst), 2);
+
+    page_server.abort();
+    provider_server.abort();
+    let _ = std::fs::remove_dir_all(&scratch);
 }

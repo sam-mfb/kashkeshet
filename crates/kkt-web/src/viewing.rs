@@ -16,14 +16,15 @@ use super::gate::{Admit, Gate, SignIn};
 #[cfg(feature = "multi_org")]
 use super::sessions::Session;
 use super::sessions::{Held, Sessions};
-use super::sign_in::{EVENTS_PATH, LOGIN_PATH, session_cookie};
+use super::sign_in::{EVENTS_PATH, LOGIN_PATH, clear_cookie, session_cookie};
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use futures::future::BoxFuture;
 use kkt_api_agent::Operator;
 use kkt_api_operator::OperatorApi;
+use kkt_log::Log;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ pub(crate) struct Viewing<S> {
     pub gate: Arc<dyn Gate<SignedIn = S>>,
     pub sessions: Arc<Sessions<S>>,
     pub api: Arc<dyn OperatorApi>,
+    pub log: Arc<dyn Log>,
 }
 
 /// The application in the swarm of this request's admitted viewer, and
@@ -53,7 +55,8 @@ pub(crate) async fn admit<S: Held>(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let session_id = session_cookie(request.headers());
+    let headers = request.headers().clone();
+    let session_id = session_cookie(&headers);
     let session = viewing.sessions.session(session_id.as_deref());
     match viewing.gate.admits(session).await {
         Admit::Yes(viewer) => {
@@ -71,6 +74,29 @@ pub(crate) async fn admit<S: Held>(
             (StatusCode::UNAUTHORIZED, reason).into_response()
         }
         Admit::No(_) => Redirect::to(LOGIN_PATH).into_response(),
+        Admit::SignInAgain(reason) if !viewing.sessions.sign_in_required() => {
+            (StatusCode::FORBIDDEN, reason).into_response()
+        }
+        Admit::SignInAgain(reason)
+            if request.uri().path() == EVENTS_PATH || *request.method() == Method::HEAD =>
+        {
+            (StatusCode::UNAUTHORIZED, reason).into_response()
+        }
+        Admit::SignInAgain(reason) => {
+            if let Some(id) = session_id.as_deref() {
+                viewing.sessions.end(id);
+            }
+            let cleared = clear_cookie(&headers);
+            let mut response =
+                crate::sign_in_again_page(viewing.log.as_ref(), reason, LOGIN_PATH.to_string());
+            crate::append_header(
+                &mut response,
+                viewing.log.as_ref(),
+                header::SET_COOKIE,
+                &cleared,
+            );
+            response
+        }
         Admit::Refused(reason) => (StatusCode::FORBIDDEN, reason).into_response(),
     }
 }
@@ -101,8 +127,9 @@ pub(crate) trait Forms: Send + Sync {
     fn session_live(&self, session_id: Option<&str>) -> bool;
 
     /// Whether the viewer with this session (if any) was let in: admitted,
-    /// or refused for who they are ([`Admit::Refused`]). Either way their
-    /// session is live, and signing out ends it.
+    /// asked to sign in again ([`Admit::SignInAgain`]), or refused for who
+    /// they are ([`Admit::Refused`]). Either way their session is live, and
+    /// signing out ends it.
     fn let_in<'a>(&'a self, session_id: Option<&'a str>) -> BoxFuture<'a, bool>;
 
     /// Checks the key a viewer typed and, if the gate lets them in, starts
@@ -161,7 +188,7 @@ impl<S: Held> Forms for GateForms<S> {
             let session = self.sessions.session(session_id);
             matches!(
                 self.gate.admits(session).await,
-                Admit::Yes(_) | Admit::Refused(_)
+                Admit::Yes(_) | Admit::SignInAgain(_) | Admit::Refused(_)
             )
         })
     }
