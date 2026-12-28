@@ -7,14 +7,21 @@ use crate::{
 };
 use kkt_clock::Time;
 
+/// Where an operator's change came from, as the change log records it. An
+/// admin key's name is part of it; a product's operator at the admin
+/// endpoint is `mcp-admin`, since the change log records its user beside
+/// it.
 pub(crate) fn operator_surface(audit: &Audit) -> String {
+    // The last arm stands for the forms only some builds have
+    // (`Audit::ProductAdmin`, with kkt-records' `multi_org`), so this
+    // crate builds whether or not another crate turns that feature on.
     match audit {
         Audit::WebPage => "page".into(),
         Audit::AdminEndpoint {
             key_name: Some(name),
         } => format!("mcp-admin:{name}"),
-        Audit::AdminEndpoint { key_name: None } => "mcp-admin".into(),
         Audit::CommandLine => "command-line".into(),
+        _ => "mcp-admin".into(),
     }
 }
 

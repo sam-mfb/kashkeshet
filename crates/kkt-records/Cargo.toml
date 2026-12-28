@@ -10,3 +10,10 @@ publish = false
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+
+[features]
+# `multi_org`: what only a product with several orgs uses: `Audit::ProductAdmin`,
+# a product's operator at the admin endpoint. Only this crate names every
+# form of `Audit` in a match, so a crate built without the feature still
+# builds when another turns it on.
+multi_org = []
