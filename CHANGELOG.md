@@ -10,6 +10,19 @@ a name. A named section's page starts with a line `# vX.Y.Z: name`; an
 unnamed one's starts with its notes. A release candidate `vX.Y.Z-rc.N` uses
 the section for `X.Y.Z`.
 
+## 2.0.3
+
+### Fixed
+
+- **`kkt watch` saves its state file owner-only.** Before, the
+  `--state-file` was written with the umask's mode, often readable by
+  others, while its `.lock` beside it was owner-only. On Unix, each save
+  now writes a new file only its owner can read or change and renames it
+  into place, so an existing state file becomes owner-only at its next
+  save. A temporary file left by an earlier stop is removed first rather
+  than written through, so its mode is not kept and a link there is not
+  followed (#789).
+
 ## 2.0.2
 
 ### Added
