@@ -10,6 +10,18 @@ a name. A named section's page starts with a line `# vX.Y.Z: name`; an
 unnamed one's starts with its notes. A release candidate `vX.Y.Z-rc.N` uses
 the section for `X.Y.Z`.
 
+## 2.0.4
+
+### For crates that depend on kkt's crates by git
+
+- **`kkt-api-admin` (`multi_org`).** `SwarmsRead::swarm_org` looks up a
+  swarm ID's org across the server and returns `None` if the swarm does not
+  exist. The product supplies a swarm ID it chose and authorizes the
+  lookup; the answer says only which org the swarm is in. It stands beside
+  `UsersRead::user_org`, and lets a product confirm, after a retried
+  `Orgs::create_swarm_in` is refused as existing, that the swarm is in the
+  org it asked for (#792).
+
 ## 2.0.3
 
 ### Fixed
