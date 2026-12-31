@@ -1,7 +1,7 @@
 //! Making organizations and recording who made them.
 
 use crate::{Reader, Rules, Writer, store::NewChange};
-use kkt_api_admin::{Orgs, Via};
+use kkt_api_admin::{Orgs, SwarmsRead, Via};
 use kkt_api_agent::{
     Actor, Answer, Code, Operator, OrgId, Permission, Result, RuleError, Scope, SwarmId,
 };
@@ -113,6 +113,16 @@ impl Orgs for Rules {
                     )?;
                     Ok(())
                 })
+                .await
+        })
+    }
+}
+
+impl SwarmsRead for Rules {
+    fn swarm_org(&self, swarm: SwarmId) -> Answer<'_, Option<OrgId>> {
+        Box::pin(async move {
+            self.db()
+                .read(move |store, _| Ok(store.org_in(&swarm)?))
                 .await
         })
     }

@@ -12,6 +12,7 @@ pub struct Via(pub String);
 /// chooses from injected randomness and never takes from a caller, so an
 /// `"already exists"` refusal names no org and tells a caller nothing
 /// about other orgs.
+/// For the product's swarm-to-org lookup, see [`SwarmsRead::swarm_org`].
 pub trait Orgs: Send + Sync {
     /// Makes `org`, a server-wide ID drawn by the product from injected
     /// randomness, with no swarm yet. Needs `Change` at `Scope::Server`.
@@ -26,6 +27,15 @@ pub trait Orgs: Send + Sync {
     /// `org_main`.
     fn create_swarm_in(&self, actor: Actor, via: Via, org: OrgId, swarm: SwarmId)
     -> Answer<'_, ()>;
+}
+
+/// Swarm reads for the product.
+pub trait SwarmsRead: Orgs {
+    /// Looks up `swarm` across the server and returns its org, or `None` if
+    /// the swarm does not exist. The product supplies a swarm ID it chose and
+    /// authorizes the lookup before sharing the result with a caller. The
+    /// answer says only which org the swarm is in.
+    fn swarm_org(&self, swarm: SwarmId) -> Answer<'_, Option<OrgId>>;
 }
 
 /// Making users, and their announcements. Only an operator may, never an
