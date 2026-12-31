@@ -20,7 +20,7 @@ the section for `X.Y.Z`.
   lookup; the answer says only which org the swarm is in. It stands beside
   `UsersRead::user_org`, and lets a product confirm, after a retried
   `Orgs::create_swarm_in` is refused as existing, that the swarm is in the
-  org it asked for.
+  org it asked for (#792).
 
 ## 2.0.3
 
