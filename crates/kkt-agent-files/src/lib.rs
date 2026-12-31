@@ -284,12 +284,15 @@ impl StateFile {
         })
     }
 
-    /// Writes the ID beside the state file, then renames it into place.
+    /// Writes the ID beside the state file, then renames it into place. The
+    /// file written is new and only its owner may read or change it, so the
+    /// state file is owner-only after every save, whatever mode it had.
     pub fn save(&self, id: i64) -> Result<(), AgentFileError> {
         // Written beside it and renamed, so a stop halfway leaves the old ID.
         let mut temporary = self.path.clone().into_os_string();
         temporary.push(".tmp");
-        std::fs::write(&temporary, format!("{id}\n"))
+        let temporary = PathBuf::from(temporary);
+        write_new_private(&temporary, format!("{id}\n").as_bytes())
             .and_then(|()| std::fs::rename(&temporary, &self.path))
             .map_err(|cause| AgentFileError::State {
                 action: StateAction::Write,
@@ -297,6 +300,27 @@ impl StateFile {
                 cause,
             })
     }
+}
+
+/// Writes `bytes` to a file made new at `path`, readable and writable only
+/// by its owner. A file left at `path` by an earlier stop is removed first,
+/// rather than written through: written through, it would keep its own
+/// mode and owner, and a link there would be followed.
+fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -517,6 +541,79 @@ mod lock_tests {
         assert!(matches!(FileLock::take(&path), Err(LockRefused::Held)));
         drop(first);
         FileLock::take(&path).expect("lock after the first is dropped");
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_state_file_is_owner_only() {
+        let dir = kkt_scratch::Dir::new("state-file-new-mode");
+        let path = dir.join("state");
+        let state = StateFile::claim(path.clone()).expect("claim");
+        state.save(7).expect("save");
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(state.load().expect("load"), Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_state_file_others_could_read_is_owner_only_after_a_save() {
+        let dir = kkt_scratch::Dir::new("state-file-old-mode");
+        let path = dir.join("state");
+        std::fs::write(&path, "3\n").expect("write");
+        set_mode(&path, 0o644);
+        let state = StateFile::claim(path.clone()).expect("claim");
+        assert_eq!(state.load().expect("load"), Some(3));
+        state.save(4).expect("save");
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(state.load().expect("load"), Some(4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_temporary_file_does_not_pass_on_its_mode() {
+        let dir = kkt_scratch::Dir::new("state-file-stale-tmp");
+        let path = dir.join("state");
+        let stale = dir.join("state.tmp");
+        std::fs::write(&stale, "99\n").expect("write");
+        set_mode(&stale, 0o666);
+        let state = StateFile::claim(path.clone()).expect("claim");
+        state.save(5).expect("save");
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(state.load().expect("load"), Some(5));
+        assert!(!stale.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_temporary_name_is_not_followed() {
+        let dir = kkt_scratch::Dir::new("state-file-tmp-link");
+        let path = dir.join("state");
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, "kept\n").expect("write");
+        set_mode(&target, 0o644);
+        std::os::unix::fs::symlink(&target, dir.join("state.tmp")).expect("link");
+        let state = StateFile::claim(path.clone()).expect("claim");
+        state.save(6).expect("save");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "kept\n");
+        assert_eq!(mode_of(&target), 0o644);
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(state.load().expect("load"), Some(6));
     }
 
     #[test]

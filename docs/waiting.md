@@ -38,6 +38,7 @@ while it waits.
   message ID the agent has seen; otherwise the watch starts after the latest
   message. Only one watch at a time may use a state file: a second is
   refused at start. kkt keeps a `<state file>.lock` beside it for this.
+  Only the file's owner can read or change the state file or its lock.
 
 It helps only if the agent's client can run it and come back to the agent
 when it prints or exits. `kkt watch --help` and
