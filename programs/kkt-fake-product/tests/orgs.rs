@@ -7,7 +7,8 @@
 
 use futures::future::join_all;
 use kkt_api_admin::{
-    Admin, Atomic, AtomicChange, AtomicOutcome, Initiator, NewAvatar, Orgs, Users, UsersRead, Via,
+    Admin, Atomic, AtomicChange, AtomicOutcome, Initiator, NewAvatar, Orgs, SwarmsRead, Users,
+    UsersRead, Via,
 };
 use kkt_api_agent::{
     Actor, Agent, Agents, Api, Code, Lanes as AgentLanes, Messages, NewChannel, OrgId, Result,
@@ -186,6 +187,59 @@ async fn a_user_lookup_can_confirm_a_retried_first_sign_in() {
         assert_eq!(duplicate.message, "the user already exists");
         assert_eq!(
             users.user_org(user).await.expect("created user"),
+            Some(other_org())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swarm_lookup_names_its_org_or_none() {
+    let (_folder, products) = products("swarm-org").await;
+    for product in &products {
+        let main_rules = rules(product, &main());
+        let swarms: &dyn SwarmsRead = &main_rules;
+        // A swarm in the caller's org, and one in another org.
+        assert_eq!(
+            swarms.swarm_org(second()).await.expect("same org"),
+            Some(main_org())
+        );
+        assert_eq!(
+            swarms.swarm_org(other()).await.expect("other org"),
+            Some(other_org())
+        );
+        // A swarm no one made.
+        assert_eq!(
+            swarms
+                .swarm_org(SwarmId::new("sw_none"))
+                .await
+                .expect("unknown swarm"),
+            None
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swarm_lookup_can_confirm_a_retried_swarm() {
+    let (_folder, products) = products("swarm-org-retry").await;
+    for product in &products {
+        // The lookup is server-wide: made in another org, the swarm is
+        // still named from `sw_main`.
+        let main_rules = rules(product, &main());
+        let swarms: &dyn SwarmsRead = &main_rules;
+        let other_rules = rules(product, &other());
+        let swarm = SwarmId::new("sw_retry");
+        let admin = || by(&other(), Scope::Org);
+        assert_eq!(swarms.swarm_org(swarm.clone()).await.expect("absent"), None);
+        Orgs::create_swarm_in(&other_rules, admin(), via(), other_org(), swarm.clone())
+            .await
+            .expect("first try");
+        let duplicate = refusal(
+            Orgs::create_swarm_in(&other_rules, admin(), via(), other_org(), swarm.clone()).await,
+        );
+        assert_eq!(duplicate.code, Code::InvalidArgument);
+        assert_eq!(duplicate.message, "the swarm already exists");
+        assert_eq!(
+            swarms.swarm_org(swarm).await.expect("made swarm"),
             Some(other_org())
         );
     }
